@@ -161,6 +161,9 @@ class PipelineState(BaseModel):
     error: Optional[str] = None
     iac_generation_attempts: int = 0
     iac_max_attempts:        int = 3 
-
+    #-----------IaC generation retry tracking-----------
+    iac_generation_attempts: int = 0
+    iac_max_attempts: int = 3
+    iac_exhausted: bool = False
     class Config:
         use_enum_values = True
