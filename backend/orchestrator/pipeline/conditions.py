@@ -19,12 +19,12 @@ def should_continue_after_source_security(state: PipelineState) -> str:
     return "continue"
 
 
-#TODO : add in validation logic
 def should_continue_after_iac_generator(state: PipelineState) -> str:
     """Retry logic is inside the agent. This just checks the outcome."""
     if state.iac_max_attempts == state.iac_generation_attempts:
         return "exhausted"
-    return "continue"
+    if state.iac_output.validation_passed :
+        return "continue"
 
 
 def should_continue_after_iac_security(state: PipelineState) -> str:
