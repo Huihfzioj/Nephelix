@@ -63,6 +63,7 @@ class PipelineConfig(BaseModel):
     enable_qa : bool = True
     preferred_cloud : Optional[CloudProvider] = None
     policy_profile : str = "standard" # strict | standard | minimal
+    custom_policies:  list[str]        = Field(default_factory=list)
 
 class ArchitectureReport(BaseModel):
     """Output of the code analyzer agent"""
@@ -114,6 +115,9 @@ class AuditReport(BaseModel):
     compliance_passed: bool = False
     critical_count: int = 0
     high_count: int = 0
+    fixable_findings:    list[dict]      = Field(default_factory=list)
+    unfixable_findings:  list[dict]      = Field(default_factory=list)
+    exhausted:           bool            = False
 
 class TestReport(BaseModel):
     """Output of QA & Test Generation Agent"""

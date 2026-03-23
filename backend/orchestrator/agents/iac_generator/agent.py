@@ -9,6 +9,7 @@ logger = logging.getLogger(__name__)
 OLLAMA_BASE_URL = "http://localhost:11434"
 OLLAMA_MODEL = "qwen2.5-coder:7b"
 
+#TODO : change the model into the optimal one and benchmark rag performance
 class IacGeneratorAgent(BaseAgent):
     name = "iac_generator"
     description = "Generates the required IaC files"
