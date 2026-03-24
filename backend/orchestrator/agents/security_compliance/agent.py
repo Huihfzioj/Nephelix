@@ -1,6 +1,8 @@
-from typing import Any 
+from typing import Any, Dict
 from backend.orchestrator.agents.base import BaseAgent
 from backend.shared.schemas.pipeline_state import IaCOutput, PipelineState, AuditReport
+from backend.shared.workspace import get_workspace
+from backend.orchestrator.config import settings
 import json
 import logging
 import os 
@@ -10,6 +12,8 @@ import tempfile
 from pathlib import Path
 import httpx
 import sys
+from datetime import datetime, timedelta
+from functools import lru_cache
 
 logger = logging.getLogger(__name__)
 
@@ -21,55 +25,8 @@ _CHECKOV_PYTHON = (
 
 OLLAMA_BASE_URL = "http://localhost:11434"
 OLLAMA_MODEL    = "qwen2.5-coder:7b"
-
-#---------Checkov rule classification---------
-FIXABLE_RULE_IDS = {
-    # Dockerfile
-    "CKV_DOCKER_2",   # no HEALTHCHECK
-    "CKV_DOCKER_3",   # no USER defined — runs as root
-    "CKV_DOCKER_7",   # using latest tag
-    "CKV_DOCKER_8",   # sudo used in RUN
-    # Kubernetes
-    "CKV_K8S_6",      # no readOnlyRootFilesystem
-    "CKV_K8S_8",      # no liveness probe
-    "CKV_K8S_9",      # no readiness probe
-    "CKV_K8S_10",     # no CPU limits
-    "CKV_K8S_11",     # no CPU requests
-    "CKV_K8S_12",     # no memory limits
-    "CKV_K8S_13",     # no memory requests
-    "CKV_K8S_14",     # no security context
-    "CKV_K8S_15",     # image pull policy not Always
-    "CKV_K8S_20",     # privileged container
-    "CKV_K8S_21",     # default namespace
-    "CKV_K8S_28",     # allowPrivilegeEscalation not false
-    "CKV_K8S_30",     # no drop ALL capabilities
-    "CKV_K8S_35",     # no secrets as env vars
-    "CKV_K8S_43",     # image uses digest not tag
-    # Terraform AWS
-    "CKV_AWS_3",      # S3 logging not enabled
-    "CKV_AWS_18",     # S3 access logging
-    "CKV_AWS_19",     # S3 encryption not enabled
-    "CKV_AWS_20",     # S3 bucket public
-    "CKV_AWS_21",     # S3 versioning not enabled
-    "CKV_AWS_53",     # S3 block public ACLs
-    "CKV_AWS_54",     # S3 block public policy
-    "CKV_AWS_55",     # S3 ignore public ACLs
-    "CKV_AWS_56",     # S3 restrict public buckets
-    "CKV_AWS_23",     # RDS encryption not enabled
-    "CKV_AWS_16",     # RDS no multi-AZ
-    "CKV_AWS_17",     # RDS publicly accessible
-    "CKV_AWS_118",    # RDS no deletion protection
-    # Terraform GCP
-    "CKV_GCP_1",      # GCS bucket not uniform access
-    "CKV_GCP_14",     # SQL no backup
-    "CKV_GCP_15",     # SQL public IP
-    "CKV_GCP_17",     # GKE no private endpoint
-    # Terraform Azure
-    "CKV_AZURE_1",    # storage HTTPS not enforced
-    "CKV_AZURE_3",    # storage public access
-    "CKV_AZURE_35",   # storage min TLS
-    "CKV_AZURE_13",   # AKS RBAC not enabled
-}
+SERPER_API_KEY = settings.SERPER_API_KEY
+SERPER_API_URL = "https://google.serper.dev/search"
 
 ALWAYS_UNFIXABLE_RULE_PREFIXES = (
     "CVE-",    # actual CVEs — no code fix available
@@ -80,7 +37,6 @@ HUMAN_SIGNOFF_RULES = {
     "CUSTOM_COMPLIANCE_HIPAA",
     "CUSTOM_COMPLIANCE_SOC2",
     "CUSTOM_MFA_REQUIRED",
-    # CKV2 rules requiring account-level org changes
     "CKV2_AWS_5",    # Security Hub not enabled (account-level)
     "CKV2_AWS_18",   # CloudTrail not enabled (account-level)
     "CKV2_AWS_38",   # S3 account-level public access block (account-level)
@@ -91,6 +47,7 @@ _OPA_BINARY = os.environ.get("OPA_BIN") or (
 ) or shutil.which("opa") or shutil.which("opa.exe")
 
 #TODO : Add in automatic classification of vulnerabilities (fixable / unfixable) using simple web search
+#TODO : Resolve init timing out issues
 class SecurityAndComplianceAgent(BaseAgent):
     name = "security_compliance"
     description =  "Runs a multi-tool security and compliance audit on the generated IaC files. "
@@ -101,9 +58,6 @@ class SecurityAndComplianceAgent(BaseAgent):
             [r"C:\checkov-env\Scripts\python.exe", "-m", "checkov.main", "--version"],
             capture_output=True, text=True
         )
-        print("returncode:", result.returncode)
-        print("stdout:", result.stdout)
-        print("stderr:", result.stderr[:500])
         try:
             result = subprocess.run(
                 [_CHECKOV_PYTHON, "-m", "checkov.main", "--version"],
@@ -139,9 +93,17 @@ class SecurityAndComplianceAgent(BaseAgent):
         if state.cloud_selection:
             provider = str(state.cloud_selection.recommended).lower()
 
+        workspace = get_workspace(state.run_id)
         tmp_dir = tempfile.mkdtemp(prefix="helexia_sec_")
         try:
             self.write_iac_files(iac, tmp_dir)
+            workspace_plan = workspace / "plan.json"
+            if workspace_plan.exists() and workspace_plan.stat().st_size > 10:
+                shutil.copy2(str(workspace_plan), os.path.join(tmp_dir, "plan.json"))
+                logger.info("[iac_security] plan.json loaded from workspace")
+            else:
+                logger.info("[iac_security] no plan.json in workspace - plan will be initialized now")
+                self.terraform_to_json(tmp_dir)
             all_findings = []
             
             if self.checkov_available:
@@ -181,7 +143,7 @@ class SecurityAndComplianceAgent(BaseAgent):
                 f"critical={report.critical_count}"
                 f"passed={report.compliance_passed}"
             )
-            return {"iac_security_report": report}
+            return {"audit_report": report}
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -421,52 +383,69 @@ class SecurityAndComplianceAgent(BaseAgent):
         return all_findings
     
     async def _generate_rego(self, description: str, provider: str) -> str | None:
-        #TODO : change prompt and improve policy genertion
+        #TODO : change prompt and improve policy generation
         prompt = f"""You are an OPA Rego policy expert for Terraform security.
 
-Generate a valid Rego policy for the following requirement:
-"{description}"
+        Generate a valid Rego policy for the following requirement:
+        "{description}"
 
-Cloud provider: {provider}
+        Cloud provider: {provider}
 
-IMPORTANT — the input structure for Terraform HCL is:
-input.resource.<resource_type>.<resource_name>
+        CRITICAL — the input is a terraform plan JSON file with this structure:
+        input.configuration.root_module.resources  ← array of all resources
 
-Examples for {provider}:
-  input.resource.aws_s3_bucket[name]
-  input.resource.aws_security_group[name]
-  input.resource.aws_db_instance[name]
-  input.resource.google_storage_bucket[name]
-  input.resource.azurerm_storage_account[name]
+        Each resource has:
+        resource.type   ← e.g. "aws_s3_bucket"
+        resource.name   ← e.g. "data"
+        resource.expressions.<attr>  ← attribute expressions from HCL
 
-Do NOT use input.resource.cloudprovider or any nested provider key.
-The resource type is used directly as the key.
+        To check if a block is ABSENT use: not resource.expressions.<block_name>
+        To check a constant value use: resource.expressions.<attr>.constant_value == <value>
 
-Rules:
-- Package must be: package helexia
-- Violations must be added to the `deny` set
-- Each violation must be an object with: rule_id, severity, resource, message, guideline
-- Use future.keywords.in
-- Return ONLY the Rego code, no explanation, no markdown fences
+        Rules:
+        - Package must be: package helexia
+        - Violations go in deny set: deny[result] {{ ... }}
+        - result must have: rule_id, severity, resource, message, guideline
+        - Return ONLY Rego code, no markdown fences
 
-Example for "S3 buckets must have versioning enabled":
-package helexia
+        Example — S3 bucket must have versioning enabled:
+        package helexia
 
-import future.keywords.in
+        deny[result] {{
+            resource := input.configuration.root_module.resources[_]
+            resource.type == "aws_s3_bucket"
+            not resource.expressions.versioning
 
-deny[result] {{
-    resource := input.resource.aws_s3_bucket[name]
-    not resource.versioning[_].enabled
+            result := {{
+                "rule_id":   "CUSTOM_S3_VERSIONING",
+                "severity":  "HIGH",
+                "resource":  resource.name,
+                "message":   "S3 bucket does not have versioning enabled",
+                "guideline": "Add versioning block with enabled = true",
+            }}
+        }}
 
-    result := {{
-        "rule_id":   "CUSTOM_S3_VERSIONING",
-        "severity":  "HIGH",
-        "resource":  name,
-        "message":   "S3 bucket does not have versioning enabled",
-        "guideline": "Add versioning block with enabled = true",
-    }}
-}}
-"""
+        Example — RDS must not be publicly accessible:
+        package helexia
+
+        deny[result] {{
+            resource := input.configuration.root_module.resources[_]
+            resource.type == "aws_db_instance"
+            resource.expressions.publicly_accessible.constant_value == true
+
+            result := {{
+                "rule_id":   "CUSTOM_RDS_PUBLIC",
+                "severity":  "HIGH",
+                "resource":  resource.name,
+                "message":   "RDS instance is publicly accessible",
+                "guideline": "Set publicly_accessible = false",
+            }}
+        }}
+
+        Now generate a policy for: "{description}"
+        Provider: {provider}
+        Return ONLY the Rego. Start with: package helexia
+        """
         try:
             response = httpx.post(
                 f"{OLLAMA_BASE_URL}/api/generate",
@@ -474,9 +453,9 @@ deny[result] {{
                     "model":  OLLAMA_MODEL,
                     "prompt": prompt,
                     "stream": False,
-                    "options": {"temperature": 0.1, "num_predict": 1024},
+                    "options": {"temperature": 0.0, "num_predict": 1024},
                 },
-                timeout=180,
+                timeout=200,
             )
             response.raise_for_status()
             raw = response.json().get("response", "").strip()
@@ -503,19 +482,27 @@ deny[result] {{
         terraform_file = os.path.join(tmp_dir, "main.tf")
         if not os.path.isfile(terraform_file):
             return []
-
+        
+        json_file = self.terraform_to_json(tmp_dir)
+        if not json_file:
+            logger.warning("[opa] terraform JSON conversion failed - skipping OPA")
+            return []
+        
         try:
             result = subprocess.run(
                 [
                     self.opa_bin, "eval",
+                    self.detect_rego_version(policy_dir),
                     "--data",   policy_dir,
-                    "--input",  terraform_file,
+                    "--input",  json_file,
                     "--format", "json",
-                    "data.agitops.deny",
+                    "data.helexia.deny",
                 ],
                 capture_output=True, text=True, timeout=30,
             )
 
+            if result.stderr.strip():
+                logger.debug(f"[opa] stderr: {result.stderr.strip()[:200]}")
             if not result.stdout.strip():
                 return []
 
@@ -543,7 +530,73 @@ deny[result] {{
         except Exception as e:
             logger.error(f"[opa] error: {e}")
             return []
+    
+    def terraform_to_json(self, tmp_dir: str) -> str | None:
+        terraform_bin = shutil.which("terraform")
+        if not terraform_bin:
+            logger.warning("[opa] terraform not found — cannot convert to JSON")
+            return None
         
+        json_path = os.path.join(tmp_dir, "plan.json")
+        env = os.environ.copy()
+        env = os.environ.copy()
+        env["AWS_ACCESS_KEY_ID"]         = env.get("AWS_ACCESS_KEY_ID",     "test")
+        env["AWS_SECRET_ACCESS_KEY"]     = env.get("AWS_SECRET_ACCESS_KEY", "test")
+        env["AWS_DEFAULT_REGION"]        = env.get("AWS_DEFAULT_REGION",    "us-east-1")
+        env["AWS_EC2_METADATA_DISABLED"] = "true"
+        plugin_cache_dir = os.path.join(
+            os.path.expanduser("~"), ".terraform.d", "plugin-cache"
+        )
+
+        plugin_cache_dir = os.path.normpath(plugin_cache_dir).replace("\\", "/")
+        os.makedirs(plugin_cache_dir, exist_ok=True)
+
+        env["TF_PLUGIN_CACHE_DIR"] = plugin_cache_dir
+
+        try:
+            if not os.path.exists(os.path.join(tmp_dir, ".terraform")):
+                r = subprocess.run(
+                ["terraform", "init", "-backend=false", "-no-color"],
+                cwd=tmp_dir, capture_output=True, text=True,
+                timeout=300, env=env,
+                )
+                if r.returncode != 0:
+                    logger.warning(f"[opa] terraform init failed: {r.stderr[:100]}")
+                    return None
+                
+            r = subprocess.run(
+            ["terraform", "plan", "-out", "plan.out", "-no-color"],
+            cwd=tmp_dir, capture_output=True, text=True,
+            timeout=120, env=env,
+            )
+            if r.returncode == 2:
+                logger.warning(f"[opa] terraform plan error: {r.stderr[:100]}")
+                return None
+            with open(json_path, "w", encoding="utf-8") as f:
+                r = subprocess.run(
+                    ["terraform", "show", "-json", "plan.out"],
+                    cwd=tmp_dir, stdout=f,
+                    capture_output=False, text=True,
+                    timeout=30, env=env,
+                )
+
+            if os.path.isfile(json_path) and os.path.getsize(json_path) > 10:
+                return json_path
+
+            return None
+        except Exception as e:
+            logger.error(f"[opa] terraform to JSON failed: {e}")
+            return None
+    
+    def detect_rego_version(self, policy_dir: str) -> str:
+        for rego_file in Path(policy_dir).rglob("*.rego"):
+            try:
+                content = rego_file.read_text(encoding="utf-8", errors="ignore")
+                if "import rego.v1" in content:
+                    return "--v1-compatible"
+            except Exception:
+                continue
+        return "--v0-compatible"
     def is_fixable(self, finding: dict) -> bool:
 
         rule_id  = finding.get("rule_id", "")

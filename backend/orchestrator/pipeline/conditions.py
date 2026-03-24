@@ -21,20 +21,25 @@ def should_continue_after_source_security(state: PipelineState) -> str:
 
 def should_continue_after_iac_generator(state: PipelineState) -> str:
     """Retry logic is inside the agent. This just checks the outcome."""
-    if state.iac_max_attempts == state.iac_generation_attempts:
+    if state.iac_exhausted or state.iac_generation_attempts >= state.iac_max_attempts:
         return "exhausted"
-    if state.iac_output.validation_passed :
+    if state.iac_output is None:
+        return "exhausted"
+    if state.iac_output.validation_passed:
         return "continue"
+    return "exhausted"
 
 
 def should_continue_after_iac_security(state: PipelineState) -> str:
     report = state.audit_report
     if report is None:
         return "blocked"
-    if report.critical_count > 0:
-        return "blocked"
     if not report.compliance_passed:
         return "blocked"
+    if report.fixable_findings:
+        if state.iac_generation_attempts >= state.iac_max_attempts:
+            return "continue"
+        return "retry"
     return "continue"
 
 

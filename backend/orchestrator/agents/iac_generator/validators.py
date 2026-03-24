@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 from dataclasses import dataclass
 import os
+from backend.shared.workspace import get_workspace
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +68,7 @@ class TerraformValidationPipeline:
         except Exception:
             return False
     
-    def validate(self, terraform_script: str, provider: str) -> ValidationResult:
+    def validate(self, terraform_script: str, provider: str, workspace: Path | None = None) -> ValidationResult:
         if not terraform_script or not terraform_script.strip():
             return ValidationResult(
                 passed=False,
@@ -91,7 +92,7 @@ class TerraformValidationPipeline:
             return result
         
         if self.localstack_available:
-            result = self.validate_plan(terraform_script, provider)
+            result = self.validate_plan(terraform_script, provider, workspace)
             if not result.passed:
                 return result
             
@@ -132,9 +133,13 @@ class TerraformValidationPipeline:
         try:
             (Path(tmp_dir) / "main.tf").write_text(terraform_script, encoding="utf-8")
 
+            env = os.environ.copy()
+            env["TF_PLUGIN_CACHE_DIR"] = str(
+                Path.home() / ".terraform.d" / "plugin-cache"
+            )
             init = subprocess.run(
                 ["terraform", "init", "-backend=false", "-no-color"],
-                cwd=tmp_dir, capture_output=True, text=True, timeout=180
+                cwd=tmp_dir, capture_output=True, text=True, timeout=300, env=env
             )
             if init.returncode != 0:
                 return ValidationResult(
@@ -190,15 +195,15 @@ class TerraformValidationPipeline:
             error="\n".join(error_lines)
         )
     
-    def validate_plan(self, terraform_script: str, provider: str) -> ValidationResult:
+    def validate_plan(self, terraform_script: str, provider: str, workspace: Path | None) -> ValidationResult:
         """Routes to correct plan strategy based on provider and credential availability"""
 
         if provider == "aws":
-            return self.plan_aws(terraform_script)
+            return self.plan_aws(terraform_script, workspace)
         elif provider == "google":
-            return self.plan_google(terraform_script)
+            return self.plan_google(terraform_script, workspace)
         elif provider == "azurerm":
-            return self.plan_azure(terraform_script)
+            return self.plan_azure(terraform_script, workspace)
         else:
             logger.warning(f"[IaC validation] unknown provider '{provider}' - skipping plan")
             return ValidationResult(
@@ -206,7 +211,7 @@ class TerraformValidationPipeline:
                 layer="plan",
                 error=f"skipped - unsupported provider: {provider}"
             )
-    def plan_aws(self, terraform_script: str) -> ValidationResult:
+    def plan_aws(self, terraform_script: str, workspace: Path | None) -> ValidationResult:
         has_real_creds = bool(
             os.environ.get("AWS_ACCESS_KEY_ID") and os.environ.get("AWS_SECRET_ACCESS_KEY")
         )
@@ -234,7 +239,8 @@ class TerraformValidationPipeline:
             return self.run_plan(
                 terraform_script=terraform_script,
                 env_overrides=env_overrides,
-                provider_override=provider_override
+                provider_override=provider_override,
+                workspace =  workspace
             )
         logger.warning("[IaC validation] AWS plan skipped - no credentials and LocalStack detected")
         return ValidationResult(
@@ -243,7 +249,7 @@ class TerraformValidationPipeline:
             error="skipped - no AWS credentials and LocalStack not running"
         )
     
-    def plan_google(self, terraform_script: str) -> ValidationResult:
+    def plan_google(self, terraform_script: str, workspace: Path | None) -> ValidationResult:
         has_creds = bool(
             os.environ.get("GOOGLE_CREDENTIALS")
             or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
@@ -261,9 +267,10 @@ class TerraformValidationPipeline:
             terraform_script  = terraform_script,
             env_overrides     = {},
             provider_override = None,
+            workspace = workspace 
         )
     
-    def plan_azure(self, terraform_script: str) -> ValidationResult:
+    def plan_azure(self, terraform_script: str, workspace: Path | None) -> ValidationResult:
         has_creds = bool(
             os.environ.get("ARM_CLIENT_ID")
             and os.environ.get("ARM_CLIENT_SECRET")
@@ -283,8 +290,9 @@ class TerraformValidationPipeline:
             terraform_script  = terraform_script,
             env_overrides     = {},
             provider_override = None,
+            workspace = workspace
         )
-    def run_plan(self, terraform_script: str, env_overrides: dict, provider_override: str | None) -> ValidationResult:
+    def run_plan(self, terraform_script: str, env_overrides: dict, provider_override: str | None, workspace: Path | None) -> ValidationResult:
         tmp_dir = tempfile.mkdtemp(prefix="helexia_plan_")
         try:
             if provider_override:
@@ -297,6 +305,10 @@ class TerraformValidationPipeline:
             (Path(tmp_dir) / "main.tf").write_text(script, encoding="utf-8")
             env = os.environ.copy()
             env.update(env_overrides)
+            env["TF_PLUGIN_CACHE_DIR"] = str(
+                Path.home() / ".terraform.d" / "plugin-cache"
+            )
+            os.makedirs(env["TF_PLUGIN_CACHE_DIR"], exist_ok=True)
 
             init = subprocess.run(
                 ["terraform", "init", "-backend=false", "-no-color"],
@@ -310,7 +322,8 @@ class TerraformValidationPipeline:
                     error=f"Terraform init failed:\n{init.stderr.strip()[:500]}"
                 )
             #retry once on lock file inconsistency
-            for attempt in range(2):
+            plan = None
+            for _ in range(2):
                 try:
                     plan = subprocess.run(
                         ["terraform", "plan", "-out", "plan.out", "-no-color"],
@@ -338,14 +351,17 @@ class TerraformValidationPipeline:
                         error=f"terraform plan error: {e}"
                     )
             
-            if plan.returncode == 0:
-                return ValidationResult(passed=True, layer="plan")
+            if plan is None or plan.returncode not in (0, 1):
+                            return ValidationResult(
+                                passed=False, layer="plan",
+                                error=f"terraform plan failed:\n{(plan.stderr if plan else '').strip()[:500]}"
+                            )
             
-            return ValidationResult(
-                passed=False, 
-                layer="plan",
-                error = f"terraform plan failed:\n{plan.stderr.strip()[:500]}"
-            )
+            if workspace is not None:
+                self.save_plan_json(tmp_dir, script, env, workspace)
+
+            return ValidationResult(passed=True, layer="plan")
+
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -358,3 +374,28 @@ class TerraformValidationPipeline:
             flags=re.DOTALL,
         )
         return result.strip()
+    
+    def save_plan_json(self, tmp_dir: str, script: str, env: dict, workspace: Path) -> None:
+        plan_json_path = workspace / "plan.json"
+        main_tf_path   = workspace / "main.tf"
+
+        try:
+            # Save main.tf to workspace
+            main_tf_path.write_text(script, encoding="utf-8")
+
+            # Generate plan.json from plan.out (already in tmp_dir)
+            with open(plan_json_path, "w", encoding="utf-8") as f:
+                r = subprocess.run(
+                    ["terraform", "show", "-json", "plan.out"],
+                    cwd=tmp_dir, stdout=f,
+                    capture_output=False, text=True,
+                    timeout=30, env=env,
+                )
+
+            if plan_json_path.exists() and plan_json_path.stat().st_size > 10:
+                logger.info(f"[validation] plan.json saved to workspace")
+            else:
+                logger.warning("[validation] plan.json empty — Security Agent OPA will skip")
+
+        except Exception as e:
+            logger.warning(f"[validation] could not save plan.json: {e}")

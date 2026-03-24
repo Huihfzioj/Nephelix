@@ -358,7 +358,7 @@ async def run_all_tests():
 
     for label, state in tests:
         result = await agent.run(state)
-        report = result.get("iac_security_report")
+        report = result.get("audit_report")
         if report:
             print_report(label, report)
         else:
@@ -370,15 +370,4 @@ async def run_all_tests():
 
 if __name__ == "__main__":
     agent = SecurityAndComplianceAgent()
-    # Debug 1 — does the file actually exist?
-    print("File exists:", os.path.isfile(r"C:\opa\opa.exe"))
-
-    # Debug 2 — can Python run it directly?
-    result = subprocess.run(
-        [r"C:\opa\opa.exe", "version"],
-        capture_output=True, text=True
-    )
-    print("OPA stdout:", result.stdout.strip())
-    print("OPA stderr:", result.stderr.strip())
-    print("OPA returncode:", result.returncode)
     asyncio.run(run_all_tests())
