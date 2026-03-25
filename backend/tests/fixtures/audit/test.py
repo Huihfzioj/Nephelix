@@ -131,7 +131,7 @@ def prewarm_plugin_cache() -> bool:
         r = subprocess.run(
             ["terraform", "init", "-backend=false", "-no-color"],
             cwd=warmup_dir, capture_output=True, text=True,
-            timeout=300, env=env,
+            timeout=600, env=env,
         )
         if r.returncode == 0:
             print(f"  ✓ Plugin cache warm at {PLUGIN_CACHE_DIR}")

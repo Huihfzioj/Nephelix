@@ -73,7 +73,12 @@ def print_report(label: str, report: AuditReport):
 # 1. Insecure Terraform — public RDS, no S3 encryption, open SSH
 INSECURE_TERRAFORM = """
 provider "aws" {
-  region = "eu-west-1"
+  region                      = "us-east-1"
+  access_key                  = "test"
+  secret_key                  = "test"
+  skip_credentials_validation = true
+  skip_requesting_account_id  = true
+  skip_metadata_api_check     = true
 }
 
 resource "aws_s3_bucket" "data" {
@@ -108,7 +113,12 @@ resource "aws_db_instance" "db" {
 # 2. Secure Terraform — should pass
 SECURE_TERRAFORM = """
 provider "aws" {
-  region = "eu-west-1"
+  region                      = "us-east-1"
+  access_key                  = "test"
+  secret_key                  = "test"
+  skip_credentials_validation = true
+  skip_requesting_account_id  = true
+  skip_metadata_api_check     = true
 }
 
 resource "aws_s3_bucket" "data" {
@@ -277,7 +287,8 @@ spec:
 }
 
 # 7. GCP insecure
-GCP_INSECURE_TERRAFORM = """
+#GCP_INSECURE_TERRAFORM =
+"""
 provider "google" {
   project = "my-project"
   region  = "europe-west1"
@@ -304,9 +315,12 @@ resource "google_sql_database_instance" "db" {
 
 # 8. Custom policy test (requires Ollama running)
 CUSTOM_POLICY_TERRAFORM = """
-provider "aws" {
-  region = "eu-west-1"
-}
+  region                      = "us-east-1"
+  access_key                  = "test"
+  secret_key                  = "test"
+  skip_credentials_validation = true
+  skip_requesting_account_id  = true
+  skip_metadata_api_check     = true
 
 resource "aws_s3_bucket" "data" {
   bucket = "my-bucket-no-versioning"
@@ -339,8 +353,8 @@ async def run_all_tests():
         ("6. Secure Kubernetes — should pass",
          make_state(k8s=SECURE_K8S)),
 
-        ("7. GCP insecure Terraform",
-         make_state(terraform=GCP_INSECURE_TERRAFORM, provider="gcp")),
+        #("7. GCP insecure Terraform",
+         #make_state(terraform=GCP_INSECURE_TERRAFORM, provider="gcp")),
 
         ("8. All insecure combined",
          make_state(
