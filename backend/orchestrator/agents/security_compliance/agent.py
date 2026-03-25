@@ -1,8 +1,10 @@
+from collections import defaultdict
 from typing import Any
 from backend.orchestrator.agents.base import BaseAgent
 from backend.shared.schemas.pipeline_state import IaCOutput, PipelineState, AuditReport
 from backend.shared.workspace import get_workspace
 from backend.orchestrator.config import settings
+from backend.shared.finding_cache import get_finding_cache
 import json
 import logging
 import os 
@@ -47,7 +49,6 @@ _OPA_BINARY = os.environ.get("OPA_BIN") or (
     r"C:\opa\opa.exe" if os.path.isfile(r"C:\opa\opa.exe") else None
 ) or shutil.which("opa") or shutil.which("opa.exe")
 
-#TODO : Add in persistance for findings
 #TODO : Resolve init timing out issues
 class SecurityAndComplianceAgent(BaseAgent):
     name = "security_compliance"
@@ -55,12 +56,6 @@ class SecurityAndComplianceAgent(BaseAgent):
     required_state_keys = ["iac_output"]
 
     def __init__(self):
-        self.classification_cache = {}
-
-        result = subprocess.run(
-            [r"C:\checkov-env\Scripts\python.exe", "-m", "checkov.main", "--version"],
-            capture_output=True, text=True
-        )
         try:
             result = subprocess.run(
                 [_CHECKOV_PYTHON, "-m", "checkov.main", "--version"],
@@ -157,26 +152,28 @@ class SecurityAndComplianceAgent(BaseAgent):
 
     async def classify_findings(self, findings: list[dict]) -> list[dict]:
         classified = []
-        grouped = {}
+        grouped = defaultdict(list)
         for f in findings:
             key = f"{f.get("tool")}_{f.get("rule_id")}"
-            if key not in grouped:
-                grouped[key] = []
             grouped[key].append(f)
+
+        cache = get_finding_cache()
+
         for key, group in grouped.items():
             sample = group[0]
             rule_id = sample.get("rule_id", "")
-            if key in self.classification_cache:
-                cached = self.classification_cache[key]
-                logger.info(f"[iac_security] Using cached result for classification")
-                classification = cached["result"]
-            elif rule_id.startswith(ALWAYS_UNFIXABLE_RULE_PREFIXES):
+
+            if rule_id.startswith(ALWAYS_UNFIXABLE_RULE_PREFIXES):
                 classification = self.cve_classification(rule_id)
+
+            elif (cached := cache.get(key)) is not None:
+                logger.info(f"[iac_security] Using cached result for classification")
+                classification = cached
+
             else:
                 classification = await self.get_classification(sample)
-                self.classification_cache[key] = {
-                    "result": classification
-                }
+                cache.set(key, classification)
+
             for f in group:
                 f.update(classification)
                 classified.append(f)
