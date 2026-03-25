@@ -2,6 +2,7 @@ from typing import Any
 from backend.orchestrator.agents.base import BaseAgent
 from backend.shared.schemas.pipeline_state import PipelineState, IaCOutput
 from backend.orchestrator.agents.iac_generator.validators import TerraformValidationPipeline
+from backend.shared.workspace import get_workspace
 import logging
 
 logger = logging.getLogger(__name__)
@@ -63,7 +64,8 @@ class IacGeneratorAgent(BaseAgent):
                 logger.warning(f"[iac_generator] attempt {attempt} — empty LLM response")
                 continue
 
-            validation = self.validator.validate(terraform_script, provider)
+            workspace = get_workspace(state.run_id)
+            validation = self.validator.validate(terraform_script, provider, workspace)
             if not validation.passed:
                 logger.warning(
                     f"[iac_generator] attempt {attempt} failed "

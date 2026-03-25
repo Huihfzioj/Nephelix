@@ -117,6 +117,7 @@ class AuditReport(BaseModel):
     high_count: int = 0
     fixable_findings:    list[dict]      = Field(default_factory=list)
     unfixable_findings:  list[dict]      = Field(default_factory=list)
+    common_findings:     list[dict] = Field(default_factory=list)
     exhausted:           bool            = False
 
 class TestReport(BaseModel):
@@ -163,8 +164,6 @@ class PipelineState(BaseModel):
     #-----------Traceability-----------
     logs: list[AgentLog] = Field(default_factory=list)
     error: Optional[str] = None
-    iac_generation_attempts: int = 0
-    iac_max_attempts:        int = 3 
     #-----------IaC generation retry tracking-----------
     iac_generation_attempts: int = 0
     iac_max_attempts: int = 3
