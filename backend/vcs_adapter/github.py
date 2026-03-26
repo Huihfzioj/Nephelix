@@ -19,6 +19,7 @@ from azure.identity import DefaultAzureCredential
 
 from backend.vcs_adapter.base import BaseVCSAdapter
 from backend.shared.config import settings
+from backend.vcs_adapter.base import FileTree
 
 logger = logging.getLogger(__name__)
 
@@ -44,8 +45,39 @@ class GitHubAdapter(BaseVCSAdapter):
         self.aci_client = ContainerInstanceManagementClient(self.credential, AZURE_SUBSCRIPTION_ID)
         self.container_name: str | None = None
         self.clone_successed: bool = False
+        self.api_blueprint: dict | None = None
 
     def clone(self, url: str, token: str = "") -> bool:
+        owner, repo = self.parse_owner_repo(url)
+        logger.info(f"[github_adapter] Phase I: API extraction for {owner}/{repo}")
+        api_blueprint = self.extract_from_api(owner, repo, token)
+        self.api_blueprint = api_blueprint
+        logger.info(f"[github_adapter] api extracted:"
+                    f"lang = {api_blueprint.get('primary_language')}"
+                    f"frameworks = {api_blueprint.get('frameworks')}"
+                    f"deps = {len(api_blueprint.get('dependencies', {}))} packages")
+        
+        needs_deep = self.needs_deep_analysis(api_blueprint)
+        if needs_deep:
+            logger.info(f"[github_adapter] Phase II : launching sandbox for deeper analysis")
+            sandbox_bluepint = self.run_sandbox(url, token)
+            blueprint = self.merge_blueprints(api_blueprint, sandbox_bluepint)
+        else:
+            logger.info(f"[github_adapter] Phase II skipped - API extraction deemed sufficient")
+            blueprint = api_blueprint
+        return FileTree(files = {}, root = "", blueprint_json = blueprint)
+    
+    #TODO : use blueprint class instead of dict
+    def extract_from_api(self, owner: str, repo: str, token: str) -> dict:
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28"
+        }
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return {}
+
+    def run_sandbox(self, url: str, token:str) -> bool: 
         self.container_name = f"helexia-clone-{uuid.uuid4().hex[:12]}"
         self.clone_successed = False
         logger.info(f"[github_adapter] launching sandbox container"

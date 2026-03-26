@@ -1,4 +1,10 @@
 from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+
+@dataclass
+class FileTree:
+    files: dict[str, str]
+    root: str
 
 class BaseVCSAdapter(ABC):
 
