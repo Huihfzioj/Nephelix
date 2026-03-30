@@ -50,6 +50,9 @@ _OPA_BINARY = os.environ.get("OPA_BIN") or (
 ) or shutil.which("opa") or shutil.which("opa.exe")
 
 #TODO : Resolve init timing out issues
+#TODO : add in the safeguard for the policy generation  
+#TODO : add in actual llm to detect security weaknesses
+
 class SecurityAndComplianceAgent(BaseAgent):
     name = "security_compliance"
     description =  "Runs a multi-tool security and compliance audit on the generated IaC files. "
