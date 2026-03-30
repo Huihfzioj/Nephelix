@@ -5,6 +5,7 @@ from backend.shared.schemas.pipeline_state import IaCOutput, PipelineState, Audi
 from backend.shared.workspace import get_workspace
 from backend.orchestrator.config import settings
 from backend.shared.finding_cache import get_finding_cache
+from backend.security.input_safeguard import guard_custom_policy_request
 import json
 import logging
 import os 
@@ -50,6 +51,8 @@ _OPA_BINARY = os.environ.get("OPA_BIN") or (
 ) or shutil.which("opa") or shutil.which("opa.exe")
 
 #TODO : Resolve init timing out issues
+#TODO : add in actual llm to detect security weaknesses
+
 class SecurityAndComplianceAgent(BaseAgent):
     name = "security_compliance"
     description =  "Runs a multi-tool security and compliance audit on the generated IaC files. "
@@ -601,6 +604,10 @@ class SecurityAndComplianceAgent(BaseAgent):
         for i, policy_description in enumerate(custom_policies):
             logger.info(f"[opa] generating custom policy: {policy_description[:60]}")
 
+            safeguard_result = guard_custom_policy_request(policy_description)
+            if safeguard_result.violation:
+                logger.warning(f"[opa] BLOCKED custom policy generation due to safeguard \n CAUSE : {safeguard_result.rationale}")
+                continue
             rego_code = await self._generate_rego(policy_description, provider)
             if not rego_code:
                 logger.warning(f"[opa] LLM failed to generate policy for: {policy_description}")
