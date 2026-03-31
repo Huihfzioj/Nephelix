@@ -1,7 +1,6 @@
 from __future__ import annotations
 import logging
 import os 
-import re
 import time 
 import uuid
 from azure.mgmt.containerinstance import ContainerInstanceManagementClient
@@ -13,14 +12,19 @@ from azure.mgmt.containerinstance.models import (
     ImageRegistryCredential,
     OperatingSystemTypes,
     ResourceRequests,
-    ResourceRequirements,
+    ResourceRequirements
 )
 from azure.identity import DefaultAzureCredential
-
-from backend.vcs_adapter.base import BaseVCSAdapter
+import fnmatch
+import re
+import httpx
+import asyncio
+from base64 import b64decode
+from backend.vcs_adapter.base import BaseVCSAdapter, RepoFile, RepoMeta
 from backend.shared.config import settings
 
 logger = logging.getLogger(__name__)
+GITHUB_API_BASE = "https://api.github.com"
 
 # Azure config
 AZURE_SUBSCRIPTION_ID = settings.AZURE_SUBSCRIPTION_ID
@@ -39,11 +43,25 @@ SANDBOX_TIMEOUT_S     = 180
 
 class GitHubAdapter(BaseVCSAdapter):
 
-    def __init__(self):
+    def __init__(self, token: str = ""):
+        self.token = token
         self.credential = DefaultAzureCredential()
         self.aci_client = ContainerInstanceManagementClient(self.credential, AZURE_SUBSCRIPTION_ID)
         self.container_name: str | None = None
         self.clone_successed: bool = False
+    
+    def headers(self) -> dict:
+        h = {
+            "Accept":               "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "helexia-app"
+        }
+        if self.token:
+            h["Authorization"] = f"Bearer {self.token}"
+        return h
+    
+    def get_client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(headers=self.headers(), timeout=15, follow_redirects=True)
 
     def clone(self, url: str, token: str = "") -> bool:
         self.container_name = f"helexia-clone-{uuid.uuid4().hex[:12]}"
@@ -192,3 +210,72 @@ class GitHubAdapter(BaseVCSAdapter):
     
     def mask_url(self, url: str) -> str:
         return url.split("@")[-1] if "@" in url else url
+    
+    async def get_repo_meta(self, repo_url: str) -> RepoMeta:
+        owner, repo = self.parse_owner_repo(repo_url)
+        async with self.get_client() as client:
+            repo_r, lang_r, topic_r = await asyncio.gather(
+                client.get(f"{GITHUB_API_BASE}/repos/{owner}/{repo}"),
+                client.get(f"{GITHUB_API_BASE}/repos/{owner}/{repo}/languages"),
+                client.get(
+                    f"{GITHUB_API_BASE}/repos/{owner}/{repo}/topics",
+                    headers={**self.headers(),
+                             "Accept": "application/vnd.github.mercy-preview+json"}
+                )
+            )
+        repo_r.raise_for_status()
+        data = repo_r.json()
+        return RepoMeta(
+            name=data["name"],
+            description=data.get("description"),
+            topics=topic_r.json().get("names", []) if topic_r.is_success else [],
+            default_branch=data.get("default_branch", "main"),
+            languages=lang_r.json() if lang_r.is_success else {},
+            stars=data.get("stargazers_count", 0),
+            is_fork=data.get("fork", False)
+        )
+    
+    async def list_files(self, repo_url: str, path: str = "") -> list[RepoFile]:
+        owner, repo = self.parse_owner_repo(repo_url)
+        async with self.get_client() as client:
+            r = await client.get(
+                f"{GITHUB_API_BASE}/repos/{owner}/{repo}/git/trees/HEAD",
+                params={"recursive": "1"}
+            )
+        r.raise_for_status()
+        payload = r.json()
+        if payload.get("truncated"):
+            logger.warning("[github_adapter] tree truncated for %s — large repo", repo_url)
+        tree = payload.get("tree", [])
+        return [
+            RepoFile(path=item["path"])
+            for item in tree 
+            if item["type"] == "blob"
+            and (not path or item["path"].startswith(path))
+        ]
+    
+    async def read_file(self, repo_url: str , path: str) -> str | None:
+        owner, repo = self.parse_owner_repo(repo_url)
+        async with self.get_client() as client:
+            r = await client.get(
+                f"{GITHUB_API_BASE}/repos/{owner}/{repo}/contents/{path}"
+            )
+        if r.status_code == 404:
+            return None
+        r.raise_for_status()
+        data = r.json()
+        if data.get("encoding") == "base64":
+            return b64decode(data["content"]).decode("utf-8", errors="replace")
+        return data.get("content")
+            
+    async def find_files(self, repo_url, pattern):
+        all_files = await self.list_files(repo_url)
+        matched = [f for f in all_files if fnmatch.fnmatch(f.path, pattern)]
+        return matched
+    
+    @staticmethod
+    def parse_owner_repo(repo_url: str) -> tuple[str, str]:
+        m = re.search(r"github\.com[/:]([^/]+)/([^/\s]+?)(?:\.git)?$", repo_url)
+        if not m:
+            raise ValueError(f"Cannot parse GitHub URL: {repo_url}")
+        return m.group(1), m.group(2)
