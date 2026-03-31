@@ -3,6 +3,7 @@ from pathlib import Path
 
 ENV_FILE = Path(__file__).resolve().parent.parent.parent / ".env"
 
+#TODO: change (is deprecated)
 class Settings(BaseSettings):
     GITHUB_TOKEN: str
     AZURE_SUBSCRIPTION_ID: str
