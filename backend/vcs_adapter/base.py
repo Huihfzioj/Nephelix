@@ -6,6 +6,21 @@ class FileTree:
     files: dict[str, str]
     root: str
 
+@dataclass
+class RepoFile:
+    path: str
+    content: str | None = None
+
+@dataclass
+class RepoMeta:
+    name: str
+    description: str | None
+    topics: list[str]
+    default_branch: str
+    languages: dict[str, int]
+    stars: int 
+    is_fork: bool
+
 class BaseVCSAdapter(ABC):
 
     @abstractmethod
@@ -26,3 +41,19 @@ class BaseVCSAdapter(ABC):
         """
         Destroy the isolated env."""
         pass
+
+    @abstractmethod
+    async def get_repo_meta(self, repo_url: str) -> RepoMeta:
+        pass
+
+    @abstractmethod
+    async def list_files(self, repo_url: str, path: str = "") -> list[RepoFile]:
+        pass
+
+    @abstractmethod
+    async def read_file(self, repo_url: str, path: str) -> str | None:
+        pass
+
+    @abstractmethod
+    async def find_files(self, repo_url: str, pattern: str) -> list[RepoFile]:
+        pass 
