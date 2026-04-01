@@ -9,6 +9,7 @@ class ArchitectureType(str, Enum):
     MICROSERVICES = "microservices"
     SERVERLESS = "serverless"
     STATIC = "static"
+    LIBRARY = "library"
     UNKNOWN = "unknown"
 
 class DeploymentStatus(str, Enum):
@@ -84,11 +85,10 @@ class ArchitectureReport(BaseModel):
     build_command: str = ""
     build_output_dir: str = ""
     # Health check (k8s)
-    health_endpoint: str = "/health"
+    health_endpoint: Optional[str] = None
     health_port: int = 0 # 0 = same as first exposed port
-    # Test Tooling
-    test_command: str = ""
-    test_framework: str = ""
+    test_command: Optional[str] = None
+    test_framework: Optional[str] = None
     # Existing IaC hints
     has_dockerfile: bool = False
     has_compose: bool = False

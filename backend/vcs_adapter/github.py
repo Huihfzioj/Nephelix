@@ -14,13 +14,15 @@ from azure.mgmt.containerinstance.models import (
     ResourceRequests,
     ResourceRequirements
 )
+import threading
+import websocket
 from azure.identity import DefaultAzureCredential
 import fnmatch
 import re
 import httpx
 import asyncio
 from base64 import b64decode
-from backend.vcs_adapter.base import BaseVCSAdapter, RepoFile, RepoMeta
+from backend.vcs_adapter.base import BaseVCSAdapter, RepoFile, RepoMeta, ExecResult
 from backend.shared.config import settings
 
 logger = logging.getLogger(__name__)
@@ -48,7 +50,7 @@ class GitHubAdapter(BaseVCSAdapter):
         self.credential = DefaultAzureCredential()
         self.aci_client = ContainerInstanceManagementClient(self.credential, AZURE_SUBSCRIPTION_ID)
         self.container_name: str | None = None
-        self.clone_successed: bool = False
+        self.clone_succeeded: bool = False
     
     def headers(self) -> dict:
         h = {
@@ -65,16 +67,17 @@ class GitHubAdapter(BaseVCSAdapter):
 
     def clone(self, url: str, token: str = "") -> bool:
         self.container_name = f"helexia-clone-{uuid.uuid4().hex[:12]}"
-        self.clone_successed = False
+        self.clone_succeeded = False
         logger.info(f"[github_adapter] launching sandbox container"
                     f"{self.container_name} for {self.mask_url(url)}")
         
         auth_url = self.build_auth_url(url, token)
-        clone_cmd = f"""
-        git clone --depth 1 {auth_url} /repo \
-        && echo 'CLONE_SUCCESS' \
-        || (echo 'CLONE_FAILURE' && exit 1)
-        """
+        clone_cmd = (
+            f"git clone --depth 1 {auth_url} /repo "
+            f"&& echo 'CLONE_SUCCESS' "
+            f"|| echo 'CLONE_FAILURE'; "
+            f"sleep {SANDBOX_TIMEOUT_S}"
+        )
         
         env_vars = []
         if token:
@@ -116,8 +119,8 @@ class GitHubAdapter(BaseVCSAdapter):
             )
             poller.result()
             logger.info(f"[github_adapter] container {self.container_name} created")
-            self.clone_successed = self.wait_for_completion()
-            return self.clone_successed
+            self.clone_succeeded = self.wait_for_completion()
+            return self.clone_succeeded
         
         except Exception as e:
             logger.error(f"[github_adapter] clone failed : {e}")
@@ -128,7 +131,7 @@ class GitHubAdapter(BaseVCSAdapter):
             logger.error("[github_adapter] verify called before clone")
             return False
 
-        if not self.clone_successed:
+        if not self.clone_succeeded:
             logger.error("[github_adapter] clone failed (exit code != 0)")
             logs = self.get_logs()
             logger.error(f"Last logs:\n{logs[-300:]}")
@@ -152,36 +155,23 @@ class GitHubAdapter(BaseVCSAdapter):
         
         finally:
             self.container_name = None
-            self.clone_successed = False
+            self.clone_succeeded = False
     
     def wait_for_completion(self) -> bool:
-        """Polls the container every 5 sec until it reaches terminated state."""
         deadline = time.time() + SANDBOX_TIMEOUT_S
-
         while time.time() < deadline:
             try:
-                group = self.aci_client.container_groups.get(
-                    AZURE_RESOURCE_GROUP,
-                    self.container_name
-                )
-                container = group.containers[0]
-                state_view = container.instance_view
-
-                if state_view and state_view.current_state:
-                    current = state_view.current_state
-                    if current.state == "Terminated":
-                        exit_code = current.exit_code
-                        logger.info(
-                            f"[github_adapter] container terminated"
-                        )
-                        return exit_code == 0
-            
-            except Exception as e:
-                logger.warning(f"[github_adapter] polling error: {e}")
-            
+                logs = self.get_logs()
+                if "CLONE_SUCCESS" in logs:
+                    logger.info("[github_adapter] clone succeeded")
+                    return True
+                if "CLONE_FAILURE" in logs:
+                    logger.error("[github_adapter] clone failed")
+                    return False
+            except Exception as exc:
+                logger.warning("[github_adapter] polling error: %s", exc)
             time.sleep(5)
-        
-        logger.error(f"[github_adapter] container timed out after {SANDBOX_TIMEOUT_S}s")
+        logger.error("[github_adapter] clone timed out after %ds", SANDBOX_TIMEOUT_S)
         return False
     
     def get_logs(self) -> str:
@@ -205,7 +195,7 @@ class GitHubAdapter(BaseVCSAdapter):
             url += ".git"
             
         if token:
-            return "https://github.com/" + url[len("git@github.com:"):]
+            return url.replace("https://", f"https://{token}@")
         return url
     
     def mask_url(self, url: str) -> str:
@@ -240,16 +230,15 @@ class GitHubAdapter(BaseVCSAdapter):
         async with self.get_client() as client:
             r = await client.get(
                 f"{GITHUB_API_BASE}/repos/{owner}/{repo}/git/trees/HEAD",
-                params={"recursive": "1"}
+                params={"recursive": "1"},
             )
         r.raise_for_status()
         payload = r.json()
         if payload.get("truncated"):
-            logger.warning("[github_adapter] tree truncated for %s — large repo", repo_url)
-        tree = payload.get("tree", [])
+            logger.warning("[github_adapter] tree truncated for %s", repo_url)
         return [
             RepoFile(path=item["path"])
-            for item in tree 
+            for item in payload.get("tree", [])
             if item["type"] == "blob"
             and (not path or item["path"].startswith(path))
         ]
@@ -279,3 +268,91 @@ class GitHubAdapter(BaseVCSAdapter):
         if not m:
             raise ValueError(f"Cannot parse GitHub URL: {repo_url}")
         return m.group(1), m.group(2)
+    
+    def exec(self, cmd: list[str], timeout: int = 10):
+        """
+        Execute a command in the running sandbox container via the ACI exec API.
+        Must be called after a successful clone().
+        """
+        if not self.container_name:
+            return ExecResult(stdout="", stderr="no active container", exit_code=1)
+
+        if not self.clone_succeeded:
+            return ExecResult(stdout="", stderr="clone did not succeed", exit_code=1)
+        
+        try:
+            from azure.mgmt.containerinstance.models import (
+                ContainerExecRequest,
+                ContainerExecRequestTerminalSize
+            )
+            exec_response = self.aci_client.containers.execute_command(
+            resource_group_name  = AZURE_RESOURCE_GROUP,
+            container_group_name = self.container_name,
+            container_name       = self.container_name,
+            container_exec_request=ContainerExecRequest(
+                command       = " ".join(cmd),
+                terminal_size = ContainerExecRequestTerminalSize(rows=48, cols=256),
+            ),
+            )
+            stdout = self.ws_collect(
+            ws_uri   = exec_response.web_socket_uri,
+            password = exec_response.password,
+            timeout  = timeout,
+        )
+            return ExecResult(stdout=stdout, stderr="", exit_code=0)
+
+        except Exception as exc:
+            logger.error("[github_adapter] exec failed: %s", exc)
+            return ExecResult(stdout="", stderr=str(exc), exit_code=1)
+        
+    def ws_collect(self, ws_uri: str, password: str, timeout: int) -> str:
+        """
+        Connect to the ACI exec WebSocket, send the password to authenticate,
+        collect all output until the socket closes, and return it as a string.
+
+        ACI exec WebSocket protocol:
+        1. Connect to ws_uri
+        2. Send the password string as the very first message
+        3. Read output messages until the connection closes
+        """
+        chunks: list[str] = []
+        done   = threading.Event()
+
+        def on_open(ws):
+            ws.send(password)
+
+        def on_message(ws, message):
+            if isinstance(message, bytes):
+                chunks.append(message.decode("utf-8", errors="replace"))
+            else:
+                chunks.append(message)
+
+        def on_close(ws, close_status_code, close_msg):
+            done.set()
+
+        def on_error(ws, error):
+            logger.warning("[github_adapter] websocket error: %s", error)
+            done.set()
+
+        app = websocket.WebSocketApp(
+            ws_uri,
+            on_open    = on_open,
+            on_message = on_message,
+            on_close   = on_close,
+            on_error   = on_error,
+        )
+
+        thread = threading.Thread(
+            target = app.run_forever,
+            kwargs = {"ping_interval": 0},
+            daemon = True,
+        )
+        thread.start()
+
+        finished = done.wait(timeout=timeout)
+        if not finished:
+            logger.warning("[github_adapter] exec timed out after %ds, closing", timeout)
+            app.close()
+
+        thread.join(timeout=2)
+        return "".join(chunks)
