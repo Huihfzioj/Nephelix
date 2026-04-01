@@ -21,6 +21,16 @@ class RepoMeta:
     stars: int 
     is_fork: bool
 
+@dataclass
+class ExecResult:
+    stdout: str
+    stderr: str
+    exit_code: int
+
+    @property
+    def ok(self) -> bool:
+        return self.exit_code == 0
+
 class BaseVCSAdapter(ABC):
 
     @abstractmethod
