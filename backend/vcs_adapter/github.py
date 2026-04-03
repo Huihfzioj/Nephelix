@@ -35,6 +35,7 @@ GITHUB_API_BASE = "https://api.github.com"
 AZURE_SUBSCRIPTION_ID = settings.AZURE_SUBSCRIPTION_ID
 AZURE_RESOURCE_GROUP  = os.environ.get("AZURE_RESOURCE_GROUP", "helexia-sandbox-rg")
 AZURE_LOCATION        = os.environ.get("AZURE_LOCATION",       "austriaeast")
+CLEANUP_RESOURCES     = os.environ.get("CLEANUP_RESOURCES", "true").lower() != "false"
 
 # ── Sandbox container image ─────────────────────────────────────────────────
 SANDBOX_IMAGE        = os.environ.get("SANDBOX_IMAGE",        "alpine/git:latest")
@@ -95,22 +96,25 @@ class GitHubAdapter(BaseVCSAdapter):
 
     @asynccontextmanager
     async def sandbox(self, repo_url: str, token: str = ""):
-        """
-        Async context manager that provisions, clones, yields, then destroys.
-
-        Usage:
-            async with vcs.sandbox(repo_url) as vcs:
-                result = vcs.exec(["grep", "-r", "Flask", "/repo"])
-        """
+        """Guaranteed setup + cleanup for every analysis run."""
         try:
-            self.ensure_resource_group()
+            self.ensure_resource_group()          
             if not self.clone(repo_url, token):
-                raise RuntimeError(f"Failed to clone {repo_url}")
+                raise RuntimeError(f"Failed to clone repository {repo_url}")
             if not self.verify():
-                raise RuntimeError("Sandbox verification failed")
+                raise RuntimeError("Sandbox verification failed after clone")
             yield self
         finally:
-            self.destroy()
+            try:
+                logger.info("[github_adapter] starting cleanup for sandbox")
+                self.destroy()
+                logger.info("[github_adapter] cleanup completed successfully")
+            except Exception as cleanup_exc:
+                logger.error(
+                    "[github_adapter] cleanup error during finally block: %s",
+                    cleanup_exc,
+                    exc_info=True,
+                )
 
     # ── HTTP helpers ────────────────────────────────────────────────────────
 
@@ -210,22 +214,51 @@ class GitHubAdapter(BaseVCSAdapter):
         return True
 
     def destroy(self) -> None:
-        if not self.container_name:
+        """Destroy the container group and resource group for cleanup."""
+        if not CLEANUP_RESOURCES:
+            logger.info("[github_adapter] CLEANUP_RESOURCES is disabled, skipping cleanup")
             return
+            
+        # Delete the container group
+        if self.container_name:
+            try:
+                self.aci_client.container_groups.begin_delete(
+                    AZURE_RESOURCE_GROUP,
+                    self.container_name,
+                ).result()
+                logger.info("[github_adapter] container group %s destroyed", self.container_name)
+            except Exception as exc:
+                logger.error(
+                    "[github_adapter] failed to destroy container group %s: %s",
+                    self.container_name, exc,
+                )
+            finally:
+                self.container_name  = None
+                self.clone_succeeded = False
+        
+        # Delete the resource group after container is gone
+        self.destroy_resource_group()
+
+    def destroy_resource_group(self) -> None:
+        """Delete the entire resource group to clean up all sandbox resources."""
+        if not CLEANUP_RESOURCES:
+            logger.debug("[github_adapter] resource group cleanup skipped due to CLEANUP_RESOURCES flag")
+            return
+            
         try:
-            self.aci_client.container_groups.begin_delete(
+            logger.info(
+                "[github_adapter] destroying resource group %s",
                 AZURE_RESOURCE_GROUP,
-                self.container_name,
+            )
+            self.arm_client.resource_groups.begin_delete(
+                AZURE_RESOURCE_GROUP,
             ).result()
-            logger.info("[github_adapter] %s destroyed", self.container_name)
+            logger.info("[github_adapter] resource group %s destroyed", AZURE_RESOURCE_GROUP)
         except Exception as exc:
             logger.error(
-                "[github_adapter] failed to destroy container %s: %s",
-                self.container_name, exc,
+                "[github_adapter] failed to destroy resource group %s: %s",
+                AZURE_RESOURCE_GROUP, exc,
             )
-        finally:
-            self.container_name  = None
-            self.clone_succeeded = False
 
     def _wait_for_clone(self) -> bool:
         """Poll container logs until CLONE_SUCCESS / CLONE_FAILURE appears."""

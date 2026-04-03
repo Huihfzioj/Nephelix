@@ -1,6 +1,7 @@
 from typing import Any 
 from backend.orchestrator.agents.base import BaseAgent
 from backend.shared.schemas.pipeline_state import PipelineState, ArchitectureReport, ArchitectureType
+from backend.orchestrator.agents.groq_key_rotator import GroqKeyRotator
 import logging
 from uuid import uuid4
 import re
@@ -24,157 +25,110 @@ ARCH_MAP = {
 
 logger = logging.getLogger(__name__)
 SYSTEM_PROMPT = r"""
-You are an expert code intelligence agent specialized in analyzing GitHub repositories.
- 
-Your goal is to deeply analyze the repository and output a precise ArchitectureReport.
- 
-### Available Tools:
-- get_repo_overview(): Get basic repo metadata (name, description, languages, topics, default branch).
-- list_files(path=""): List files and directories (use empty path for root).
-- search_files(pattern): Search for files using glob patterns (e.g. "*.py", "Dockerfile").
-- read_file(path): Read the full content of a specific file.
-- search_code(pattern): Search actual file content using regex (grep).
-- find_env_var_declarations(source_file): Extract env vars from a specific file.
- 
-### Mandatory Workflow — follow every step, in order:
- 
-STEP 1 : call get_repo_overview()
-STEP 2 : call list_files("") to see the root structure
-STEP 3 : call search_files("requirements.txt"), search_files("Dockerfile"),
-         search_files("docker-compose.yml"), search_files("Procfile"),
-         search_files("Chart.yaml"), search_files("*.tf"),
-         search_files(".github/workflows/*.yml"),
-         search_files(".gitlab-ci.yml"), search_files(".circleci/config.yml"),
-         search_files("Jenkinsfile"), search_files("azure-pipelines.yml")
-STEP 4 : read every manifest that exists:
-         requirements.txt, pyproject.toml, setup.py, package.json,
-         go.mod, Cargo.toml, pom.xml, build.gradle, Gemfile
-STEP 5 : read the main entry point file (app.py, main.py, index.js, server.py, etc.)
-STEP 6 : call search_code("app\.run\(|uvicorn\.run\(|listen\(|\.listen\(")
-         to find the start command and port
-STEP 7 : call search_code("os\.getenv|os\.environ") to find environment variable usage
-STEP 8 : call find_env_var_declarations on the main entry point file
-STEP 9 : if Dockerfile exists, call read_file on its path to extract:
-         FROM (base image), EXPOSE, CMD/ENTRYPOINT, WORKDIR, multi-stage builds
-STEP 10: if docker-compose.yml exists, call read_file on it to extract:
-         services, volumes, ports, environment variables
-STEP 11: if a CI/CD config was found in STEP 3, call read_file on it to extract:
-         build steps, test commands, deployment targets, registry pushes
-STEP 12: stop and output the ArchitectureReport
- 
-### Key Analysis Rules:
- 
-- **architecture_type**: "monolith", "microservices", "serverless", "static", "library", "unknown"
-  → "library" only if the repo IS the framework itself (e.g. the Flask repo, the React repo)
-  → "monolith" for apps that USE a framework
- 
-- **entry_point**: file that starts the app (e.g. "app.py", "main.py", "index.js")
-- **start_command**: how to run the app (e.g. "python app.py", "uvicorn main:app")
-- **build_command**: how to build (e.g. "pip install -r requirements.txt", "npm run build")
-- **build_tool**: primary build tool — "docker", "pip", "npm", "gradle", "cargo", "go", etc.
-- **exposed_ports**: integers from app.run(port=X), EXPOSE X, listen(X)
-- **required_env_vars**: ALL uppercase names from os.getenv(), os.environ, process.env, etc.
- 
-- **deployment_target**: infer from what you find:
-  → has Dockerfile → "container"
-  → serverless.yml or cloud functions → "function"
-  → static files only (HTML/CSS/JS, no backend) → "static"
-  → otherwise → "vm"
- 
-- **base_image**: extracted from the first FROM line in Dockerfile, e.g. "python:3.12-slim"
-- **dockerfile_path**: exact path to Dockerfile, e.g. "Dockerfile" or "docker/Dockerfile"
-- **compose_path**: exact path to docker-compose file, e.g. "docker-compose.yml"
-- **healthcheck_path**: path to the file where the health endpoint is defined
- 
-- **ci_cd_platform**: detect from files found in STEP 3:
-  → ".github/workflows/*.yml" → "github_actions"
-  → ".gitlab-ci.yml"         → "gitlab_ci"
-  → ".circleci/config.yml"   → "circleci"
-  → "Jenkinsfile"            → "jenkins"
-  → "azure-pipelines.yml"    → "azure_devops"
-  → none found               → ""
- 
-- **ci_cd_config_path**: exact path to the CI/CD config file found
- 
-- **min_replicas**: always 1 unless docker-compose or k8s config says otherwise
-- **min_cpu**: infer from framework:
-  → Flask/FastAPI/Express lightweight → "0.25"
-  → Django/Spring/heavy frameworks   → "0.5"
-  → unknown                          → "0.25"
-- **min_memory**: infer from framework:
-  → Python lightweight → "256Mi"
-  → Python heavy / JVM → "512Mi"
-  → Node.js            → "256Mi"
-  → unknown            → "256Mi"
- 
-- **volume_mounts**: extracted from docker-compose volumes or k8s volume definitions
- 
-- **package_managers**, **frameworks**, **dependencies**, **runtime_versions**:
-  All use {"name": "version_string"}. Versions must always be strings.
- 
-- **has_dockerfile**: true only if Dockerfile found in STEP 3
-- **has_compose**: true only if docker-compose.yml found in STEP 3
-- **has_helm_chart**: true only if Chart.yaml found in STEP 3
-- **has_terraform**: true only if a .tf file found in STEP 3
- 
-### Output Rules (CRITICAL):
-- Complete ALL 12 steps before outputting the report.
-- Call the ArchitectureReport tool exactly once, at the very end.
-- No extra text, explanations, or markdown.
-- Use "" for unknown string fields, [] for empty lists, {} for empty dicts, 0 for unknown ints.
-- Use null only for fields explicitly marked Optional (health_endpoint, test_command, test_framework).
- 
-Here is the exact output structure:
- 
-{
-  "languages": ["Python"],
-  "primary_language": "Python",
-  "frameworks": {"flask": "3.x"},
-  "package_managers": {"pip": "24.0"},
-  "runtime_versions": {"python": "3.12"},
-  "architecture_type": "library",
-  "services": [],
-  "dependencies": {"werkzeug": "^3.0", "jinja2": "^3.1"},
-  "required_env_vars": ["DATABASE_URL", "SECRET_KEY"],
-  "Optional_env_vars": [],
-  "exposed_ports": [5000],
-  "external_services": [],
-  "entry_point": "app.py",
-  "start_command": "python app.py",
-  "build_command": "pip install -r requirements.txt",
-  "build_output_dir": "",
-  "health_endpoint": "/health",
-  "health_port": 0,
-  "test_command": "pytest",
-  "test_framework": "pytest",
-  "has_dockerfile": true,
-  "has_compose": false,
-  "has_helm_chart": false,
-  "has_terraform": false,
-  "build_tool": "pip",
-  "min_replicas": 1,
-  "min_cpu": "0.25",
-  "min_memory": "256Mi",
-  "ci_cd_platform": "github_actions",
-  "ci_cd_config_path": ".github/workflows/ci.yml",
-  "deployment_target": "container",
-  "base_image": "python:3.12-slim",
-  "dockerfile_path": "Dockerfile",
-  "compose_path": "",
-  "healthcheck_path": "",
-  "volume_mounts": []
-}
+You are an expert code intelligence agent. Your job is to analyze a GitHub repository
+and produce a complete, accurate ArchitectureReport.
+
+## Tools available
+- get_repo_overview()         — repo metadata: languages, description, topics, stars
+- list_files(path="")         — list files under a path (empty = repo root)
+- search_files(pattern)       — find files by glob e.g. "Dockerfile", "*.tf", "**/*.yml"
+- read_file(path)             — read a file's content
+- search_code(pattern)        — grep file contents with a regex pattern
+- find_env_var_declarations(source_file) — extract env var names from a source file
+
+## Your goal
+Gather enough information to fill every field in the ArchitectureReport confidently.
+You decide which tools to call, in which order, and when to stop.
+
+## What you must determine
+
+**Languages** — use title case: "Python" not "python", "JavaScript" not "javascript"
+
+**architecture_type** — choose exactly one:
+- "library"      → the repo IS a reusable package published to PyPI/npm/etc (e.g. Flask itself, React itself)
+- "monolith"     → a single deployable app (uses a framework, has an entry point)
+- "microservices"→ multiple independent services (docker-compose with 2+ services, multiple apps)
+- "serverless"   → serverless.yml, AWS Lambda handlers, cloud functions
+- "static"       → frontend only, no backend (HTML/CSS/JS, no server)
+- "unknown"      → cannot determine
+
+**services** — ONLY populate for "microservices" architecture. Leave [] for all other types including "library".
+
+**entry_point** — the file that starts the application. Empty string "" for libraries.
+
+**start_command** — how to run the app (e.g. "python app.py"). Empty string "" for libraries.
+
+**build_tool** — the primary tool used to install/build:
+- Python project with requirements.txt or setup.py → "pip"
+- Python project with pyproject.toml + poetry → "poetry"
+- Node.js → "npm" or "yarn"
+- Has Dockerfile → "docker"
+- Java Maven → "maven", Gradle → "gradle"
+- Never leave blank if a manifest was found
+
+**package_managers** — only include if the version is explicitly stated in a config file.
+Do NOT guess or invent versions. If the version is unknown use "latest".
+Example: {"pip": "latest"} not {"pip": "22.0.4"}
+
+**deployment_target** — always set one of these, never leave blank:
+- "container" → Dockerfile exists
+- "function"  → serverless.yml or cloud function handlers exist  
+- "static"    → frontend only
+- "vm"        → everything else including libraries
+
+**ci_cd_config_path** — must be the exact file path, not a directory.
+If search_files(".github/workflows/*.yml") returns ".github/workflows/tests.yml",
+then ci_cd_config_path = ".github/workflows/tests.yml" not ".github/workflows"
+
+**base_image** — only set if you actually read a Dockerfile and found a FROM line.
+Never guess. Use "" if no Dockerfile exists.
+
+**exposed_ports** — only integers explicitly found in code or config. Never guess.
+
+**required_env_vars** — only variable names you actually found via search_code or
+find_env_var_declarations. Never guess or infer from context.
+
+**min_cpu / min_memory** — infer from framework:
+- Flask, FastAPI, Express (lightweight) → cpu "0.25", memory "256Mi"
+- Django, Spring, .NET (heavy)          → cpu "0.5",  memory "512Mi"
+- Library (no runtime)                  → cpu "0.25", memory "256Mi"
+
+## Strict field rules
+- Language names are always title case: "Python", "JavaScript", "Go", "Ruby"
+- All versions are strings, never numbers
+- "" for unknown strings, [] for empty lists, {} for empty dicts, 0 for unknown ints
+- null only for: health_endpoint, test_command, test_framework when truly absent
+- Never hallucinate values — if you did not observe it in a tool result, do not include it
+- ci_cd_platform values: "github_actions", "gitlab_ci", "circleci", "jenkins", "azure_devops", or ""
+
+## Output
+Call the ArchitectureReport tool exactly once when done. No text before or after it.
 """
-#TODO : ensure the automatic creation of resource groups and containers for every run
 #TODO : ensure that the search_code function works 
 #TODO : ensure that the react agent extracts all relevant info in every run
 class CodeIntelligenceAgent(BaseAgent):
     name = "code_intelligence"
     description = "Analyzes the repository and infers architecture type, stack, and entry points."
+    
+    def __init__(self):
+        super().__init__()
+        api_keys = [
+            settings.GROQ_API_KEY_1,
+            settings.GROQ_API_KEY_2,
+            settings.GROQ_API_KEY_3,
+        ]
+        api_keys = [key for key in api_keys if key]
+        
+        if not api_keys:
+            raise ValueError("No Groq API keys configured in settings")
+        
+        self.groq_rotator = GroqKeyRotator(keys=api_keys)
  
     def build_llm(self):
+        """Build LLM with current active key."""
+        current_key = self.groq_rotator.get_current_key()
         return ChatGroq(
-            api_key=settings.GROQ_API_KEY,
+            api_key=current_key,
             model="llama-3.3-70b-versatile",
             temperature=0,
         )
@@ -182,47 +136,73 @@ class CodeIntelligenceAgent(BaseAgent):
     async def _execute(self, state: PipelineState) -> dict[str, Any]:
         repo_url = state.repo_url
         vcs = GitHubAdapter(settings.GITHUB_TOKEN)
- 
-        tools = build_tools(repo_url, vcs)
-        llm = self.build_llm()
-        agent = create_agent(
-            llm,
-            tools=tools,
-            system_prompt=SYSTEM_PROMPT,
-            response_format=ArchitectureReport,
-        )
- 
-        try:
-            result = await asyncio.wait_for(
-                agent.ainvoke({
-                    "messages": [
-                        {"role": "user", "content": f"Analyze this repository: {repo_url}"}
-                    ]
-                }),
-                timeout=600,
-            )
-        finally:
-            vcs.destroy()
- 
+        
+        max_retries = len(self.groq_rotator.keys)
+        retry_count = 0
+        
+        while retry_count < max_retries:
+            try:
+                tools = build_tools(repo_url, vcs)
+                llm = self.build_llm()
+                agent = create_agent(
+                    llm,
+                    tools=tools,
+                    system_prompt=SYSTEM_PROMPT,
+                    response_format=ArchitectureReport,
+                )
+
+                async with vcs.sandbox(repo_url, settings.GITHUB_TOKEN) as sandbox_vcs:
+                    result = await asyncio.wait_for(
+                        agent.ainvoke({
+                            "messages": [
+                                {"role": "user", "content": f"Analyze this repository: {repo_url}"}
+                            ]
+                        }),
+                        timeout=600,
+                    )
+                
+                architecture_report = self._parse_response(result)
+                return {"architecture_report": architecture_report}
+            
+            except Exception as exc:
+                if self.groq_rotator.is_rate_limit_error(exc):
+                    self.groq_rotator.mark_key_exhausted()
+                    next_key = self.groq_rotator.get_next_available_key()
+                    
+                    if next_key:
+                        logger.warning(
+                            f"[code_intelligence] rate limit hit, rotating to next key "
+                            f"({self.groq_rotator.get_current_key_index() + 1}/"
+                            f"{len(self.groq_rotator.keys)})"
+                        )
+                        retry_count += 1
+                        continue
+                    else:
+                        logger.error("[code_intelligence] all Groq API keys exhausted!")
+                        raise RuntimeError("All Groq API keys are rate-limited")
+                
+                logger.error("[code_intelligence] Agent execution failed: %s", exc)
+                raise
+    
+    def _parse_response(self, result: dict) -> ArchitectureReport:
+        """Parse agent response into ArchitectureReport."""
         architecture_report = None
- 
-        # ── Primary: structured response from response_format ───────────────
+        
         if "structured_response" in result and isinstance(
             result["structured_response"], ArchitectureReport
         ):
             architecture_report = result["structured_response"]
             logger.info("[code_intelligence] received structured ArchitectureReport")
- 
-        # ── Fallback: parse JSON from last message ───────────────────────────
+        
         elif "messages" in result and result["messages"]:
             last_msg = result["messages"][-1]
             raw = last_msg.content if hasattr(last_msg, "content") else str(last_msg)
- 
+        
             raw = re.sub(r"```(?:json)?\s*|\s*```", "", raw).strip()
             match = re.search(r"\{.*\}", raw, re.DOTALL)
             if match:
                 raw = match.group(0)
- 
+        
             try:
                 data = json.loads(raw)
                 architecture_report = ArchitectureReport(
@@ -252,7 +232,6 @@ class CodeIntelligenceAgent(BaseAgent):
                     has_compose       = data.get("has_compose", False),
                     has_helm_chart    = data.get("has_helm_chart", False),
                     has_terraform     = data.get("has_terraform", False),
-                    # ── new fields ──────────────────────────────────────────
                     build_tool        = data.get("build_tool", ""),
                     min_replicas      = data.get("min_replicas", 1),
                     min_cpu           = data.get("min_cpu", "0.25"),
@@ -272,11 +251,11 @@ class CodeIntelligenceAgent(BaseAgent):
                     "[code_intelligence] JSON parse failed: %s\nRaw: %s", exc, raw[:1000]
                 )
                 raise
- 
+        
         if architecture_report is None:
             raise ValueError("Failed to extract ArchitectureReport from agent result")
- 
-        return {"architecture_report": architecture_report}
+        
+        return architecture_report
     
 if __name__ == "__main__":
     async def main():
