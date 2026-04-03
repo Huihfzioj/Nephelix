@@ -151,34 +151,68 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
     @tool
     async def search_code(pattern: str) -> str:
         """
-        Search the ACTUAL CONTENT of files in the repository using regex (grep).
-        Use this to find ports, frameworks, env variable usage, start commands,
-        base images, and CI/CD deployment targets.
+        Search file contents across the repository using a regex pattern (grep).
+        Use for finding: ports, framework usage, start commands, env var references,
+        CI/CD deployment targets (docker push, kubectl apply, helm upgrade).
  
-        Call this for:
-          - Ports:      r"app\\.run\\(port=|uvicorn\\.run\\(|listen\\("
-          - Env vars:   r"os\\.getenv|os\\.environ"
-          - Frameworks: r"FastAPI|Flask|Django|Express|Spring"
-          - CI targets: r"docker push|kubectl apply|helm upgrade"
+        Examples:
+          search_code("app\\.run\\(port=|uvicorn\\.run\\(")
+          search_code("os\\.getenv|os\\.environ|process\\.env")
+          search_code("FastAPI|Flask|Django|Express|Spring")
+          search_code("docker push|kubectl apply|helm upgrade")
  
         Args:
-            pattern: extended regex pattern to grep for across all source files
+            pattern: extended regex pattern
         """
-        if not getattr(vcs, "clone_succeeded", False):
-            # No sandbox available — fall back to GitHub API search
-            results = await vcs.search_code(repo_url, pattern)
-            if not results:
-                return f"No matches found for pattern: {pattern}"
-            return "\n".join(results[:50])
+        if getattr(vcs, "clone_succeeded", False):
+            # Sandbox available — grep inside the container off the event loop
+            loop = asyncio.get_event_loop()
+            results = await loop.run_in_executor(None, vcs.grep_repo, pattern)
+        else:
+            # No sandbox — GitHub API code search (returns matching file paths only,
+            # not line content, since the API doesn't support full regex grep)
+            logger.warning(
+                "[search_code] sandbox not available, falling back to GitHub API "
+                "keyword search — regex patterns are not supported"
+            )
+            results = await vcs.search_code_api(repo_url, pattern)
  
-        # Sandbox available — run real grep via exec(), off the event loop
-        loop = asyncio.get_event_loop()
-        results = await loop.run_in_executor(
-            None, vcs._search_code_sync, pattern
-        )
         if not results:
             return f"No matches found for pattern: {pattern}"
         return "\n".join(results)
+    
+    @tool
+    async def get_dependencies() -> str:
+        """
+        Run Syft SBOM analysis on the cloned repository.
+        Returns all detected packages with exact versions across any ecosystem:
+        Python (pip/poetry/conda), Node.js (npm/yarn), Go, Rust, Java, Ruby, .NET.
+ 
+        Use this as the primary source for:
+          - dependencies (the packages the project uses)
+          - runtime_versions (look for python, node, go entries)
+          - frameworks (look for flask, django, fastapi, express, spring, etc.)
+ 
+        Only available when the repository has been cloned into the sandbox.
+        If it returns an error, fall back to read_file on manifest files.
+        """
+        if not getattr(vcs, "clone_succeeded", False):
+            return (
+                "Syft not available: repository not cloned into sandbox. "
+                "Fall back to read_file on requirements.txt, package.json, etc."
+            )
+ 
+        loop = asyncio.get_event_loop()
+        sbom = await loop.run_in_executor(None, vcs.run_syft)
+ 
+        if not sbom or not sbom.get("packages"):
+            return (
+                "Syft found no packages. "
+                "Fall back to read_file on manifest files (requirements.txt, "
+                "pyproject.toml, package.json, go.mod, Cargo.toml, etc.)"
+            )
+ 
+        return json.dumps(sbom["packages"])
  
     return [
         get_repo_overview,
@@ -187,4 +221,5 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
         search_code,
         search_files,
         find_env_var_declarations,
+        get_dependencies
     ]

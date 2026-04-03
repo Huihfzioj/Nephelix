@@ -5,6 +5,7 @@ import time
 import uuid
 import threading
 import fnmatch
+import json
 import re
 import httpx
 import asyncio
@@ -31,13 +32,13 @@ from backend.shared.config import settings
 logger = logging.getLogger(__name__)
 GITHUB_API_BASE = "https://api.github.com"
 
-# ── Azure config ────────────────────────────────────────────────────────────
+# ── Azure config ─────────────────────────────────────────────────────────────
 AZURE_SUBSCRIPTION_ID = settings.AZURE_SUBSCRIPTION_ID
 AZURE_RESOURCE_GROUP  = os.environ.get("AZURE_RESOURCE_GROUP", "helexia-sandbox-rg")
 AZURE_LOCATION        = os.environ.get("AZURE_LOCATION",       "austriaeast")
 CLEANUP_RESOURCES     = os.environ.get("CLEANUP_RESOURCES", "true").lower() != "false"
 
-# ── Sandbox container image ─────────────────────────────────────────────────
+# ── Sandbox container image ───────────────────────────────────────────────────
 SANDBOX_IMAGE        = os.environ.get("SANDBOX_IMAGE",        "alpine/git:latest")
 SANDBOX_ACR_SERVER   = os.environ.get("SANDBOX_ACR_SERVER",   "")
 SANDBOX_ACR_USERNAME = os.environ.get("SANDBOX_ACR_USERNAME", "")
@@ -46,59 +47,58 @@ SANDBOX_ACR_PASSWORD = os.environ.get("SANDBOX_ACR_PASSWORD", "")
 SANDBOX_CPU_CORES = 0.5
 SANDBOX_MEMORY_GB = 1.0
 
-# Must be longer than the agent's asyncio.wait_for timeout (300s in agent.py).
-# The container sleeps for this long after cloning so exec() calls remain valid.
-SANDBOX_TIMEOUT_S = 420   # 7 min — safely covers the 300s agent timeout
+# Must be longer than the agent's asyncio.wait_for timeout (600s in agent.py).
+SANDBOX_TIMEOUT_S = 720  # 12 min — safely covers the 600s agent timeout
 
 
 class GitHubAdapter(BaseVCSAdapter):
 
     def __init__(self, token: str = ""):
-        self.token = token
-        self.credential  = DefaultAzureCredential()
-        self.aci_client  = ContainerInstanceManagementClient(
+        self.token          = token
+        self.credential     = DefaultAzureCredential()
+        self.aci_client     = ContainerInstanceManagementClient(
             self.credential, AZURE_SUBSCRIPTION_ID
         )
-        self.arm_client  = ResourceManagementClient(
+        self.arm_client     = ResourceManagementClient(
             self.credential, AZURE_SUBSCRIPTION_ID
         )
-        self.container_name:   str | None = None
-        self.clone_succeeded:  bool       = False
+        self.container_name:  str | None = None
+        self.clone_succeeded: bool       = False
 
-    # ── Infrastructure provisioning ─────────────────────────────────────────
+    # ── Infrastructure provisioning ───────────────────────────────────────────
 
     def ensure_resource_group(self) -> None:
         """
         Create the resource group if it does not already exist.
-        Idempotent — safe to call on every run.
+        Uses create_or_update which is atomic and idempotent.
         """
-        existing = [
-            rg.name
-            for rg in self.arm_client.resource_groups.list()
-        ]
-        if AZURE_RESOURCE_GROUP not in existing:
-            logger.info(
-                "[github_adapter] creating resource group %s in %s",
-                AZURE_RESOURCE_GROUP, AZURE_LOCATION,
-            )
-            self.arm_client.resource_groups.create_or_update(
-                AZURE_RESOURCE_GROUP,
-                {"location": AZURE_LOCATION},
-            )
-            logger.info("[github_adapter] resource group created")
-        else:
-            logger.debug(
-                "[github_adapter] resource group %s already exists",
-                AZURE_RESOURCE_GROUP,
-            )
+        logger.info(
+            "[github_adapter] ensuring resource group %s exists in %s",
+            AZURE_RESOURCE_GROUP, AZURE_LOCATION,
+        )
+        self.arm_client.resource_groups.create_or_update(
+            AZURE_RESOURCE_GROUP,
+            {"location": AZURE_LOCATION},
+        )
+        logger.info("[github_adapter] resource group ready")
 
-    # ── Context manager — guaranteed destroy ────────────────────────────────
+    # ── Context manager — guaranteed destroy ──────────────────────────────────
 
     @asynccontextmanager
     async def sandbox(self, repo_url: str, token: str = ""):
-        """Guaranteed setup + cleanup for every analysis run."""
+        """
+        Async context manager that:
+          1. Creates the resource group if it doesn't exist
+          2. Spins up the ACI container, installs syft, and clones the repo
+          3. Yields self so callers can use exec() / grep_repo() / run_syft()
+          4. Destroys the container (and optionally the resource group) in finally
+
+        Usage:
+            async with vcs.sandbox(repo_url) as vcs:
+                sbom = vcs.run_syft()
+        """
         try:
-            self.ensure_resource_group()          
+            self.ensure_resource_group()
             if not self.clone(repo_url, token):
                 raise RuntimeError(f"Failed to clone repository {repo_url}")
             if not self.verify():
@@ -106,17 +106,15 @@ class GitHubAdapter(BaseVCSAdapter):
             yield self
         finally:
             try:
-                logger.info("[github_adapter] starting cleanup for sandbox")
+                logger.info("[github_adapter] starting sandbox cleanup")
                 self.destroy()
-                logger.info("[github_adapter] cleanup completed successfully")
-            except Exception as cleanup_exc:
+                logger.info("[github_adapter] sandbox cleanup completed")
+            except Exception as exc:
                 logger.error(
-                    "[github_adapter] cleanup error during finally block: %s",
-                    cleanup_exc,
-                    exc_info=True,
+                    "[github_adapter] cleanup error: %s", exc, exc_info=True
                 )
 
-    # ── HTTP helpers ────────────────────────────────────────────────────────
+    # ── HTTP helpers ──────────────────────────────────────────────────────────
 
     def headers(self) -> dict:
         h = {
@@ -131,7 +129,7 @@ class GitHubAdapter(BaseVCSAdapter):
     def get_client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(headers=self.headers(), timeout=15, follow_redirects=True)
 
-    # ── Sandbox lifecycle ────────────────────────────────────────────────────
+    # ── Sandbox lifecycle ─────────────────────────────────────────────────────
 
     def clone(self, url: str, token: str = "") -> bool:
         self.container_name  = f"helexia-clone-{uuid.uuid4().hex[:12]}"
@@ -142,8 +140,11 @@ class GitHubAdapter(BaseVCSAdapter):
             self.container_name, self.mask_url(url),
         )
 
-        auth_url  = self.build_auth_url(url, token or self.token)
+        auth_url = self.build_auth_url(url, token or self.token)
         clone_cmd = (
+            f"apk add --no-cache curl && "
+            f"curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh "
+            f"| sh -s -- -b /usr/local/bin && "
             f"git clone --depth 1 {auth_url} /repo "
             f"&& echo 'CLONE_SUCCESS' "
             f"|| echo 'CLONE_FAILURE'; "
@@ -207,26 +208,27 @@ class GitHubAdapter(BaseVCSAdapter):
             return False
         if not self.clone_succeeded:
             logger.error("[github_adapter] clone failed (exit code != 0)")
-            logs = self.get_logs()
-            logger.error("Last logs:\n%s", logs[-300:])
+            logger.error("Last logs:\n%s", self.get_logs()[-300:])
             return False
         logger.info("[github_adapter] clone verified successfully")
         return True
 
     def destroy(self) -> None:
-        """Destroy the container group and resource group for cleanup."""
+        """Delete the container group. Optionally delete the resource group."""
         if not CLEANUP_RESOURCES:
-            logger.info("[github_adapter] CLEANUP_RESOURCES is disabled, skipping cleanup")
+            logger.info("[github_adapter] CLEANUP_RESOURCES disabled, skipping")
             return
-            
-        # Delete the container group
+
         if self.container_name:
             try:
                 self.aci_client.container_groups.begin_delete(
                     AZURE_RESOURCE_GROUP,
                     self.container_name,
                 ).result()
-                logger.info("[github_adapter] container group %s destroyed", self.container_name)
+                logger.info(
+                    "[github_adapter] container group %s destroyed",
+                    self.container_name,
+                )
             except Exception as exc:
                 logger.error(
                     "[github_adapter] failed to destroy container group %s: %s",
@@ -235,25 +237,23 @@ class GitHubAdapter(BaseVCSAdapter):
             finally:
                 self.container_name  = None
                 self.clone_succeeded = False
-        
-        # Delete the resource group after container is gone
-        self.destroy_resource_group()
 
-    def destroy_resource_group(self) -> None:
+        self._destroy_resource_group()
+
+    def _destroy_resource_group(self) -> None:
         """Delete the entire resource group to clean up all sandbox resources."""
         if not CLEANUP_RESOURCES:
-            logger.debug("[github_adapter] resource group cleanup skipped due to CLEANUP_RESOURCES flag")
             return
-            
         try:
             logger.info(
-                "[github_adapter] destroying resource group %s",
-                AZURE_RESOURCE_GROUP,
+                "[github_adapter] destroying resource group %s", AZURE_RESOURCE_GROUP
             )
             self.arm_client.resource_groups.begin_delete(
-                AZURE_RESOURCE_GROUP,
+                AZURE_RESOURCE_GROUP
             ).result()
-            logger.info("[github_adapter] resource group %s destroyed", AZURE_RESOURCE_GROUP)
+            logger.info(
+                "[github_adapter] resource group %s destroyed", AZURE_RESOURCE_GROUP
+            )
         except Exception as exc:
             logger.error(
                 "[github_adapter] failed to destroy resource group %s: %s",
@@ -290,7 +290,7 @@ class GitHubAdapter(BaseVCSAdapter):
             logger.warning("[github_adapter] could not retrieve logs: %s", exc)
             return ""
 
-    # ── Exec inside the container ───────────────────────────────────────────
+    # ── Exec inside the container ─────────────────────────────────────────────
 
     def exec(self, cmd: list[str], timeout: int = 30) -> ExecResult:
         """
@@ -309,9 +309,9 @@ class GitHubAdapter(BaseVCSAdapter):
             )
 
             exec_response = self.aci_client.containers.execute_command(
-                resource_group_name   = AZURE_RESOURCE_GROUP,
-                container_group_name  = self.container_name,
-                container_name        = self.container_name,
+                resource_group_name    = AZURE_RESOURCE_GROUP,
+                container_group_name   = self.container_name,
+                container_name         = self.container_name,
                 container_exec_request = ContainerExecRequest(
                     command       = " ".join(cmd),
                     terminal_size = ContainerExecRequestTerminalSize(rows=48, cols=256),
@@ -329,44 +329,78 @@ class GitHubAdapter(BaseVCSAdapter):
             logger.error("[github_adapter] exec failed: %s", exc)
             return ExecResult(stdout="", stderr=str(exc), exit_code=1)
 
-    def search_code(self, pattern: str) -> list[str]:
+    # ── Grep (sync, runs inside container) ───────────────────────────────────
+
+    def grep_repo(self, pattern: str) -> list[str]:
         """
-        Run grep -rn -E <pattern> over the cloned /repo.
-        Returns a list of 'filepath:line_content' strings (max 200).
-        Must be called after a successful clone().
+        Sync grep over /repo using -rn -E.
+        Returns 'filepath:line' strings with the /repo/ prefix stripped.
+        Max 200 results. Call via run_in_executor from async code.
+        This is the single source of truth for in-container grep —
+        the async search_code() wrapper delegates here.
         """
         result = self.exec(
             [
                 "grep", "-rn", "-E",
-                "--include=*.py",  "--include=*.js",  "--include=*.ts",
-                "--include=*.go",  "--include=*.rs",  "--include=*.java",
-                "--include=*.php", "--include=*.rb",  "--include=*.yml",
-                "--include=*.yaml","--include=*.toml", "--include=*.env",
+                "--include=*.py",   "--include=*.js",   "--include=*.ts",
+                "--include=*.go",   "--include=*.rs",   "--include=*.java",
+                "--include=*.php",  "--include=*.rb",   "--include=*.yml",
+                "--include=*.yaml", "--include=*.toml", "--include=*.env",
                 pattern, "/repo",
             ],
             timeout=30,
         )
+
         if result.exit_code != 0 and result.stderr:
             logger.warning("[github_adapter] grep error: %s", result.stderr)
             return []
 
-        lines = result.stdout.splitlines()
-        # Strip /repo/ prefix so paths are relative to the repo root
-        cleaned = [
+        return [
             line.replace("/repo/", "", 1)
-            for line in lines
+            for line in result.stdout.splitlines()
             if line.strip()
-        ]
-        return cleaned[:200]
+        ][:200]
+
+    # ── Syft SBOM ─────────────────────────────────────────────────────────────
+
+    def run_syft(self) -> dict:
+        """
+        Run syft against the cloned /repo and return a parsed SBOM dict.
+        Syft is installed during container startup in clone().
+        Returns {"packages": [{"name": "flask", "version": "3.1.0", "type": "python"}]}
+        """
+        result = self.exec(
+            ["syft", "/repo", "-o", "json", "--quiet"],
+            timeout=90,
+        )
+        if result.exit_code != 0:
+            logger.warning("[github_adapter] syft failed: %s", result.stderr)
+            return {}
+        try:
+            sbom = json.loads(result.stdout)
+            packages = [
+                {
+                    "name":    a["name"],
+                    "version": a["version"],
+                    "type":    a["type"],
+                }
+                for a in sbom.get("artifacts", [])
+            ]
+            return {"packages": packages}
+        except (json.JSONDecodeError, KeyError) as exc:
+            logger.warning("[github_adapter] syft parse failed: %s", exc)
+            return {}
+
+    # ── WebSocket output collector ────────────────────────────────────────────
 
     def ws_collect(self, ws_uri: str, password: str, timeout: int) -> str:
         """
-        Connect to the ACI exec WebSocket, authenticate, collect output.
+        Connect to the ACI exec WebSocket, authenticate, collect all output.
 
-        ACI exec WebSocket protocol:
+        Protocol:
           1. Connect to ws_uri
-          2. Send the password string as the very first message
-          3. Read output messages until the connection closes
+          2. Send the password as the first message
+          3. Read until the connection closes
         """
         chunks: list[str] = []
         done = threading.Event()
@@ -375,10 +409,11 @@ class GitHubAdapter(BaseVCSAdapter):
             ws.send(password)
 
         def on_message(ws, message):
-            if isinstance(message, bytes):
-                chunks.append(message.decode("utf-8", errors="replace"))
-            else:
-                chunks.append(message)
+            chunks.append(
+                message.decode("utf-8", errors="replace")
+                if isinstance(message, bytes)
+                else message
+            )
 
         def on_close(ws, close_status_code, close_msg):
             done.set()
@@ -396,14 +431,13 @@ class GitHubAdapter(BaseVCSAdapter):
         )
 
         thread = threading.Thread(
-            target = app.run_forever,
-            kwargs = {"ping_interval": 0},
-            daemon = True,
+            target=app.run_forever,
+            kwargs={"ping_interval": 0},
+            daemon=True,
         )
         thread.start()
 
-        finished = done.wait(timeout=timeout)
-        if not finished:
+        if not done.wait(timeout=timeout):
             logger.warning(
                 "[github_adapter] exec timed out after %ds, closing", timeout
             )
@@ -412,7 +446,7 @@ class GitHubAdapter(BaseVCSAdapter):
         thread.join(timeout=2)
         return "".join(chunks)
 
-    # ── GitHub API methods ───────────────────────────────────────────────────
+    # ── GitHub API methods ────────────────────────────────────────────────────
 
     async def get_repo_meta(self, repo_url: str) -> RepoMeta:
         owner, repo = self.parse_owner_repo(repo_url)
@@ -476,18 +510,27 @@ class GitHubAdapter(BaseVCSAdapter):
         all_files = await self.list_files(repo_url)
         return [f for f in all_files if fnmatch.fnmatch(f.path, pattern)]
 
-    async def search_code(self, repo_url: str, pattern: str) -> list[str]:
+    async def search_code_api(self, repo_url: str, pattern: str) -> list[str]:
         """
-        Async wrapper around the sync grep-based search_code.
-        Runs the blocking exec() in a thread so it doesn't block the event loop.
+        Search code via the GitHub Search API — works without a cloned sandbox.
+        Rate-limited to 10 req/min unauthenticated, 30 req/min authenticated.
+        Returns 'filepath: line' strings.
         """
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, self._search_code_sync, pattern)
+        owner, repo = self.parse_owner_repo(repo_url)
+        async with self.get_client() as client:
+            r = await client.get(
+                f"{GITHUB_API_BASE}/search/code",
+                params={"q": f"{pattern} repo:{owner}/{repo}", "per_page": 30},
+                headers={**self.headers(), "Accept": "application/vnd.github+json"},
+            )
+        if r.status_code == 422:
+            # GitHub rejects regex — too complex or unsupported
+            return []
+        r.raise_for_status()
+        items = r.json().get("items", [])
+        return [item["path"] for item in items]  # API returns file paths, not line content
 
-    def _search_code_sync(self, pattern: str) -> list[str]:
-        return self.search_code(pattern)
-
-    # ── Utilities ────────────────────────────────────────────────────────────
+    # ── Utilities ─────────────────────────────────────────────────────────────
 
     def build_auth_url(self, url: str, token: str) -> str:
         url = url.strip()

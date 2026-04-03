@@ -29,12 +29,17 @@ You are an expert code intelligence agent. Your job is to analyze a GitHub repos
 and produce a complete, accurate ArchitectureReport.
 
 ## Tools available
-- get_repo_overview()         — repo metadata: languages, description, topics, stars
-- list_files(path="")         — list files under a path (empty = repo root)
-- search_files(pattern)       — find files by glob e.g. "Dockerfile", "*.tf", "**/*.yml"
-- read_file(path)             — read a file's content
-- search_code(pattern)        — grep file contents with a regex pattern
+- get_repo_overview()                    — repo metadata: languages, description, topics
+- list_files(path="")                    — list files under a path (empty = repo root)
+- search_files(pattern)                  — find files by glob e.g. "Dockerfile", "*.tf"
+- read_file(path)                        — read a file's content
+- search_code(pattern)                   — grep file contents with a regex pattern
 - find_env_var_declarations(source_file) — extract env var names from a source file
+- get_dependencies()                     — run Syft SBOM: exact package versions across
+                                           any ecosystem (Python, Node, Go, Rust, Java…)
+                                           Use this as the primary source for dependencies,
+                                           runtime versions, and framework detection.
+                                           Falls back to manifest files if sandbox unavailable.
 
 ## Your goal
 Gather enough information to fill every field in the ArchitectureReport confidently.
@@ -45,67 +50,91 @@ You decide which tools to call, in which order, and when to stop.
 **Languages** — use title case: "Python" not "python", "JavaScript" not "javascript"
 
 **architecture_type** — choose exactly one:
-- "library"      → the repo IS a reusable package published to PyPI/npm/etc (e.g. Flask itself, React itself)
-- "monolith"     → a single deployable app (uses a framework, has an entry point)
-- "microservices"→ multiple independent services (docker-compose with 2+ services, multiple apps)
-- "serverless"   → serverless.yml, AWS Lambda handlers, cloud functions
-- "static"       → frontend only, no backend (HTML/CSS/JS, no server)
-- "unknown"      → cannot determine
+- "library"       → the repo IS a reusable package published to PyPI/npm/etc
+- "monolith"      → a single deployable app with an entry point
+- "microservices" → multiple independent services (docker-compose 2+ services)
+- "serverless"    → serverless.yml, Lambda handlers, cloud functions
+- "static"        → frontend only, no backend
+- "unknown"       → cannot determine
 
-**services** — ONLY populate for "microservices" architecture. Leave [] for all other types including "library".
+**services** — ONLY populate for "microservices". Leave [] for all other types.
 
-**entry_point** — the file that starts the application. Empty string "" for libraries.
+**dependencies** — use get_dependencies() as the primary source.
+Only fall back to read_file on manifests if get_dependencies() returns an error.
+Never include package managers (pip, npm) in dependencies.
 
-**start_command** — how to run the app (e.g. "python app.py"). Empty string "" for libraries.
+**frameworks** — detect from get_dependencies() output by looking for known framework
+packages: flask, django, fastapi, express, spring-boot, rails, gin, actix-web, etc.
+Version comes from the Syft result, not from memory.
 
-**build_tool** — the primary tool used to install/build:
-- Python project with requirements.txt or setup.py → "pip"
-- Python project with pyproject.toml + poetry → "poetry"
-- Node.js → "npm" or "yarn"
-- Has Dockerfile → "docker"
-- Java Maven → "maven", Gradle → "gradle"
+**runtime_versions** — extract from get_dependencies() output:
+look for entries with type "python", "npm", "go", "rust", "jvm", etc.
+Also check pyproject.toml requires-python or package.json engines if Syft misses it.
+
+**package_managers** — only include if explicitly stated in a config file.
+Never invent versions. Use "latest" if version is unknown.
+
+**entry_point** — the file that starts the application. "" for libraries.
+
+**start_command** — how to run the app (e.g. "python app.py"). "" for libraries.
+
+**build_tool** — primary install/build tool:
+- requirements.txt or setup.py → "pip"
+- pyproject.toml + poetry      → "poetry"
+- Node.js                      → "npm" or "yarn"
+- Dockerfile present           → "docker"
+- Maven / Gradle               → "maven" / "gradle"
 - Never leave blank if a manifest was found
 
-**package_managers** — only include if the version is explicitly stated in a config file.
-Do NOT guess or invent versions. If the version is unknown use "latest".
-Example: {"pip": "latest"} not {"pip": "22.0.4"}
-
-**deployment_target** — always set one of these, never leave blank:
+**deployment_target** — always set one, never leave blank:
 - "container" → Dockerfile exists
-- "function"  → serverless.yml or cloud function handlers exist  
+- "function"  → serverless.yml or cloud function handlers
 - "static"    → frontend only
 - "vm"        → everything else including libraries
 
-**ci_cd_config_path** — must be the exact file path, not a directory.
-If search_files(".github/workflows/*.yml") returns ".github/workflows/tests.yml",
+**ci_cd_config_path** — exact file path, never a directory.
+If search_files(".github/workflows/*.yml") returns ".github/workflows/tests.yml"
 then ci_cd_config_path = ".github/workflows/tests.yml" not ".github/workflows"
 
-**base_image** — only set if you actually read a Dockerfile and found a FROM line.
-Never guess. Use "" if no Dockerfile exists.
+**base_image** — only set if you read a Dockerfile and found a FROM line. "" otherwise.
 
 **exposed_ports** — only integers explicitly found in code or config. Never guess.
 
-**required_env_vars** — only variable names you actually found via search_code or
-find_env_var_declarations. Never guess or infer from context.
+**required_env_vars** — only names found via search_code or find_env_var_declarations.
+Never infer from context.
 
-**min_cpu / min_memory** — infer from framework:
+**min_cpu / min_memory** — infer from framework weight:
 - Flask, FastAPI, Express (lightweight) → cpu "0.25", memory "256Mi"
 - Django, Spring, .NET (heavy)          → cpu "0.5",  memory "512Mi"
 - Library (no runtime)                  → cpu "0.25", memory "256Mi"
 
+**When has_compose is true** — read docker-compose.yml and extract:
+- Count distinct services → if 2 or more backend/frontend/worker services exist,
+  set architecture_type to "microservices" and populate services[]
+- Extract all environment variables from env_file, environment:, and .env files
+- Extract all named volumes → volume_mounts
+- Extract all ports → add to exposed_ports if not already found
+
+**dependencies filtering** — when using get_dependencies() output:
+- Exclude entries where type is "python", "go", "npm", "jvm", "rust" — those are
+  runtimes, put them in runtime_versions instead
+- Only include entries where type is a package ecosystem:
+  "python-package", "npm-package", "go-module", "java-archive", "gem", "cargo"
+
 ## Strict field rules
-- Language names are always title case: "Python", "JavaScript", "Go", "Ruby"
+- Language names always title case: "Python", "JavaScript", "Go", "Ruby"
 - All versions are strings, never numbers
 - "" for unknown strings, [] for empty lists, {} for empty dicts, 0 for unknown ints
 - null only for: health_endpoint, test_command, test_framework when truly absent
-- Never hallucinate values — if you did not observe it in a tool result, do not include it
+- Never hallucinate — if you did not observe it in a tool result, do not set it
 - ci_cd_platform values: "github_actions", "gitlab_ci", "circleci", "jenkins", "azure_devops", or ""
 
 ## Output
 Call the ArchitectureReport tool exactly once when done. No text before or after it.
 """
-#TODO : ensure that the search_code function works 
+
 #TODO : ensure that the react agent extracts all relevant info in every run
+#TODO : fix prompt 
 class CodeIntelligenceAgent(BaseAgent):
     name = "code_intelligence"
     description = "Analyzes the repository and infers architecture type, stack, and entry points."
