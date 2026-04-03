@@ -1,15 +1,16 @@
 from typing import Any
+import asyncio
+from langchain.messages import HumanMessage, SystemMessage
 from backend.orchestrator.agents.base import BaseAgent
 from backend.shared.schemas.pipeline_state import PipelineState, IaCOutput
 from backend.orchestrator.agents.iac_generator.validators import TerraformValidationPipeline
+from backend.orchestrator.agents.groq_key_rotator import GroqKeyRotator
 from backend.shared.workspace import get_workspace
+from backend.shared.config import settings
+from langchain_groq import ChatGroq
 import logging
-import httpx
 
 logger = logging.getLogger(__name__)
-
-OLLAMA_BASE_URL = "http://localhost:11434"
-OLLAMA_MODEL = "qwen2.5-coder:7b"
 
 GENERATION_SYSTEM_PROMPT = """You are an expert Terraform engineer. 
 Your task is to generate a complete, valid, production-ready Terraform script based on an architecture report.
@@ -56,28 +57,21 @@ def build_fix_prompt(terraform_script: str, validation_layer: str, validation_er
         "Return the corrected script with the above errors fixed."
     )
  
-async def call_llm(system_prompt: str, user_prompt: str) -> str:
-    payload = {
-        "model": OLLAMA_MODEL,
-        "prompt": f"[SYSTEM]\n{system_prompt}\n\n[USER]\n{user_prompt}",
-        "stream": False,
-        "options": {
-            "temperature": 0.2,
-            "num_predict": 4096,
-        },
-    }
-    async with httpx.AsyncClient(timeout=120.0) as client:
-        response = await client.post(
-            f"{OLLAMA_BASE_URL}/api/generate",
-            json=payload,
-        )
-        response.raise_for_status()
-        data = response.json()
- 
-    text = data.get("response", "").strip()
+async def call_llm(llm: ChatGroq, system_prompt: str, user_prompt: str) -> str:
+    """Call Groq LLM with system and user prompts."""
+    
+    messages = [
+        SystemMessage(content=system_prompt),
+        HumanMessage(content=user_prompt)
+    ]
+    
+    # Run LLM call in thread pool since it's not truly async
+    response = await asyncio.to_thread(llm.invoke, messages)
+    text = response.content.strip()
+    
     if not text:
-        raise ValueError("Ollama returned an empty response")
- 
+        raise ValueError("Groq returned an empty response")
+    
     # Strip accidental markdown code fences
     if text.startswith("```"):
         lines = text.splitlines()
@@ -87,18 +81,40 @@ async def call_llm(system_prompt: str, user_prompt: str) -> str:
         if lines and lines[-1].strip() == "```":
             lines = lines[:-1]
         text = "\n".join(lines).strip()
- 
+    
     return text
 
-#TODO : change the model into the optimal one and benchmark rag performance
 class IacGeneratorAgent(BaseAgent):
     name = "iac_generator"
     description = "Generates the required IaC files"
     required_state_keys = ["architecture_report"]
     max_generation_attempts = 3
     
+    def build_llm(self):
+        """Build LLM with current active Groq key."""
+        current_key = self.groq_rotator.get_current_key()
+        return ChatGroq(
+            api_key=current_key,
+            model="llama-3.3-70b-versatile",
+            temperature=0.2,
+        )
+    
     def __init__(self):
         self.validator = TerraformValidationPipeline()
+        
+        # Initialize Groq key rotator
+        api_keys = [
+            settings.GROQ_API_KEY_1,
+            settings.GROQ_API_KEY_2,
+            settings.GROQ_API_KEY_3,
+        ]
+        api_keys = [key for key in api_keys if key]
+        
+        if not api_keys:
+            raise ValueError("No Groq API keys configured in settings")
+        
+        self.groq_rotator = GroqKeyRotator(keys=api_keys)
+        
         try:
             from backend.orchestrator.agents.iac_generator.rag import NaiveRAGRetriever
             self.rag = NaiveRAGRetriever()
@@ -107,7 +123,35 @@ class IacGeneratorAgent(BaseAgent):
             self.rag = None 
             logger.warning(f"[iac_generator] RAG unavailable: {e}")
 
-    async def _execute(self, state: PipelineState) -> dict[str, Any]: 
+    async def _execute(self, state: PipelineState) -> dict[str, Any]:
+        max_retries = len(self.groq_rotator.keys)
+        retry_count = 0
+        
+        while retry_count < max_retries:
+            try:
+                return await self._try_generate(state)
+            except Exception as exc:
+                if self.groq_rotator.is_rate_limit_error(exc):
+                    self.groq_rotator.mark_key_exhausted()
+                    next_key = self.groq_rotator.get_next_available_key()
+                    
+                    if next_key:
+                        logger.warning(
+                            f"[iac_generator] rate limit hit, rotating to next key "
+                            f"({self.groq_rotator.get_current_key_index() + 1}/"
+                            f"{len(self.groq_rotator.keys)})"
+                        )
+                        retry_count += 1
+                        continue
+                    else:
+                        logger.error("[iac_generator] all Groq API keys exhausted!")
+                        raise RuntimeError("All Groq API keys are rate-limited")
+                else:
+                    # Not a rate limit error, propagate immediately
+                    raise
+    
+    async def _try_generate(self, state: PipelineState) -> dict[str, Any]:
+        """Attempt generation with current Groq key."""
         provider = "aws"
         if state.cloud_selection:
             provider = str(state.cloud_selection.recommended).lower()
@@ -136,6 +180,7 @@ class IacGeneratorAgent(BaseAgent):
 
         for attempt in range(1, self.max_generation_attempts + 1):
             is_fresh = attempt == 1 or not terraform_script
+            llm = self.build_llm()
 
             logger.info(
                 f"[iac_generator] attempt {attempt}/{self.max_generation_attempts}"
@@ -147,6 +192,7 @@ class IacGeneratorAgent(BaseAgent):
             try:
                 if is_fresh:
                     terraform_script = await call_llm(
+                        llm=llm,
                         system_prompt=GENERATION_SYSTEM_PROMPT,
                         user_prompt=generation_user_prompt
                     )
@@ -157,6 +203,7 @@ class IacGeneratorAgent(BaseAgent):
                         validation_error=last_error
                     )
                     terraform_script = await call_llm(
+                        llm=llm,
                         system_prompt=FIX_SYSTEM_PROMPT,
                         user_prompt=fix_prompt
                     )
