@@ -1,13 +1,15 @@
 import json
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 import chromadb
 from chromadb.utils.embedding_functions import SentenceTransformerEmbeddingFunction
 from backend.shared.schemas.pipeline_state import ArchitectureReport, CloudSelection
 
 logger = logging.getLogger(__name__)
 
-VECTOR_DB_PATH = "../../scripts/vector_db"
+_PROJECT_ROOT = Path(__file__).parent.parent.parent.parent.parent
+VECTOR_DB_PATH = str(_PROJECT_ROOT / "scripts" / "vector_db")
 COLLECTION_NAME = "iac_knowledge_base"
 EMBEDDING_MODEL = "sentence-transformers/all-mpnet-base-v2"
 
