@@ -94,6 +94,18 @@ class ArchitectureReport(BaseModel):
     has_compose: bool = False
     has_helm_chart: bool = False
     has_terraform: bool = False
+    build_tool:        str       = ""
+    min_replicas:      int       = 1
+    min_cpu:           str       = "0.25"
+    min_memory:        str       = "256Mi"
+    ci_cd_platform:    str       = ""
+    ci_cd_config_path: str       = ""
+    deployment_target: str       = ""
+    base_image:        str       = ""
+    dockerfile_path:   str       = ""
+    compose_path:      str       = ""
+    healthcheck_path:  str       = ""
+    volume_mounts:     list[str] = Field(default_factory=list)
 
 class TransformationReport(BaseModel):
     """Output of transformation Agent"""
