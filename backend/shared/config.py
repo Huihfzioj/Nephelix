@@ -13,6 +13,16 @@ class Settings(BaseSettings):
     GROQ_API_KEY_2: Optional[str] = None
     GROQ_API_KEY_3: Optional[str] = None
     SERPER_API_KEY: str
+    
+    # Azure Storage for policy storage
+    AZURE_STORAGE_CONNECTION_STRING: Optional[str] = None
+    
+    # MySQL Database Configuration
+    MYSQL_HOST: str = "localhost"
+    MYSQL_PORT: str = "3306"
+    MYSQL_USER: str = "root"
+    MYSQL_PASSWORD: Optional[str] = None
+    MYSQL_DATABASE: str = "helexia"
 
     class Config:
         env_file = str(ENV_FILE)
