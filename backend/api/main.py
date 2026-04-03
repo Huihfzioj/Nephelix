@@ -2,6 +2,9 @@
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from backend.api.db.session import init_db
+from backend.api.routers.pipeline import router as pipeline_router
+from backend.api.routers.policies import router as policies_router
 
 logger_config = {
     "level": "INFO",
@@ -19,9 +22,14 @@ app.add_middleware(
 
 # ── Include routers ───────────────────────────────────────────────────────────
 
-from backend.api.routers.pipeline import router as pipeline_router
-
 app.include_router(pipeline_router)
+app.include_router(policies_router)
+
+try:
+    init_db()
+except Exception as e:
+    print(f"[Warning] Database initialization failed: {e}")
+    print("Please ensure MySQL is running and .env is configured correctly.")
 
 
 # ── Health check ──────────────────────────────────────────────────────────────

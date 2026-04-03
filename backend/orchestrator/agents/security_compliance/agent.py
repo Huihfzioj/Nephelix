@@ -130,11 +130,10 @@ class SecurityAndComplianceAgent(BaseAgent):
                 all_findings.extend(opa_findings)
                 logger.info(f"[iac_security] opa built-in: {len(opa_findings)} findings")
             
-            custom_policies = getattr(state.config, "custom_policies", [])
-            if self.opa_available and custom_policies:
-                findings = await self.run_opa_custom(
-                    tmp_dir, custom_policies, provider
-                )
+            # Load and evaluate custom policies from database
+            if self.opa_available and iac.terraform_script:
+                org_id = getattr(state, "org_id", "default-org")
+                findings = await self.run_opa_custom(tmp_dir, org_id, provider)
                 all_findings.extend(findings)
                 logger.info(f"[iac_security] opa custom: {len(findings)} findings")
             if not self.opa_available:
@@ -596,131 +595,83 @@ class SecurityAndComplianceAgent(BaseAgent):
             return str(global_dir)
         return None
     
-    async def run_opa_custom(self, tmp_dir: str, custom_policies: list[str], provider: str) -> list[dict]:
+    async def run_opa_custom(
+        self,
+        tmp_dir: str,
+        org_id: str,
+        provider: str,
+    ) -> list[dict]:
+        """
+        Load enabled custom policies from MySQL + Blob Storage and evaluate IaC against them.
+        
+        Args:
+            tmp_dir: Directory with IaC files to scan
+            org_id: Organization ID to filter policies
+            provider: Cloud provider (aws, azure, gcp)
+            
+        Returns:
+            List of OPA findings from custom policies
+        """
         all_findings = []
-        custom_dir   = Path(tmp_dir) / "custom_policies"
+        custom_dir = Path(tmp_dir) / "custom_policies"
         custom_dir.mkdir(exist_ok=True)
 
-        for i, policy_description in enumerate(custom_policies):
-            logger.info(f"[opa] generating custom policy: {policy_description[:60]}")
-
-            safeguard_result = guard_custom_policy_request(policy_description)
-            if safeguard_result.violation:
-                logger.warning(f"[opa] BLOCKED custom policy generation due to safeguard \n CAUSE : {safeguard_result.rationale}")
-                continue
-            rego_code = await self._generate_rego(policy_description, provider)
-            if not rego_code:
-                logger.warning(f"[opa] LLM failed to generate policy for: {policy_description}")
-                continue
-
-            policy_file = custom_dir / f"custom_policy_{i}.rego"
-            policy_file.write_text(rego_code, encoding="utf-8")
-            if rego_code:
-                print(f"[DEBUG] Generated Rego:\n{rego_code}")
-            logger.info(f"[opa] wrote custom policy to {policy_file}")
-
-            findings = self._eval_opa(tmp_dir, str(custom_dir))
-            for f in findings:
-                f["custom_policy_description"] = policy_description
-            all_findings.extend(findings)
-
-        return all_findings
-    
-    async def _generate_rego(self, description: str, provider: str) -> str | None:
-        #TODO : change prompt and improve policy generation
-        prompt = f"""You are an OPA Rego policy expert for Terraform security.
-
-        Generate a valid Rego policy for the following requirement:
-        "{description}"
-
-        Cloud provider: {provider}
-
-        CRITICAL — the input is a terraform plan JSON file with this structure:
-        input.configuration.root_module.resources  ← array of all resources
-
-        Each resource has:
-        resource.type   ← e.g. "aws_s3_bucket"
-        resource.name   ← e.g. "data"
-        resource.expressions.<attr>  ← attribute expressions from HCL
-
-        To check if a block is ABSENT use: not resource.expressions.<block_name>
-        To check a constant value use: resource.expressions.<attr>.constant_value == <value>
-
-        Rules:
-        - Package must be: package helexia
-        - Violations go in deny set: deny[result] {{ ... }}
-        - result must have: rule_id, severity, resource, message, guideline
-        - Return ONLY Rego code, no markdown fences
-
-        Example — S3 bucket must have versioning enabled:
-        package helexia
-
-        deny[result] {{
-            resource := input.configuration.root_module.resources[_]
-            resource.type == "aws_s3_bucket"
-            not resource.expressions.versioning
-
-            result := {{
-                "rule_id":   "CUSTOM_S3_VERSIONING",
-                "severity":  "HIGH",
-                "resource":  resource.name,
-                "message":   "S3 bucket does not have versioning enabled",
-                "guideline": "Add versioning block with enabled = true",
-            }}
-        }}
-
-        Example — RDS must not be publicly accessible:
-        package helexia
-
-        deny[result] {{
-            resource := input.configuration.root_module.resources[_]
-            resource.type == "aws_db_instance"
-            resource.expressions.publicly_accessible.constant_value == true
-
-            result := {{
-                "rule_id":   "CUSTOM_RDS_PUBLIC",
-                "severity":  "HIGH",
-                "resource":  resource.name,
-                "message":   "RDS instance is publicly accessible",
-                "guideline": "Set publicly_accessible = false",
-            }}
-        }}
-
-        Now generate a policy for: "{description}"
-        Provider: {provider}
-        Return ONLY the Rego. Start with: package helexia
-        """
         try:
-            response = httpx.post(
-                f"{OLLAMA_BASE_URL}/api/generate",
-                json={
-                    "model":  OLLAMA_MODEL,
-                    "prompt": prompt,
-                    "stream": False,
-                    "options": {"temperature": 0.0, "num_predict": 1024},
-                },
-                timeout=200,
-            )
-            response.raise_for_status()
-            raw = response.json().get("response", "").strip()
+            # Load enabled policies from MySQL for this org
+            from backend.api.db.session import SessionLocal
+            from backend.api.db.models import Policy
+            from backend.api.services.azure_blob_service import blob_service
 
-            # Strip markdown fences if model added them
-            if "```" in raw:
-                lines = raw.splitlines()
-                raw   = "\n".join(
-                    l for l in lines if not l.strip().startswith("```")
-                )
+            db = SessionLocal()
+            policies = db.query(Policy).filter(
+                Policy.org_id == org_id,
+                Policy.enabled == True,
+                Policy.provider == provider,
+            ).all()
 
-            # Basic validation — must contain package declaration
-            if "package helexia" not in raw:
-                logger.warning("[opa] generated Rego missing package declaration")
-                return None
+            if not policies:
+                logger.info(f"[opa] no enabled custom policies for org={org_id} provider={provider}")
+                return []
 
-            return raw.strip()
+            logger.info(f"[opa] found {len(policies)} enabled custom policies for org={org_id}")
+
+            # Download and write each policy to disk
+            for i, policy in enumerate(policies):
+                try:
+                    # Download Rego code from Blob Storage
+                    rego_code = blob_service.download_policy(policy.blob_path)
+                    
+                    # Validate that we got code
+                    if not rego_code or "package helexia" not in rego_code:
+                        logger.warning(
+                            f"[opa] policy {policy.id} has invalid Rego code, skipping"
+                        )
+                        continue
+
+                    # Write to disk for OPA evaluation
+                    policy_file = custom_dir / f"custom_policy_{policy.id}.rego"
+                    policy_file.write_text(rego_code, encoding="utf-8")
+                    logger.info(f"[opa] loaded policy {policy.name} from blob: {policy.blob_path}")
+
+                except Exception as e:
+                    logger.error(
+                        f"[opa] failed to load policy {policy.id}: {e}",
+                        exc_info=True
+                    )
+                    continue
+
+            # Evaluate all downloaded policies against IaC
+            if any(custom_dir.glob("*.rego")):
+                findings = self._eval_opa(tmp_dir, str(custom_dir))
+                all_findings.extend(findings)
+                logger.info(f"[opa] custom policies: {len(findings)} findings")
+            else:
+                logger.warning("[opa] no custom policies were downloaded")
 
         except Exception as e:
-            logger.error(f"[opa] LLM generation failed: {e}")
-            return None
+            logger.error(f"[opa] run_opa_custom failed: {e}", exc_info=True)
+
+        return all_findings
     
     def _eval_opa(self, tmp_dir: str, policy_dir: str) -> list[dict]:
         terraform_file = os.path.join(tmp_dir, "main.tf")
