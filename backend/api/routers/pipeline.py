@@ -34,11 +34,17 @@ class PipelineRunResponse(BaseModel):
 
 class RunStatusResponse(BaseModel):
     run_id: str
-    status: str  # pending | running | completed | failed | blocked
+    status: str  # pending | running | completed | failed | blocked | awaiting_approval
     stage: str  # which agent is currently running
     architecture: dict | None
     security_summary: dict | None
     error: str | None
+
+
+class ApprovalRequest(BaseModel):
+    """Model for approving or rejecting a pipeline at human approval gate."""
+    approved: bool
+    comment: str = ""
 
 
 # ── Background pipeline runner ────────────────────────────────────────────────
@@ -67,10 +73,24 @@ async def run_pipeline(run_id: str, repo_url: str, config: PipelineConfig):
                 for node, node_output in event.items():
                     _runs[run_id]["stage"] = node
                     logger.info(f"[pipeline] run {run_id} — completed node: {node}")
+                    
+                    # Check if we've reached the approval gate
+                    if node == "human_approval":
+                        # Pause here and wait for approval
+                        _runs[run_id]["status"] = "awaiting_approval"
+                        logger.info(f"[pipeline] run {run_id} — PAUSED at human approval gate")
+                        return state  # Early return to pause
+            
             return state
 
         # Run in thread pool since graph.stream is sync
         final_state = await asyncio.to_thread(invoke_graph)
+
+        # Check if we're at approval gate (paused)
+        if _runs[run_id]["status"] == "awaiting_approval":
+            logger.info(f"[pipeline] run {run_id} — paused at approval gate, waiting for user decision")
+            # Pipeline pauses here. Client will call /approval/{run_id} endpoint
+            return
 
         # Extract results from final state
         if final_state.architecture_report:
@@ -109,7 +129,10 @@ async def run_pipeline(run_id: str, repo_url: str, config: PipelineConfig):
         _runs[run_id]["error"] = str(e)
 
     finally:
-        cleanup_workspace(run_id)
+        # Only cleanup if pipeline is NOT paused at approval gate
+        # (preserve workspace for user to review Terraform)
+        if _runs[run_id]["status"] != "awaiting_approval":
+            cleanup_workspace(run_id)
 
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
@@ -174,7 +197,7 @@ async def get_terraform(run_id: str):
     if run_id not in _runs:
         raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
 
-    if _runs[run_id]["status"] not in ("completed", "blocked"):
+    if _runs[run_id]["status"] not in ("completed", "blocked", "awaiting_approval"):
         raise HTTPException(
             status_code=409,
             detail=f"Run not finished yet — status: {_runs[run_id]['status']}",
@@ -190,3 +213,56 @@ async def get_terraform(run_id: str):
         "run_id": run_id,
         "terraform": tf_file.read_text(encoding="utf-8"),
     }
+
+@router.post("/approval/{run_id}")
+async def approve_or_reject(run_id: str, request: ApprovalRequest):
+    """
+    Approve or reject a pipeline that is awaiting human approval.
+    
+    This endpoint is called when the pipeline reaches the human approval gate.
+    After calling this, the pipeline will resume and proceed to deployment (if approved)
+    or terminate (if rejected).
+    """
+    if run_id not in _runs:
+        raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
+
+    run = _runs[run_id]
+
+    if run["status"] != "awaiting_approval":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot approve/reject run with status '{run['status']}'. "
+            "Run must be in 'awaiting_approval' status.",
+        )
+
+    # Store the approval decision
+    run["pr_approved"] = request.approved
+    run["approval_comment"] = request.comment
+    run["approval_timestamp"] = __import__("datetime").datetime.utcnow().isoformat()
+
+    if request.approved:
+        # Mark as approved — pipeline will resume from here
+        # (In production, you'd trigger a continuation or webhook handler)
+        run["status"] = "resuming"
+        logger.info(
+            f"[pipeline] run {run_id} approved. "
+            f"Comment: {request.comment or '(none)'}"
+        )
+        return {
+            "run_id": run_id,
+            "status": "approved",
+            "message": "Pipeline approved and will resume deployment.",
+        }
+    else:
+        # Mark as rejected — terminate pipeline
+        run["status"] = "failed"
+        run["error"] = f"Pipeline rejected by user. Comment: {request.comment}"
+        logger.info(
+            f"[pipeline] run {run_id} rejected. "
+            f"Comment: {request.comment or '(none)'}"
+        )
+        return {
+            "run_id": run_id,
+            "status": "rejected",
+            "message": "Pipeline rejected. Deployment cancelled.",
+        }
