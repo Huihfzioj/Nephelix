@@ -4,3 +4,4 @@ vector_db/
 *.png
 __pycache__/
 *.json
+tfplan
