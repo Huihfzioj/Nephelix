@@ -120,13 +120,38 @@ class NaiveRAGRetriever:
         
         resources = []
         for i, meta in enumerate(results["metadatas"][0]):
+            # Safely parse JSON fields with fallback to empty values
+            try:
+                required_args = json.loads(meta.get("required_args", "[]"))
+            except (json.JSONDecodeError, ValueError):
+                logger.warning(f"[RAG_IaC_Generator] failed to parse required_args for {meta.get('resource', 'unknown')}")
+                required_args = []
+            
+            try:
+                optional_args = json.loads(meta.get("optional_args", "[]"))
+            except (json.JSONDecodeError, ValueError):
+                logger.warning(f"[RAG_IaC_Generator] failed to parse optional_args for {meta.get('resource', 'unknown')}")
+                optional_args = []
+            
+            try:
+                dependencies = json.loads(meta.get("dependencies", "[]"))
+            except (json.JSONDecodeError, ValueError):
+                logger.warning(f"[RAG_IaC_Generator] failed to parse dependencies for {meta.get('resource', 'unknown')}")
+                dependencies = []
+            
+            try:
+                example_hcl = json.loads(meta.get("named_examples", "[]"))
+            except (json.JSONDecodeError, ValueError):
+                logger.warning(f"[RAG_IaC_Generator] failed to parse named_examples for {meta.get('resource', 'unknown')}")
+                example_hcl = []
+            
             resources.append(ResourceResult(
                 resource      = meta.get("resource", ""),
                 description   = meta.get("description", ""),
-                required_args = json.loads(meta.get("required_args", "[]")),
-                optional_args = json.loads(meta.get("optional_args", "[]")),
-                dependencies  = json.loads(meta.get("dependencies", "[]")),
-                example_hcl   = json.loads(meta.get("named_examples", "[]")),
+                required_args = required_args,
+                optional_args = optional_args,
+                dependencies  = dependencies,
+                example_hcl   = example_hcl,
                 score         = results["distances"][0][i],
             ))
         return resources 
