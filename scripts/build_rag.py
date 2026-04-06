@@ -139,7 +139,7 @@ Depends on: {','.join(dependencies) if dependencies else 'none'}
             "required_args": json.dumps(required_args),
             "optional_args": json.dumps(optional_args),
             "dependencies":  json.dumps(dependencies),
-            "named_examples":json.dumps(named_examples, ensure_ascii=False)[:5000],
+            "named_examples": json.dumps(named_examples, ensure_ascii=False),
             "type":          "resource",
         }
     }
