@@ -39,3 +39,14 @@ terraform-clean:
 	@rm infrastructure/terraform/.terraform.lock.hcl 2>/dev/null || true
 	@rm infrastructure/terraform/tfplan 2>/dev/null || true
 	@echo "Terraform state cleaned"
+	
+# ACR Management
+acr-create:
+	@powershell -File scripts/deploy_and_cleanup.ps1 -Action acr-create
+
+acr-destroy:
+	@powershell -File scripts/deploy_and_cleanup.ps1 -Action acr-destroy
+
+# Optional auto version (no confirmation)
+acr-destroy-auto:
+	@powershell -File scripts/deploy_and_cleanup.ps1 -Action acr-destroy -Auto

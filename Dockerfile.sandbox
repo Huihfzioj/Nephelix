@@ -1,0 +1,40 @@
+FROM alpine:3.19
+
+# ── Base tools ────────────────────────────────────────────────────────────────
+RUN apk add --no-cache \
+    git curl bash jq \
+    python3 py3-pip \
+    openjdk17-jre-headless \
+    gcompat libc6-compat
+
+# ── Semgrep (pip only) ────────────────────────────────────────────────────────
+RUN pip3 install --no-cache-dir semgrep --break-system-packages
+
+# ── Trivy ─────────────────────────────────────────────────────────────────────
+RUN curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
+    | sh -s -- -b /usr/local/bin
+
+# ── Syft ──────────────────────────────────────────────────────────────────────
+RUN curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh \
+    | sh -s -- -b /usr/local/bin
+
+# ── Joern ─────────────────────────────────────────────────────────────────────
+ENV JOERN_VERSION=4.0.516
+ENV JOERN_HOME=/opt/joern
+
+RUN mkdir -p ${JOERN_HOME} && \
+    cd /tmp && \
+    curl -L -o joern-install.sh https://github.com/joernio/joern/releases/download/v${JOERN_VERSION}/joern-install.sh && \
+    chmod +x joern-install.sh && \
+    sed -i 's/sudo //g' joern-install.sh && \
+    ./joern-install.sh && \
+    rm joern-install.sh
+
+# ── Neo4j Python driver ───────────────────────────────────────────────────────
+RUN pip3 install --no-cache-dir neo4j --break-system-packages
+
+# ── Verify installs ───────────────────────────────────────────────────────────
+RUN trivy --version && semgrep --version && syft --version && joern --version
+
+WORKDIR /repo
+CMD ["sleep", "infinity"]

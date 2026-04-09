@@ -14,6 +14,19 @@ def should_continue_after_source_security(state: PipelineState) -> str:
         return "blocked"
     if not report.compliance_passed:
         return "blocked"
+    
+    # Both "continue" and "skip" route to cleanup_sandbox in parallel architecture
+    # The skip decision (if preferred_cloud is set) will be checked at cloud_selector
+    return "continue"
+
+
+def should_continue_after_cloud_selector(state: PipelineState) -> str:
+    """Check if cloud selection completed or should be skipped.
+    
+    Returns:
+        "continue": Cloud selected, proceed to IaC generator
+        "skip": User has preferred cloud, skip to IaC generator directly
+    """
     if state.config.preferred_cloud is not None:
         return "skip"
     return "continue"

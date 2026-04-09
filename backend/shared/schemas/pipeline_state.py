@@ -1,7 +1,8 @@
 from __future__ import annotations
-from typing import Any, Optional
+from typing import Any, Optional, Annotated
 from pydantic import BaseModel, Field
 from enum import Enum
+from operator import add
 
 #-----------Enums-----------
 class ArchitectureType(str, Enum):
@@ -75,7 +76,7 @@ class ArchitectureReport(BaseModel):
     runtime_versions: dict[str, str] = Field(default_factory=dict)
     architecture_type: ArchitectureType = ArchitectureType.UNKNOWN
     services: list[ServiceInfo] = Field(default_factory=list)
-    dependencies: dict[str, str] = Field(default_factory=dict) #dependency name : version
+    dependencies: dict[str, Any] = Field(default_factory=dict)  # dependency name : version or nested structure
     required_env_vars: list[str] = Field(default_factory=list)
     Optional_env_vars: list[str] = Field(default_factory=list)
     exposed_ports: list[int] = Field(default_factory=list)
@@ -174,11 +175,14 @@ class PipelineState(BaseModel):
     pr_id: str = ""
     pr_approved: bool = False
     #-----------Traceability-----------
-    logs: list[AgentLog] = Field(default_factory=list)
+    logs: Annotated[list[AgentLog], add] = Field(default_factory=list)
     error: Optional[str] = None
     #-----------IaC generation retry tracking-----------
     iac_generation_attempts: int = 0
     iac_max_attempts: int = 3
     iac_exhausted: bool = False
+    #-----------Sandbox lifecycle-----------
+    vcs_adapter: Optional[Any] = None  # Active sandbox context for parallel branch access
+    sandbox_created: bool = False
     class Config:
         use_enum_values = True

@@ -8,6 +8,8 @@ from chromadb.utils.embedding_functions import SentenceTransformerEmbeddingFunct
 import sys
 from pathlib import Path
 
+#TODO : rebuild the vector db 
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
