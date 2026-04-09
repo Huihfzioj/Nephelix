@@ -7,6 +7,9 @@ from backend.shared.schemas.pipeline_state import PipelineState, AuditReport
 
 logger = logging.getLogger(__name__)
 
+#TODO : Test the working of the tools and parsing 
+#TODO : Look into integrating codebadger's mcp server 
+#TODO : Look into LLM x CPG 
 
 class SourceSecurityScanAgent(BaseAgent):
     name = "source_security_scan"
