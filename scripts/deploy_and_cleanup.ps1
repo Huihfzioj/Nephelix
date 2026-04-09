@@ -125,6 +125,107 @@ switch ($Action.ToLower()) {
         Write-Host "Infrastructure Status:"
         terraform show
     }
+
+    "acr-create" {
+        Write-Host "${GREEN}Creating permanent ACR infrastructure...${RESET}"
+
+        # Create permanent resource group
+        Write-Host "Creating resource group: helexia-infra-rg"
+        az group create --name helexia-infra-rg --location austriaeast --output none
+
+        # Create ACR
+        Write-Host "Creating ACR: helexiaacr"
+        az acr create `
+          --resource-group helexia-infra-rg `
+          --name helexiaacr `
+          --sku Basic `
+          --admin-enabled true `
+          --output none
+
+        # Login to ACR
+        Write-Host "Logging into ACR..."
+        az acr login --name helexiaacr
+
+        # === IMPORTANT: Build from project ROOT, not terraform folder ===
+        $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+        $projectRoot = Split-Path -Parent $scriptDir
+        $dockerfilePath = Join-Path $projectRoot "Dockerfile.sandbox"
+
+        Write-Host "Building and pushing sandbox image..."
+        $acrName = "helexiaacr"
+        $imageTag = "$acrName.azurecr.io/helexia-sandbox:latest"
+        
+        Write-Host "Checking local Docker cache for image '$imageTag'..."
+        $localImage = docker images --format "{{.Repository}}:{{.Tag}}" | Where-Object { $_ -eq $imageTag }
+
+        if ($localImage) {
+            Write-Host "${YELLOW}Image already exists locally. Skipping build.${RESET}"
+            Write-Host "Pushing to ACR..."
+            docker push $imageTag
+            if ($LASTEXITCODE -eq 0) {
+                Write-Host "${GREEN}Push completed successfully.${RESET}"
+            } else {
+                Write-Host "${RED}Push failed.${RESET}"
+            }
+        }
+        else {
+            # Image does NOT exist locally → build it
+            Write-Host "Image not found locally. Building now..."
+
+            $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+            $projectRoot = Split-Path -Parent $scriptDir
+            $dockerfilePath = Join-Path $projectRoot "Dockerfile.sandbox"
+
+            docker build -f $dockerfilePath -t $imageTag $projectRoot
+
+            if ($LASTEXITCODE -eq 0) {
+                Write-Host "${GREEN}Build successful. Pushing to ACR...${RESET}"
+                docker push $imageTag
+                if ($LASTEXITCODE -eq 0) {
+                    Write-Host "${GREEN}Image successfully built and pushed!${RESET}"
+                } else {
+                    Write-Host "${RED}Docker push failed${RESET}"
+                }
+            } else {
+                Write-Host "${RED}Docker build failed${RESET}"
+            }
+        }
+    }
+
+    "acr-destroy" {
+        Write-Host "${RED}Destroying ACR and permanent infra group...${RESET}"
+        Write-Host "This will permanently delete the ACR (helexiaacr) and all images inside it!"
+
+        if (-not $Auto) {
+            Write-Host "Type 'yes' to confirm destruction (this cannot be undone):"
+            $confirmation = Read-Host
+            if ($confirmation -notmatch "^(yes|y)$") {
+                Write-Host "Destruction cancelled."
+                Pop-Location
+                exit 0
+            }
+        }
+
+        Write-Host "Deleting ACR: helexiaacr..."
+        az acr delete --name helexiaacr --resource-group helexia-infra-rg --yes
+
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "${GREEN}ACR deleted successfully.${RESET}"
+        } else {
+            Write-Host "${RED}Failed to delete ACR.${RESET}"
+        }
+
+        Write-Host "Deleting resource group: helexia-infra-rg..."
+        az group delete --name helexia-infra-rg --yes
+
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "${GREEN}Resource group deleted successfully.${RESET}"
+        } else {
+            Write-Host "${RED}Failed to delete resource group.${RESET}"
+        }
+
+        Write-Host "${GREEN}ACR and infra group destruction completed.${RESET}"
+    }
     
     default {
         Write-Host "${YELLOW}Usage:${RESET}"

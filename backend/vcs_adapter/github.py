@@ -38,8 +38,10 @@ AZURE_RESOURCE_GROUP  = os.environ.get("AZURE_RESOURCE_GROUP", "helexia-sandbox-
 AZURE_LOCATION        = os.environ.get("AZURE_LOCATION",       "austriaeast")
 CLEANUP_RESOURCES     = os.environ.get("CLEANUP_RESOURCES", "true").lower() != "false"
 
-# ── Sandbox container image ───────────────────────────────────────────────────
-SANDBOX_IMAGE        = os.environ.get("SANDBOX_IMAGE",        "alpine/git:latest")
+SANDBOX_IMAGE = os.environ.get(
+    "SANDBOX_IMAGE", 
+    "helexiaacr.azurecr.io/helexia-sandbox:latest" 
+)
 SANDBOX_ACR_SERVER   = os.environ.get("SANDBOX_ACR_SERVER",   "")
 SANDBOX_ACR_USERNAME = os.environ.get("SANDBOX_ACR_USERNAME", "")
 SANDBOX_ACR_PASSWORD = os.environ.get("SANDBOX_ACR_PASSWORD", "")
@@ -142,12 +144,9 @@ class GitHubAdapter(BaseVCSAdapter):
 
         auth_url = self.build_auth_url(url, token or self.token)
         clone_cmd = (
-            f"apk add --no-cache curl && "
-            f"curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh "
-            f"| sh -s -- -b /usr/local/bin && "
+            f"cd / && "
             f"git clone --depth 1 {auth_url} /repo "
-            f"&& echo 'CLONE_SUCCESS' "
-            f"|| echo 'CLONE_FAILURE'; "
+            f"&& echo 'CLONE_SUCCESS' || echo 'CLONE_FAILURE'; "
             f"sleep {SANDBOX_TIMEOUT_S}"
         )
 
