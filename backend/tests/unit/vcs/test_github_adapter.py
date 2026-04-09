@@ -10,7 +10,7 @@ logging.basicConfig(level=logging.INFO)
 
 # Set Azure env vars before importing
 os.environ.setdefault("AZURE_SUBSCRIPTION_ID", "")
-os.environ.setdefault("AZURE_RESOURCE_GROUP",  "helexia-sandbox-rg")
+os.environ.setdefault("AZURE_RESOURCE_GROUP",  "nephelix-sandbox-rg")
 os.environ.setdefault("AZURE_LOCATION",        "austriaeast")
 
 from backend.vcs_adapter.github import GitHubAdapter

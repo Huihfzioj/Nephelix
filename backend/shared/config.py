@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     MYSQL_PORT: str = "3306"
     MYSQL_USER: str = "root"
     MYSQL_PASSWORD: Optional[str] = None
-    MYSQL_DATABASE: str = "helexia"
+    MYSQL_DATABASE: str = "nephelix"
 
     class Config:
         env_file = str(ENV_FILE)

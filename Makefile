@@ -1,7 +1,7 @@
 .PHONY: help deploy destroy plan status terraform-clean
 
 help:
-	@echo "Helexia Infrastructure Commands"
+	@echo "Nephelix Infrastructure Commands"
 	@echo ""
 	@echo "Deployment:"
 	@echo "  make deploy          - Deploy infrastructure (with confirmation)"

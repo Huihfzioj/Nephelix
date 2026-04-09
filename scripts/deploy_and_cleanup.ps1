@@ -11,7 +11,7 @@ $GREEN = "`e[32m"
 $RED = "`e[31m"
 $RESET = "`e[0m"
 
-Write-Host "${YELLOW}Helexia Infrastructure Manager${RESET}"
+Write-Host "${YELLOW}Nephelix Infrastructure Manager${RESET}"
 
 # Get script directory
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -130,21 +130,21 @@ switch ($Action.ToLower()) {
         Write-Host "${GREEN}Creating permanent ACR infrastructure...${RESET}"
 
         # Create permanent resource group
-        Write-Host "Creating resource group: helexia-infra-rg"
-        az group create --name helexia-infra-rg --location austriaeast --output none
+        Write-Host "Creating resource group: nephelix-infra-rg"
+        az group create --name nephelix-infra-rg --location austriaeast --output none
 
         # Create ACR
-        Write-Host "Creating ACR: helexiaacr"
+        Write-Host "Creating ACR: nephelixacr"
         az acr create `
-          --resource-group helexia-infra-rg `
-          --name helexiaacr `
+          --resource-group nephelix-infra-rg `
+          --name nephelixacr `
           --sku Basic `
           --admin-enabled true `
           --output none
 
         # Login to ACR
         Write-Host "Logging into ACR..."
-        az acr login --name helexiaacr
+        az acr login --name nephelixacr
 
         # === IMPORTANT: Build from project ROOT, not terraform folder ===
         $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -152,8 +152,8 @@ switch ($Action.ToLower()) {
         $dockerfilePath = Join-Path $projectRoot "Dockerfile.sandbox"
 
         Write-Host "Building and pushing sandbox image..."
-        $acrName = "helexiaacr"
-        $imageTag = "$acrName.azurecr.io/helexia-sandbox:latest"
+        $acrName = "nephelixacr"
+        $imageTag = "$acrName.azurecr.io/nephelix-sandbox:latest"
         
         Write-Host "Checking local Docker cache for image '$imageTag'..."
         $localImage = docker images --format "{{.Repository}}:{{.Tag}}" | Where-Object { $_ -eq $imageTag }
@@ -194,7 +194,7 @@ switch ($Action.ToLower()) {
 
     "acr-destroy" {
         Write-Host "${RED}Destroying ACR and permanent infra group...${RESET}"
-        Write-Host "This will permanently delete the ACR (helexiaacr) and all images inside it!"
+        Write-Host "This will permanently delete the ACR (nephelixacr) and all images inside it!"
 
         if (-not $Auto) {
             Write-Host "Type 'yes' to confirm destruction (this cannot be undone):"
@@ -206,8 +206,8 @@ switch ($Action.ToLower()) {
             }
         }
 
-        Write-Host "Deleting ACR: helexiaacr..."
-        az acr delete --name helexiaacr --resource-group helexia-infra-rg --yes
+        Write-Host "Deleting ACR: nephelixacr..."
+        az acr delete --name nephelixacr --resource-group nephelix-infra-rg --yes
 
         if ($LASTEXITCODE -eq 0) {
             Write-Host "${GREEN}ACR deleted successfully.${RESET}"
@@ -215,8 +215,8 @@ switch ($Action.ToLower()) {
             Write-Host "${RED}Failed to delete ACR.${RESET}"
         }
 
-        Write-Host "Deleting resource group: helexia-infra-rg..."
-        az group delete --name helexia-infra-rg --yes
+        Write-Host "Deleting resource group: nephelix-infra-rg..."
+        az group delete --name nephelix-infra-rg --yes
 
         if ($LASTEXITCODE -eq 0) {
             Write-Host "${GREEN}Resource group deleted successfully.${RESET}"

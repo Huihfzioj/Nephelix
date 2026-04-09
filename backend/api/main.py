@@ -11,7 +11,7 @@ logger_config = {
     "format": "%(asctime)s [%(name)s] %(levelname)s — %(message)s",
 }
 
-app = FastAPI(title="Helexia", version="0.1.0")
+app = FastAPI(title="Nephelix", version="0.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -36,4 +36,4 @@ except Exception as e:
 
 @app.get("/api/v1/health")
 async def health():
-    return {"status": "ok", "service": "helexia"}
+    return {"status": "ok", "service": "nephelix"}
