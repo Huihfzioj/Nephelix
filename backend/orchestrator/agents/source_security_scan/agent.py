@@ -8,7 +8,7 @@ from backend.shared.schemas.pipeline_state import PipelineState, AuditReport
 
 logger = logging.getLogger(__name__)
 
-#TODO : Test the working of the tools and parsing 
+#TODO : FIX THIS
 #TODO : Look into integrating codebadger's mcp server 
 #TODO : Look into LLM x CPG 
 
@@ -62,37 +62,47 @@ class SourceSecurityScanAgent(BaseAgent):
     # ── Trivy ─────────────────────────────────────────────────────────────────
 
     async def _run_trivy(self, vcs_adapter) -> list[dict]:
-        # Run trivy scan, suppress log output (stderr) to capture only JSON (stdout)
+        # Run trivy with SARIF output
         result = vcs_adapter.exec([
-            "sh", "-c",
-            "trivy fs /repo --format=json --severity=HIGH,CRITICAL --skip-db-update 2>/dev/null"
+            "trivy", "fs", "/repo",
+            "--format=sarif",
+            "--severity=HIGH,CRITICAL",
+            "--skip-db-update",
+            "--output=/tmp/trivy.sarif"
         ], timeout=600)
 
-        logger.info("[trivy] scan exit_code=%d, output_len=%d", result.exit_code, len(result.stdout or ""))
+        logger.info("[trivy] scan exit_code=%d", result.exit_code)
 
-        if not result.stdout or not result.stdout.strip():
-            logger.info("[trivy] no output from scan")
+        # Use bash -c to execute jq with proper quoting
+        parse_result = vcs_adapter.exec([
+            "bash", "-c",
+            """jq -r '.runs[].results[] | [.ruleId, .level, (.message.text // .message // ""), (.properties.package // ""), (.properties.version // "")] | @csv' /tmp/trivy.sarif"""
+        ], timeout=60)
+
+        if not parse_result.stdout or not parse_result.stdout.strip():
+            logger.info("[trivy] no vulnerabilities found")
             return []
 
-        # Try to parse JSON
+        findings = []
         try:
-            data = json.loads(result.stdout)
-            findings = []
-            for result_item in data.get("Results", []):
-                for vuln in result_item.get("Vulnerabilities", []):
+            import csv
+            import io
+            reader = csv.reader(io.StringIO(parse_result.stdout))
+            for row in reader:
+                if len(row) >= 5:
                     findings.append({
                         "tool":     "trivy",
                         "type":     "CVE",
-                        "id":       vuln.get("VulnerabilityID", ""),
-                        "severity": vuln.get("Severity", "UNKNOWN"),
-                        "title":    vuln.get("Title", ""),
-                        "package":  vuln.get("PkgName", ""),
-                        "version":  vuln.get("InstalledVersion", ""),
+                        "id":       row[0],
+                        "severity": "CRITICAL" if row[1] == "error" else "HIGH",
+                        "title":    row[2][:200] if row[2] else "",
+                        "package":  row[3],
+                        "version":  row[4],
                     })
             logger.info("[trivy] found %d vulnerabilities", len(findings))
             return findings
-        except json.JSONDecodeError as e:
-            logger.error("[trivy] JSON parse error: %s (first 500 chars: %s)", e, result.stdout[:500])
+        except (IndexError, ValueError) as e:
+            logger.error("[trivy] parse error: %s", e)
             return []
 
 
@@ -101,39 +111,51 @@ class SourceSecurityScanAgent(BaseAgent):
     # p/security-audit is too slow for always-on
 
     async def _run_semgrep(self, vcs_adapter) -> list[dict]:
-        # Run semgrep scan with environment variables to suppress banner/UI
-        # Redirect stderr to suppress loading messages and only capture JSON from stdout
+        # Run semgrep and save to file
         result = vcs_adapter.exec([
-            "sh", "-c",
-            "export SEMGREP_APP_URL='' SEMGREP_SKIP_VALIDATION=1 && "
-            "semgrep scan --config=p/secrets --config=p/owasp-top-ten /repo --json --metrics=off 2>/dev/null"
+            "semgrep", "scan",
+            "--config=p/secrets",
+            "--config=p/owasp-top-ten",
+            "/repo",
+            "--json",
+            "--metrics=off",
+            "--output=/tmp/semgrep.json"
         ], timeout=900)
 
-        logger.info("[semgrep] scan exit_code=%d, output_len=%d", result.exit_code, len(result.stdout or ""))
+        logger.info("[semgrep] scan exit_code=%d", result.exit_code)
 
-        if not result.stdout or not result.stdout.strip():
-            logger.info("[semgrep] no output from scan")
+        # Use bash -c to execute jq with proper quoting
+        parse_result = vcs_adapter.exec([
+            "bash", "-c",
+            """jq -r '.results[] | [.check_id, (.extra.severity // "WARNING"), (.message // ""), (.path // ""), (.start.line // 0 | tostring)] | @csv' /tmp/semgrep.json"""
+        ], timeout=60)
+
+        if not parse_result.stdout or not parse_result.stdout.strip():
+            logger.info("[semgrep] no issues found")
             return []
 
-        # Try to parse JSON
+        findings = []
         try:
-            data = json.loads(result.stdout)
-            findings = []
-            for issue in data.get("results", []):
-                findings.append({
-                    "tool":        "semgrep",
-                    "type":        "CODE_PATTERN",
-                    "id":          issue.get("check_id", ""),
-                    "severity":    self._map_semgrep_severity(issue.get("extra", {}).get("severity", "WARNING")),
-                    "title":       issue.get("message", "")[:200],
-                    "description": issue.get("message", ""),
-                    "file":        issue.get("path", ""),
-                    "line":        issue.get("start", {}).get("line", 0),
-                })
+            import csv
+            import io
+            severity_map = {"ERROR": "CRITICAL", "WARNING": "HIGH", "NOTE": "MEDIUM", "INFO": "LOW"}
+            reader = csv.reader(io.StringIO(parse_result.stdout))
+            for row in reader:
+                if len(row) >= 5:
+                    findings.append({
+                        "tool":        "semgrep",
+                        "type":        "CODE_PATTERN",
+                        "id":          row[0],
+                        "severity":    severity_map.get(row[1], "MEDIUM"),
+                        "title":       row[2][:200] if row[2] else "",
+                        "description": row[2] if row[2] else "",
+                        "file":        row[3],
+                        "line":        int(row[4]) if row[4] and row[4].isdigit() else 0,
+                    })
             logger.info("[semgrep] found %d issues", len(findings))
             return findings
-        except json.JSONDecodeError as e:
-            logger.error("[semgrep] JSON parse error: %s (first 500 chars: %s)", e, result.stdout[:500])
+        except (IndexError, ValueError) as e:
+            logger.error("[semgrep] parse error: %s", e)
             return []
 
     def _map_semgrep_severity(self, s: str) -> str:

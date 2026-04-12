@@ -6,29 +6,27 @@ RUN apk add --no-cache \
     python3 py3-pip \
     gcompat libc6-compat
 
-# ── Semgrep (pip only) ────────────────────────────────────────────────────────
+# ── Semgrep (pip only) ────────────────────────────────────────────────────
 RUN pip3 install --no-cache-dir semgrep --break-system-packages
 
 # ── Trivy ─────────────────────────────────────────────────────────────────────
 RUN curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
     | sh -s -- -b /usr/local/bin
 
-# ── Syft ──────────────────────────────────────────────────────────────────────
+# ── Syft ──────────────────────────────────────────────────────────────────
 RUN curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh \
     | sh -s -- -b /usr/local/bin
 
-# ── Pre-cache Trivy DB to avoid network calls at runtime ──────────────────────
+# ── Pre-cache Trivy DB to avoid network calls at runtime ──────────────────
 RUN mkdir -p /root/.cache/trivy && \
     trivy image --download-db-only 2>&1 | grep -E "(Downloaded|latest|already)" || true
 
-# ── Pre-cache Semgrep rules to avoid 10min timeout at runtime ────────────────
-# Use environment variables to suppress banner and loading messages
+# ── Pre-cache Semgrep rules to avoid 10min timeout at runtime ────────────
 RUN mkdir -p /root/.cache/semgrep && \
-    SEMGREP_APP_URL="" SEMGREP_SKIP_VALIDATION=1 \
     semgrep scan --config=p/secrets /tmp --json --metrics=off 2>/dev/null && \
     semgrep scan --config=p/owasp-top-ten /tmp --json --metrics=off 2>/dev/null || true
 
-# ── Verify installs ───────────────────────────────────────────────────────────
+# ── Verify installs ───────────────────────────────────────────────────────
 RUN trivy --version && semgrep --version && syft --version
 
 WORKDIR /repo
