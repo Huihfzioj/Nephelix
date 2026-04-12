@@ -34,16 +34,16 @@ GITHUB_API_BASE = "https://api.github.com"
 
 # ── Azure config ─────────────────────────────────────────────────────────────
 AZURE_SUBSCRIPTION_ID = settings.AZURE_SUBSCRIPTION_ID
-AZURE_RESOURCE_GROUP  = os.environ.get("AZURE_RESOURCE_GROUP", "helexia-sandbox-rg")
-AZURE_LOCATION        = os.environ.get("AZURE_LOCATION",       "austriaeast")
+AZURE_RESOURCE_GROUP  = os.environ.get("AZURE_RESOURCE_GROUP", "helexia-infra-rg")
+AZURE_LOCATION        = os.environ.get("AZURE_LOCATION", "austriaeast")
 CLEANUP_RESOURCES     = os.environ.get("CLEANUP_RESOURCES", "true").lower() != "false"
 
 SANDBOX_IMAGE = os.environ.get(
     "SANDBOX_IMAGE", 
-    "helexiaacr.azurecr.io/helexia-sandbox:latest" 
+    "nephelixacr.azurecr.io/nephelix-sandbox:latest" 
 )
-SANDBOX_ACR_SERVER   = os.environ.get("SANDBOX_ACR_SERVER",   "")
-SANDBOX_ACR_USERNAME = os.environ.get("SANDBOX_ACR_USERNAME", "")
+SANDBOX_ACR_SERVER   = os.environ.get("SANDBOX_ACR_SERVER",   "nephelixacr.azurecr.io")
+SANDBOX_ACR_USERNAME = os.environ.get("SANDBOX_ACR_USERNAME", "nephelixacr")
 SANDBOX_ACR_PASSWORD = os.environ.get("SANDBOX_ACR_PASSWORD", "")
 
 SANDBOX_CPU_CORES = 0.5
@@ -306,13 +306,24 @@ class GitHubAdapter(BaseVCSAdapter):
                 ContainerExecRequest,
                 ContainerExecRequestTerminalSize,
             )
+            import shlex
+
+            # For sh -c commands, wrap with double quotes (JSON will escape them)
+            if len(cmd) >= 3 and cmd[0] in ("sh", "bash") and cmd[1] == "-c":
+                # cmd is ["sh", "-c", "script"]
+                script = cmd[2]
+                # Wrap with double quotes - Azure's JSON encoding will handle escaping
+                command_str = f'sh -c "{script}"'
+            else:
+                # For normal commands, quote each argument and join
+                command_str = " ".join(shlex.quote(str(arg)) for arg in cmd)
 
             exec_response = self.aci_client.containers.execute_command(
                 resource_group_name    = AZURE_RESOURCE_GROUP,
                 container_group_name   = self.container_name,
                 container_name         = self.container_name,
                 container_exec_request = ContainerExecRequest(
-                    command       = " ".join(cmd),
+                    command       = command_str,
                     terminal_size = ContainerExecRequestTerminalSize(rows=48, cols=256),
                 ),
             )
@@ -399,7 +410,7 @@ class GitHubAdapter(BaseVCSAdapter):
         Protocol:
           1. Connect to ws_uri
           2. Send the password as the first message
-          3. Read until the connection closes
+          3. Read until the connection closes or timeout
         """
         chunks: list[str] = []
         done = threading.Event()
@@ -408,13 +419,16 @@ class GitHubAdapter(BaseVCSAdapter):
             ws.send(password)
 
         def on_message(ws, message):
-            chunks.append(
+            data = (
                 message.decode("utf-8", errors="replace")
                 if isinstance(message, bytes)
                 else message
             )
+            chunks.append(data)
+            logger.debug("[github_adapter] ws message received: %d bytes", len(data))
 
         def on_close(ws, close_status_code, close_msg):
+            logger.debug("[github_adapter] ws closed with code %s", close_status_code)
             done.set()
 
         def on_error(ws, error):
@@ -443,7 +457,9 @@ class GitHubAdapter(BaseVCSAdapter):
             app.close()
 
         thread.join(timeout=2)
-        return "".join(chunks)
+        output = "".join(chunks)
+        logger.debug("[github_adapter] ws_collect returning %d bytes", len(output))
+        return output
 
     # ── GitHub API methods ────────────────────────────────────────────────────
 
