@@ -5,3 +5,4 @@ vector_db/
 __pycache__/
 *.json
 tfplan
+frontend/src/assets/
