@@ -95,7 +95,7 @@ class SecurityAndComplianceAgent(BaseAgent):
             provider = str(state.cloud_selection.recommended.value).lower()
 
         workspace = get_workspace(state.run_id)
-        tmp_dir = tempfile.mkdtemp(prefix="helexia_sec_")
+        tmp_dir = tempfile.mkdtemp(prefix="nephelix_sec_")
         try:
             self.write_iac_files(iac, tmp_dir, provider)
             all_findings = []
@@ -642,7 +642,7 @@ class SecurityAndComplianceAgent(BaseAgent):
                     rego_code = blob_service.download_policy(policy.blob_path)
                     
                     # Validate that we got code
-                    if not rego_code or "package helexia" not in rego_code:
+                    if not rego_code or "package nephelix" not in rego_code:
                         logger.warning(
                             f"[opa] policy {policy.id} has invalid Rego code, skipping"
                         )
@@ -691,7 +691,7 @@ class SecurityAndComplianceAgent(BaseAgent):
                     "--data",   policy_dir,
                     "--input",  json_file,
                     "--format", "json",
-                    "data.helexia.deny",
+                    "data.nephelix.deny",
                 ],
                 capture_output=True, text=True, timeout=30,
             )

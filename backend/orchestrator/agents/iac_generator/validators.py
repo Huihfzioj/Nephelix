@@ -99,7 +99,7 @@ class TerraformValidationPipeline:
         return ValidationResult(passed=True, layer="plan")
     
     def validate_format(self, terraform_script: str) -> ValidationResult:
-        tmp_dir = tempfile.mkdtemp(prefix="helexia_fmt_")
+        tmp_dir = tempfile.mkdtemp(prefix="nephelix_fmt_")
         try:
             (Path(tmp_dir) / "main.tf").write_text(terraform_script, encoding="utf-8")
             result = subprocess.run(
@@ -129,7 +129,7 @@ class TerraformValidationPipeline:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
     def validate_schema(self, terraform_script: str) -> ValidationResult:
-        tmp_dir = tempfile.mkdtemp(prefix="helexia_validate_")
+        tmp_dir = tempfile.mkdtemp(prefix="nephelix_validate_")
         try:
             (Path(tmp_dir) / "main.tf").write_text(terraform_script, encoding="utf-8")
 
@@ -293,7 +293,7 @@ class TerraformValidationPipeline:
             workspace = workspace
         )
     def run_plan(self, terraform_script: str, env_overrides: dict, provider_override: str | None, workspace: Path | None) -> ValidationResult:
-        tmp_dir = tempfile.mkdtemp(prefix="helexia_plan_")
+        tmp_dir = tempfile.mkdtemp(prefix="nephelix_plan_")
         try:
             if provider_override:
                 script = (

@@ -28,7 +28,7 @@ async def main():
     )
 
     print(f"\n{'='*60}")
-    print(f"  Helexia Smoke Test")
+    print(f"  Nephelix Smoke Test")
     print(f"  Repo   : {TEST_REPO}")
     print(f"  Run ID : {state.run_id}")
     print(f"{'='*60}\n")

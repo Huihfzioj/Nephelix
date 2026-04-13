@@ -40,7 +40,7 @@ class PolicyGenerator:
         Returns:
             Dict with:
             - name: Policy name
-            - code: Generated Rego code (package helexia format)
+            - code: Generated Rego code (package nephelix format)
             - validation: Validation results
         """
         rego_code = await self._generate_rego(description, provider)
@@ -79,13 +79,13 @@ To check if a block is ABSENT use: not resource.expressions.<block_name>
 To check a constant value use: resource.expressions.<attr>.constant_value == <value>
 
 Rules:
-- Package must be: package helexia
+- Package must be: package nephelix
 - Violations go in deny set: deny[result] {{ ... }}
 - result must have: rule_id, severity, resource, message, guideline
 - Return ONLY Rego code, no markdown fences
 
 Example — S3 bucket must have versioning enabled:
-package helexia
+package nephelix
 
 deny[result] {{
     resource := input.configuration.root_module.resources[_]
@@ -102,7 +102,7 @@ deny[result] {{
 }}
 
 Example — RDS must not be publicly accessible:
-package helexia
+package nephelix
 
 deny[result] {{
     resource := input.configuration.root_module.resources[_]
@@ -120,7 +120,7 @@ deny[result] {{
 
 Now generate a policy for: "{description}"
 Provider: {provider}
-Return ONLY the Rego. Start with: package helexia
+Return ONLY the Rego. Start with: package nephelix
 """
         try:
             response = httpx.post(
@@ -144,7 +144,7 @@ Return ONLY the Rego. Start with: package helexia
                 )
 
             # Basic validation — must contain package declaration
-            if "package helexia" not in raw:
+            if "package nephelix" not in raw:
                 logger.warning("[policy_generator] generated Rego missing package declaration")
                 return None
 
@@ -157,8 +157,8 @@ Return ONLY the Rego. Start with: package helexia
     def _validate_rego(self, code: str) -> Dict:
         """Validate Rego syntax (basic checks)."""
         errors = []
-        if not code or "package helexia" not in code:
-            errors.append("Missing package helexia declaration")
+        if not code or "package nephelix" not in code:
+            errors.append("Missing package nephelix declaration")
         if "deny" not in code:
             errors.append("No deny rules found")
         

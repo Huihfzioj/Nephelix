@@ -1,0 +1,40 @@
+import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
+import Layout from './components/layout/Layout';
+import LandingPage from './pages/LandingPage';
+import AuthPage from './pages/AuthPage';
+import DashboardPage from './pages/DashboardPage';
+import NewDeploymentPage from './pages/NewDeploymentPage';
+import PipelineStatusPage from './pages/PipelineStatusPage';
+import AuditReportPage from './pages/AuditReportPage';
+import IaCViewerPage from './pages/IaCViewerPage';
+import CostDashboardPage from './pages/CostDashboardPage';
+import ObservabilityPage from './pages/ObservabilityPage';
+import './App.css';
+
+function App() {
+  return (
+    <Router>
+      <Routes>
+        {/* Public routes */}
+        <Route path="/" element={<LandingPage />} />
+        <Route path="/auth" element={<AuthPage />} />
+
+        {/* Protected routes with layout */}
+        <Route element={<Layout />}>
+          <Route path="/dashboard" element={<DashboardPage />} />
+          <Route path="/new-deployment" element={<NewDeploymentPage />} />
+          <Route path="/pipeline/:runId" element={<PipelineStatusPage />} />
+          <Route path="/audit/:runId" element={<AuditReportPage />} />
+          <Route path="/iac/:runId" element={<IaCViewerPage />} />
+          <Route path="/costs/:runId" element={<CostDashboardPage />} />
+          <Route path="/observability/:runId" element={<ObservabilityPage />} />
+        </Route>
+
+        {/* Fallback */}
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
+    </Router>
+  );
+}
+
+export default App;

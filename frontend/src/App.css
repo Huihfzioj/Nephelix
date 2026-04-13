@@ -1,0 +1,211 @@
+/* App-specific styles */
+
+.layout-container {
+  @apply flex h-screen bg-gray-50;
+}
+
+.layout-main {
+  @apply flex-1 flex flex-col overflow-hidden;
+}
+
+.layout-content {
+  @apply flex-1 overflow-auto;
+}
+
+.page-container {
+  @apply container mx-auto px-4 sm:px-6 lg:px-8 py-8;
+}
+
+.page-header {
+  @apply mb-8;
+}
+
+.page-title {
+  @apply text-4xl font-bold mb-2;
+}
+
+.page-description {
+  @apply text-gray-600 text-lg;
+}
+
+/* Pipeline timeline */
+.timeline {
+  @apply relative;
+}
+
+.timeline::before {
+  content: '';
+  @apply absolute left-1/2 top-0 bottom-0 w-1 bg-gray-200 transform -translate-x-1/2;
+}
+
+.timeline-item {
+  @apply mb-8 relative;
+}
+
+.timeline-item:last-child .timeline::before {
+  @apply hidden;
+}
+
+.timeline-marker {
+  @apply absolute left-1/2 w-4 h-4 bg-white border-4 border-primary-500 rounded-full transform -translate-x-1/2 -translate-y-1/2 top-6;
+}
+
+.timeline-marker.completed {
+  @apply bg-success-500 border-success-600;
+}
+
+.timeline-marker.failed {
+  @apply bg-danger-500 border-danger-600;
+}
+
+.timeline-marker.running {
+  @apply animate-pulse;
+}
+
+/* Stats grid */
+.stats-grid {
+  @apply grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 mb-8;
+}
+
+.stat-card {
+  @apply bg-white rounded-lg shadow-md p-6;
+}
+
+.stat-label {
+  @apply text-gray-600 text-sm font-medium;
+}
+
+.stat-value {
+  @apply text-3xl font-bold text-primary-600 mt-2;
+}
+
+/* Form elements */
+.form-input-group {
+  @apply mb-4;
+}
+
+.form-input {
+  @apply px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent w-full;
+}
+
+.form-textarea {
+  @apply px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent w-full resize-none;
+}
+
+.form-select {
+  @apply px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent w-full appearance-none;
+}
+
+.form-checkbox {
+  @apply w-4 h-4 text-primary-600 rounded focus:ring-primary-500 border-gray-300;
+}
+
+.form-radio {
+  @apply w-4 h-4 text-primary-600 focus:ring-primary-500 border-gray-300;
+}
+
+/* Modal */
+.modal-overlay {
+  @apply fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50;
+}
+
+.modal-content {
+  @apply bg-white rounded-lg shadow-xl max-w-md w-full mx-4;
+}
+
+.modal-header {
+  @apply px-6 py-4 border-b border-gray-200;
+}
+
+.modal-body {
+  @apply px-6 py-4;
+}
+
+.modal-footer {
+  @apply px-6 py-4 border-t border-gray-200 flex justify-end gap-2;
+}
+
+/* Alert messages */
+.alert {
+  @apply px-4 py-3 rounded-lg mb-4;
+}
+
+.alert-success {
+  @apply bg-success-50 text-success-800 border border-success-200;
+}
+
+.alert-error {
+  @apply bg-danger-50 text-danger-800 border border-danger-200;
+}
+
+.alert-warning {
+  @apply bg-warning-50 text-warning-800 border border-warning-200;
+}
+
+.alert-info {
+  @apply bg-primary-50 text-primary-800 border border-primary-200;
+}
+
+/* Dropdown menu */
+.dropdown-menu {
+  @apply absolute top-full right-0 mt-2 bg-white border border-gray-200 rounded-lg shadow-lg py-1 z-40;
+}
+
+.dropdown-item {
+  @apply px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 cursor-pointer block w-full text-left;
+}
+
+.dropdown-item.danger {
+  @apply text-danger-600 hover:bg-danger-50;
+}
+
+/* Breadcrumb */
+.breadcrumb {
+  @apply flex items-center gap-2 text-sm;
+}
+
+.breadcrumb-item {
+  @apply text-gray-600;
+}
+
+.breadcrumb-item.active {
+  @apply text-gray-900 font-medium;
+}
+
+.breadcrumb-separator {
+  @apply text-gray-400;
+}
+
+/* Pagination */
+.pagination {
+  @apply flex items-center justify-center gap-2 mt-6;
+}
+
+.pagination-button {
+  @apply px-3 py-2 border border-gray-300 rounded-lg hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed;
+}
+
+.pagination-button.active {
+  @apply bg-primary-500 text-white border-primary-500;
+}
+
+/* Loading state */
+.loading-overlay {
+  @apply absolute inset-0 bg-white bg-opacity-50 flex items-center justify-center z-40;
+}
+
+/* Responsive utilities */
+@media (max-width: 640px) {
+  .layout-sidebar {
+    @apply hidden sm:block;
+  }
+
+  .page-title {
+    @apply text-3xl;
+  }
+
+  .stats-grid {
+    @apply grid-cols-1;
+  }
+}
+

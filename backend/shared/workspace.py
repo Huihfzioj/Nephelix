@@ -4,8 +4,8 @@ import tempfile
 from pathlib import Path
 
 WORKSPACE_BASE = os.environ.get(
-    "HELEXIA_WORKSPACE",
-    os.path.join(tempfile.gettempdir(), "helexia_runs")
+    "NEPHELIX_WORKSPACE",
+    os.path.join(tempfile.gettempdir(), "nephelix_runs")
 )
 
 def get_workspace(run_id: str) -> Path:

@@ -34,13 +34,13 @@ GITHUB_API_BASE = "https://api.github.com"
 
 # ── Azure config ─────────────────────────────────────────────────────────────
 AZURE_SUBSCRIPTION_ID = settings.AZURE_SUBSCRIPTION_ID
-AZURE_RESOURCE_GROUP  = os.environ.get("AZURE_RESOURCE_GROUP", "helexia-sandbox-rg")
+AZURE_RESOURCE_GROUP  = os.environ.get("AZURE_RESOURCE_GROUP", "nephelix-sandbox-rg")
 AZURE_LOCATION        = os.environ.get("AZURE_LOCATION",       "austriaeast")
 CLEANUP_RESOURCES     = os.environ.get("CLEANUP_RESOURCES", "true").lower() != "false"
 
 SANDBOX_IMAGE = os.environ.get(
-    "SANDBOX_IMAGE", 
-    "helexiaacr.azurecr.io/helexia-sandbox:latest" 
+    "SANDBOX_IMAGE",
+    "nephelixacr.azurecr.io/nephelix-sandbox:latest"
 )
 SANDBOX_ACR_SERVER   = os.environ.get("SANDBOX_ACR_SERVER",   "")
 SANDBOX_ACR_USERNAME = os.environ.get("SANDBOX_ACR_USERNAME", "")
@@ -122,7 +122,7 @@ class GitHubAdapter(BaseVCSAdapter):
         h = {
             "Accept":               "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent":           "helexia-app",
+            "User-Agent":           "nephelix-app",
         }
         if self.token:
             h["Authorization"] = f"Bearer {self.token}"
@@ -134,7 +134,7 @@ class GitHubAdapter(BaseVCSAdapter):
     # ── Sandbox lifecycle ─────────────────────────────────────────────────────
 
     def clone(self, url: str, token: str = "") -> bool:
-        self.container_name  = f"helexia-clone-{uuid.uuid4().hex[:12]}"
+        self.container_name  = f"nephelix-clone-{uuid.uuid4().hex[:12]}"
         self.clone_succeeded = False
 
         logger.info(
