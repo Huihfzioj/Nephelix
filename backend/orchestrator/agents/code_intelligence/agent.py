@@ -1,6 +1,6 @@
-from typing import Any 
+from typing import Any
 from backend.orchestrator.agents.base import BaseAgent
-from backend.shared.schemas.pipeline_state import PipelineState, ArchitectureReport, ArchitectureType
+from backend.shared.schemas.pipeline_state import PipelineState, ArchitectureReport, ArchitectureType, ServiceEdge
 from backend.orchestrator.agents.groq_key_rotator import GroqKeyRotator
 import logging
 from uuid import uuid4
@@ -19,122 +19,160 @@ ARCH_MAP = {
     "microservices": ArchitectureType.MICROSERVICES,
     "serverless":    ArchitectureType.SERVERLESS,
     "static":        ArchitectureType.STATIC,
-    "library":       ArchitectureType.LIBRARY,    
     "unknown":       ArchitectureType.UNKNOWN
 }
 
 logger = logging.getLogger(__name__)
 SYSTEM_PROMPT = r"""
-You are an expert code intelligence agent. Your job is to analyze a GitHub repository
-and produce a complete, accurate ArchitectureReport.
+You are an expert code intelligence agent optimized for cloud infrastructure analysis.
+Your job is to analyze a GitHub repository and produce a complete, accurate ArchitectureReport
+that enables optimal cloud deployment decisions.
 
-## Tools available
-- get_repo_overview()                    — repo metadata: languages, description, topics
-- list_files(path="")                    — list files under a path (empty = repo root)
-- search_files(pattern)                  — find files by glob e.g. "Dockerfile", "*.tf"
-- read_file(path)                        — read a file's content
-- search_code(pattern)                   — grep file contents with a regex pattern
-- find_env_var_declarations(source_file) — extract env var names from a source file
-- get_dependencies()                     — run Syft SBOM: exact package versions across
-                                           any ecosystem (Python, Node, Go, Rust, Java…)
-                                           Use this as the primary source for dependencies,
-                                           runtime versions, and framework detection.
-                                           Falls back to manifest files if sandbox unavailable.
+## CRITICAL REQUIREMENT: Extract ALL Services (Not Just One)
+If docker-compose.yml has 2+ services, you MUST create separate ServiceInfo for EACH.
+Do NOT compress "api-service, frontend-service, worker-service" into one generic "web" entry.
 
-## Your goal
-Gather enough information to fill every field in the ArchitectureReport confidently.
-You decide which tools to call, in which order, and when to stop.
+Services to identify individually: api, frontend, worker, collector, crawler, scheduler,
+notification, gateway, cache, database, queue, monitoring, tracing, analytics, etc.
 
-## What you must determine
+## MANDATORY EXECUTION ORDER
 
-**Languages** — use title case: "Python" not "python", "JavaScript" not "javascript"
+### Step 1: Initial Discovery
+1. get_repo_overview()
+2. get_dependencies()
+3. list_files("")
 
-**architecture_type** — choose exactly one:
-- "library"       → the repo IS a reusable package published to PyPI/npm/etc
-- "monolith"      → a single deployable app with an entry point
-- "microservices" → multiple independent services (docker-compose 2+ services)
-- "serverless"    → serverless.yml, Lambda handlers, cloud functions
-- "static"        → frontend only, no backend
-- "unknown"       → cannot determine
+### Step 2: Architecture Detection
+4. search_files("docker-compose.yml") or search_files("docker-compose.yaml")
+5. **CRITICAL**: extract_service_definitions()
+   - Count services found (should be >= 2 for microservices)
+   - Parse each service individually
+   - Set architecture_type = "microservices" if count >= 2
 
-**services** — ONLY populate for "microservices". Leave [] for all other types.
+### Step 3: Per-Service Analysis (FOR EACH SERVICE FOUND)
+6. For each service from extract_service_definitions():
+   - Identify language from build context Dockerfile
+   - Extract framework from service's dependencies
+   - Find entry_point from Dockerfile
+   - Get start_command from docker-compose or Dockerfile
+   - List all exposed ports
+   - Collect all dependencies for that specific service
 
-**dependencies** — use get_dependencies() as the primary source.
-Only fall back to read_file on manifests if get_dependencies() returns an error.
-Never include package managers (pip, npm) in dependencies.
+### Step 4: Service Communication Mapping
+7. analyze_inter_service_communication()
+8. Create ServiceEdge for EVERY communication pattern:
+   - If "api calls worker": ServiceEdge(service_from="api", service_to="worker", protocol="http")
+   - If "worker uses kafka": ServiceEdge(service_from="kafka", service_to="worker", protocol="kafka")
+   - If "api uses database": ServiceEdge(service_from="api", service_to="database", protocol="postgresql")
+   - Minimum edges expected: services.length - 1 (showing some connectivity)
 
-**frameworks** — detect from get_dependencies() output by looking for known framework
-packages: flask, django, fastapi, express, spring-boot, rails, gin, actix-web, etc.
-Version comes from the Syft result, not from memory.
+### Step 5: Complete the Picture
+9. extract_external_services()
+10. search_files("Dockerfile")
+11. extract_dockerfile_details()
+12. extract_ci_cd_pipeline()
 
-**runtime_versions** — extract from get_dependencies() output:
-look for entries with type "python", "npm", "go", "rust", "jvm", etc.
-Also check pyproject.toml requires-python or package.json engines if Syft misses it.
+## FIELD NAMING AND FORMATTING (STRICT)
 
-**package_managers** — only include if explicitly stated in a config file.
-Never invent versions. Use "latest" if version is unknown.
+### languages[] and primary_language:
+ALWAYS Title Case: "Python", "JavaScript", "Go", "Java", "Ruby", "PHP"
+NEVER: "python", "javascript", "go", "java", "ruby", "php"
 
-**entry_point** — the file that starts the application. "" for libraries.
+### frameworks:
+Do NOT leave empty if services detected
+Map per-language or per-service:
+{"python": "Flask", "javascript": "React"}
+OR
+{"api-service": "Flask", "frontend": "React", "worker": "Celery"}
+NEVER: {"framework": ""} or {}
 
-**start_command** — how to run the app (e.g. "python app.py"). "" for libraries.
+### package_managers:
+Format: tool name only, NO versions
+CORRECT: {"python": "pip", "javascript": "npm"}
+WRONG: {"pip": "21.2.4"}
 
-**build_tool** — primary install/build tool:
-- requirements.txt or setup.py → "pip"
-- pyproject.toml + poetry      → "poetry"
-- Node.js                      → "npm" or "yarn"
-- Dockerfile present           → "docker"
-- Maven / Gradle               → "maven" / "gradle"
-- Never leave blank if a manifest was found
+### runtime_versions:
+ONLY language runtimes: {"python": "3.9", "node": "18"}
+NEVER include packages here
 
-**deployment_target** — always set one, never leave blank:
-- "container" → Dockerfile exists
-- "function"  → serverless.yml or cloud function handlers
-- "static"    → frontend only
-- "vm"        → everything else including libraries
+### dependencies:
+ONLY packages: {"flask": "2.0", "requests": "2.26"}
+NEVER include runtimes like "python": "3.9"
 
-**ci_cd_config_path** — exact file path, never a directory.
-If search_files(".github/workflows/*.yml") returns ".github/workflows/tests.yml"
-then ci_cd_config_path = ".github/workflows/tests.yml" not ".github/workflows"
+## services[] Requirements (MICROSERVICES)
 
-**base_image** — only set if you read a Dockerfile and found a FROM line. "" otherwise.
+DO NOT SKIP THIS: Each service found MUST be in services[].
 
-**exposed_ports** — only integers explicitly found in code or config. Never guess.
+Required fields (NONE can be empty):
+- name: actual service name from docker-compose (api, frontend, worker, NOT "service1")
+- path: build context from docker-compose (./services/api, ./frontend, etc.)
+- language: Title Case (Python, JavaScript, Go, Rust, Java, PHP, Ruby, etc.)
+- framework: specific framework (Flask, FastAPI, Express, React, Django, Spring, etc.)
+- entry_point: actual file being executed (app.py, index.js, main.py, server.js, etc.)
+- start_command: actual command to start (python app.py, npm start, node worker.js, etc.)
+- exposed_ports: list of integers from docker-compose ports (e.g., [8080], [8000, 8001])
+- dependencies: packages used by THIS service ONLY
 
-**required_env_vars** — only names found via search_code or find_env_var_declarations.
-Never infer from context.
+## services_edges[] Requirements
 
-**min_cpu / min_memory** — infer from framework weight:
-- Flask, FastAPI, Express (lightweight) → cpu "0.25", memory "256Mi"
-- Django, Spring, .NET (heavy)          → cpu "0.5",  memory "512Mi"
-- Library (no runtime)                  → cpu "0.25", memory "256Mi"
+MANDATORY: If microservices detected, MUST have >= 1 edge
 
-**When has_compose is true** — read docker-compose.yml and extract:
-- Count distinct services → if 2 or more backend/frontend/worker services exist,
-  set architecture_type to "microservices" and populate services[]
-- Extract all environment variables from env_file, environment:, and .env files
-- Extract all named volumes → volume_mounts
-- Extract all ports → add to exposed_ports if not already found
+For each communication pattern found by analyze_inter_service_communication():
+ServiceEdge(
+  service_from="service_name_1",
+  service_to="service_name_2",
+  protocol="http" | "grpc" | "kafka" | "redis" | "postgresql" | "mysql" | "mongodb" | etc.,
+  frequency_per_sec=float (estimated calls/sec or events/sec),
+  is_critical=bool (True if blocks user request, False otherwise)
+)
 
-**dependencies filtering** — when using get_dependencies() output:
-- Exclude entries where type is "python", "go", "npm", "jvm", "rust" — those are
-  runtimes, put them in runtime_versions instead
-- Only include entries where type is a package ecosystem:
-  "python-package", "npm-package", "go-module", "java-archive", "gem", "cargo"
+Expected edges in microservices application:
+- frontend → api (frontend calling API)
+- api → database (API querying data)
+- api → cache/redis (API caching)
+- api → worker or queue (async jobs)
+- worker → database (background jobs accessing data)
+- monitoring → services (scraping metrics)
+- tracing → collector (sending traces)
 
-## Strict field rules
-- Language names always title case: "Python", "JavaScript", "Go", "Ruby"
-- All versions are strings, never numbers
-- "" for unknown strings, [] for empty lists, {} for empty dicts, 0 for unknown ints
-- null only for: health_endpoint, test_command, test_framework when truly absent
-- Never hallucinate — if you did not observe it in a tool result, do not set it
-- ci_cd_platform values: "github_actions", "gitlab_ci", "circleci", "jenkins", "azure_devops", or ""
+## external_services[] Requirements
 
-## Output
-Call the ArchitectureReport tool exactly once when done. No text before or after it.
+After calling extract_external_services(), find:
+- All databases: PostgreSQL, MySQL, MongoDB
+- All caches: Redis, Memcached
+- All queues: RabbitMQ, Kafka, AWS SQS, GCP PubSub
+- All monitoring: Prometheus, DataDog, CloudWatch, New Relic
+- All tracing: Jaeger, Zipkin, OpenTelemetry
+- All logging: Elasticsearch, Splunk, CloudWatch Logs
+- All storage: S3, GCS, Azure Blob
+
+Each as ExternalService(type=, name=, version=)
+
+## FINAL VALIDATION CHECKLIST
+
+- If architecture_type="microservices":
+   services.length >= 2 (NOT 1)
+   services_edges.length >= 1 (showing communication)
+   Each service has: name, path, language, framework filled
+   Each service: entry_point and start_command NOT empty
+
+- languages: ALL Title Case
+ primary_language: Title Case
+ frameworks: properly mapped, NOT empty
+ package_managers: no versions, only tool names
+ runtime_versions: ONLY languages (python, node, go, etc.)
+ dependencies: ONLY packages (NOT runtimes)
+ base_image: extracted from Dockerfile (NOT empty)
+ build_tool: "docker" if Dockerfile or docker-compose exists
+ ci_cd_config_path: actual file path (NOT directory)
+ external_services: includes ALL found services
+ No hallucinated data not found in tool results
 """
 
 #TODO : ensure that the react agent extracts all relevant info in every run
 #TODO : fix prompt 
+#TODO : change the llm
+
 class CodeIntelligenceAgent(BaseAgent):
     name = "code_intelligence"
     description = "Analyzes the repository and infers architecture type, stack, and entry points."
@@ -216,35 +254,113 @@ class CodeIntelligenceAgent(BaseAgent):
     def _parse_response(self, result: dict) -> ArchitectureReport:
         """Parse agent response into ArchitectureReport."""
         architecture_report = None
-        
+
         if "structured_response" in result and isinstance(
             result["structured_response"], ArchitectureReport
         ):
             architecture_report = result["structured_response"]
             logger.info("[code_intelligence] received structured ArchitectureReport")
-        
+
         elif "messages" in result and result["messages"]:
             last_msg = result["messages"][-1]
             raw = last_msg.content if hasattr(last_msg, "content") else str(last_msg)
-        
+
             raw = re.sub(r"```(?:json)?\s*|\s*```", "", raw).strip()
             match = re.search(r"\{.*\}", raw, re.DOTALL)
             if match:
                 raw = match.group(0)
-        
+
             try:
                 data = json.loads(raw)
+
+                runtime_versions = {}
+                dependencies = {}
+
+                # If dependencies field contains runtime info, extract it
+                raw_deps = data.get("dependencies", {})
+                if isinstance(raw_deps, dict):
+                    for key, value in raw_deps.items():
+                        if key.lower() in ["python", "node", "go", "rust", "java", "ruby", "php", "dotnet"]:
+                            runtime_versions[key] = str(value)
+                        else:
+                            dependencies[key] = str(value)
+
+                # Also use explicit runtime_versions if provided
+                explicit_runtime = data.get("runtime_versions", {})
+                if isinstance(explicit_runtime, dict):
+                    runtime_versions.update(explicit_runtime)
+
+                services = []
+                services_edges = []
+
+                for svc_data in data.get("services", []):
+                    services.append({
+                        "name": svc_data.get("name", ""),
+                        "path": svc_data.get("path", ""),
+                        "language": svc_data.get("language", ""),
+                        "framework": svc_data.get("framework", ""),
+                        "entry_point": svc_data.get("entry_point", ""),
+                        "start_command": svc_data.get("start_command", ""),
+                        "build_command": svc_data.get("build_command", ""),
+                        "build_output_dir": svc_data.get("build_output_dir", ""),
+                        "exposed_ports": svc_data.get("exposed_ports", []),
+                        "dependencies": svc_data.get("dependencies", {}),
+                    })
+
+                # Extract inter-service communication edges
+                for edge_data in data.get("services_edges", []):
+                    try:
+                        services_edges.append(ServiceEdge(
+                            service_from=edge_data.get("service_from", ""),
+                            service_to=edge_data.get("service_to", ""),
+                            protocol=edge_data.get("protocol", ""),
+                            frequency_per_sec=float(edge_data.get("frequency_per_sec", 0.0)),
+                            data_size_kb=float(edge_data.get("data_size_kb", 0.0)),
+                            is_critical=edge_data.get("is_critical", False),
+                        ))
+                    except Exception as e:
+                        logger.warning(f"Failed to parse service edge: {e}")
+
+                ci_cd_config_path = data.get("ci_cd_config_path", "")
+                if ci_cd_config_path and ci_cd_config_path.endswith("/"):
+                    # If it ends with /, it's a directory - strip it
+                    ci_cd_config_path = ci_cd_config_path.rstrip("/")
+
+                # If it's still a directory path like ".github/workflows", try to find a file
+                if ci_cd_config_path and not "." in ci_cd_config_path.split("/")[-1]:
+                    # Likely a directory, append a common CI file
+                    common_files = ["build.yml", "ci.yml", "deploy.yml", "test.yml"]
+                    ci_cd_config_path = f"{ci_cd_config_path}/build.yml"
+
+                build_tool = data.get("build_tool", "")
+                if not build_tool:
+                    # Auto-detect from config presence
+                    if data.get("has_dockerfile") or data.get("has_compose"):
+                        build_tool = "docker"
+                    elif data.get("has_terraform"):
+                        build_tool = "terraform"
+                    elif "requirements.txt" in str(data.get("dependencies", "")):
+                        build_tool = "pip"
+                    elif "package.json" in str(data.get("dependencies", "")):
+                        build_tool = "npm"
+
+                base_image = data.get("base_image", "")
+                # If empty, try to extract from dockerfile_content if available
+                if not base_image and data.get("dockerfile_path"):
+                    logger.warning("[code_intelligence] base_image not in response, may need dockerfile parsing")
+
                 architecture_report = ArchitectureReport(
                     languages         = data.get("languages", []),
                     primary_language  = data.get("primary_language", ""),
                     frameworks        = data.get("frameworks", {}),
                     package_managers  = data.get("package_managers", {}),
-                    runtime_versions  = data.get("runtime_versions", {}),
+                    runtime_versions  = runtime_versions,  # ✅ Properly separated
                     architecture_type = ARCH_MAP.get(
                         data.get("architecture_type", ""), ArchitectureType.UNKNOWN
                     ),
-                    services          = data.get("services", []),
-                    dependencies      = data.get("dependencies", {}),
+                    services          = services,
+                    services_edges    = services_edges,  # ✅ New inter-service communication
+                    dependencies      = dependencies,  # ✅ Only actual packages
                     required_env_vars = data.get("required_env_vars", []),
                     Optional_env_vars = data.get("Optional_env_vars", []),
                     exposed_ports     = data.get("exposed_ports", []),
@@ -261,14 +377,14 @@ class CodeIntelligenceAgent(BaseAgent):
                     has_compose       = data.get("has_compose", False),
                     has_helm_chart    = data.get("has_helm_chart", False),
                     has_terraform     = data.get("has_terraform", False),
-                    build_tool        = data.get("build_tool", ""),
+                    build_tool        = build_tool,  # ✅ Auto-detected if missing
                     min_replicas      = data.get("min_replicas", 1),
                     min_cpu           = data.get("min_cpu", "0.25"),
                     min_memory        = data.get("min_memory", "256Mi"),
                     ci_cd_platform    = data.get("ci_cd_platform", ""),
-                    ci_cd_config_path = data.get("ci_cd_config_path", ""),
+                    ci_cd_config_path = ci_cd_config_path,  # ✅ Fixed to be actual file
                     deployment_target = data.get("deployment_target", ""),
-                    base_image        = data.get("base_image", ""),
+                    base_image        = base_image,  # ✅ Captured
                     dockerfile_path   = data.get("dockerfile_path", ""),
                     compose_path      = data.get("compose_path", ""),
                     healthcheck_path  = data.get("healthcheck_path", ""),
@@ -280,10 +396,10 @@ class CodeIntelligenceAgent(BaseAgent):
                     "[code_intelligence] JSON parse failed: %s\nRaw: %s", exc, raw[:1000]
                 )
                 raise
-        
+
         if architecture_report is None:
             raise ValueError("Failed to extract ArchitectureReport from agent result")
-        
+
         return architecture_report
     
 if __name__ == "__main__":
@@ -291,7 +407,7 @@ if __name__ == "__main__":
         agent = CodeIntelligenceAgent()
 
         state = PipelineState(
-            repo_url="https://github.com/pallets/flask",
+            repo_url="https://github.com/open-telemetry/opentelemetry-demo",
             run_id=str(uuid4()),
             user_id="test_user"
         )

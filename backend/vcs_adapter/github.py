@@ -365,30 +365,116 @@ class GitHubAdapter(BaseVCSAdapter):
     def run_syft(self) -> dict:
         """
         Run syft against the cloned /repo and return a parsed SBOM dict.
-        Syft is installed during container startup in clone().
+        Falls back to manifest file parsing if syft fails.
         Returns {"packages": [{"name": "flask", "version": "3.1.0", "type": "python"}]}
         """
         result = self.exec(
-            ["syft", "/repo", "-o", "json", "--quiet"],
-            timeout=90,
+            ["syft", "/repo", "-o", "json"],
+            timeout=120,
         )
         if result.exit_code != 0:
-            logger.warning("[github_adapter] syft failed: %s", result.stderr)
-            return {}
+            logger.warning("[github_adapter] syft failed with exit code %d: %s", result.exit_code, result.stderr)
+            # Fall back to manifest parsing
+            return self._parse_manifest_files()
+
+        if not result.stdout or result.stdout.strip() == "":
+            logger.warning("[github_adapter] syft returned empty output, falling back to manifest parsing")
+            return self._parse_manifest_files()
+
+        # Extract JSON from output (may have progress messages mixed in)
+        stdout = result.stdout.strip()
+
+        # Log first 500 chars for debugging
+        logger.debug("[github_adapter] syft output (first 500 chars): %s", stdout[:500])
+
+        json_start = stdout.find('{')
+        json_end = stdout.rfind('}')
+
+        if json_start == -1 or json_end == -1 or json_end < json_start:
+            logger.warning("[github_adapter] no valid JSON found in syft output, falling back to manifest parsing")
+            logger.debug("[github_adapter] full syft output: %s", stdout[:1000])
+            return self._parse_manifest_files()
+
+        json_str = stdout[json_start:json_end+1]
+
         try:
-            sbom = json.loads(result.stdout)
-            packages = [
-                {
-                    "name":    a["name"],
-                    "version": a["version"],
-                    "type":    a["type"],
-                }
-                for a in sbom.get("artifacts", [])
-            ]
-            return {"packages": packages}
-        except (json.JSONDecodeError, KeyError) as exc:
-            logger.warning("[github_adapter] syft parse failed: %s", exc)
-            return {}
+            sbom = json.loads(json_str)
+        except json.JSONDecodeError:
+            # Try more aggressive escape fixing
+            import re
+
+            # Fix invalid escape sequences: \X where X is not a valid JSON escape
+            json_fixed = re.sub(r'\\([^"\\/bfnrtu])', r'\1', json_str)
+            # Remove control characters that aren't valid JSON
+            json_fixed = re.sub(r'[\x00-\x1f]', '', json_fixed)
+
+            try:
+                sbom = json.loads(json_fixed)
+            except json.JSONDecodeError as e:
+                logger.warning("[github_adapter] syft JSON still invalid after fix: %s at char %d, falling back",
+                             e.msg, e.pos)
+                return self._parse_manifest_files()
+
+        # Filter to only actual packages, exclude workflow files and other non-package artifacts
+        package_types = {
+            "python-package", "npm-package", "go-module", "gem", "cargo",
+            "java-archive", "apk", "deb", "rpm", "jar", "wheel", "egg"
+        }
+
+        packages = []
+        for artifact in sbom.get("artifacts", []):
+            artifact_type = artifact.get("type", "")
+
+            # Only include recognized package types
+            if artifact_type in package_types:
+                packages.append({
+                    "name":    artifact.get("name", ""),
+                    "version": artifact.get("version", ""),
+                    "type":    artifact_type,
+                })
+
+        logger.info("[github_adapter] syft found %d packages", len(packages))
+        return {"packages": packages}
+
+    def _parse_manifest_files(self) -> dict:
+        """
+        Fallback: Parse manifest files directly when syft fails.
+        Extracts dependencies from requirements.txt, package.json, etc.
+        """
+        packages = []
+
+        # Check for Python dependencies
+        try:
+            reqs = self.exec(["cat", "/repo/requirements.txt"], timeout=10)
+            if reqs.exit_code == 0 and reqs.stdout:
+                for line in reqs.stdout.split('\n'):
+                    line = line.strip()
+                    if not line or line.startswith('#'):
+                        continue
+                    # Parse "package==version" format
+                    if '==' in line:
+                        name, version = line.split('==', 1)
+                        packages.append({"name": name.strip(), "version": version.strip(), "type": "python-package"})
+                    elif line:
+                        packages.append({"name": line, "version": "", "type": "python-package"})
+        except:
+            pass
+
+        # Check for Node dependencies
+        try:
+            pkg_json = self.exec(["cat", "/repo/package.json"], timeout=10)
+            if pkg_json.exit_code == 0 and pkg_json.stdout:
+                try:
+                    pkg_data = json.loads(pkg_json.stdout)
+                    for name, version in pkg_data.get("dependencies", {}).items():
+                        packages.append({"name": name, "version": version, "type": "npm-package"})
+                except:
+                    pass
+        except:
+            pass
+
+        logger.info("[github_adapter] manifest parsing found %d packages", len(packages))
+        return {"packages": packages}
 
     # ── WebSocket output collector ────────────────────────────────────────────
 
