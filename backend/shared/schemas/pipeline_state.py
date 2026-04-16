@@ -10,7 +10,6 @@ class ArchitectureType(str, Enum):
     MICROSERVICES = "microservices"
     SERVERLESS = "serverless"
     STATIC = "static"
-    LIBRARY = "library"
     UNKNOWN = "unknown"
 
 class DeploymentStatus(str, Enum):
@@ -41,6 +40,15 @@ class ExternalService(BaseModel):
     type: ExternalServiceType
     name: str
     version: str = ""
+
+class ServiceEdge(BaseModel):
+    """Communication edge between two services in a microservices architecture"""
+    service_from: str  # Source service name
+    service_to: str    # Target service name
+    protocol: str      # "http", "grpc", "kafka", "rabbitmq", "redis", etc.
+    frequency_per_sec: float = 0.0
+    data_size_kb: float = 0.0
+    is_critical: bool = False  # If this service fails, whole system fails
 
 class ServiceInfo(BaseModel):
     """Represents one deployable unit inside the repo.
@@ -76,6 +84,7 @@ class ArchitectureReport(BaseModel):
     runtime_versions: dict[str, str] = Field(default_factory=dict)
     architecture_type: ArchitectureType = ArchitectureType.UNKNOWN
     services: list[ServiceInfo] = Field(default_factory=list)
+    services_edges: list[ServiceEdge] = Field(default_factory=list)  # Inter-service communication
     dependencies: dict[str, Any] = Field(default_factory=dict)  # dependency name : version or nested structure
     required_env_vars: list[str] = Field(default_factory=list)
     Optional_env_vars: list[str] = Field(default_factory=list)
