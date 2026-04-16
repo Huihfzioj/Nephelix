@@ -133,7 +133,6 @@ export default function AuthPage() {
               <div className="form-group">
                 <label htmlFor="login-email">Email</label>
                 <div className="input-wrapper">
-                  <span className="icon">✉️</span>
                   <input
                     id="login-email"
                     type="email"
@@ -149,7 +148,6 @@ export default function AuthPage() {
               <div className="form-group">
                 <label htmlFor="login-password">Password</label>
                 <div className="input-wrapper">
-                  <span className="icon">🔒</span>
                   <input
                     id="login-password"
                     type="password"
@@ -186,7 +184,6 @@ export default function AuthPage() {
               <div className="form-group">
                 <label htmlFor="register-name">Full Name</label>
                 <div className="input-wrapper">
-                  <span className="icon">👤</span>
                   <input
                     id="register-name"
                     type="text"
@@ -202,7 +199,6 @@ export default function AuthPage() {
               <div className="form-group">
                 <label htmlFor="register-email">Email</label>
                 <div className="input-wrapper">
-                  <span className="icon">✉️</span>
                   <input
                     id="register-email"
                     type="email"
@@ -218,7 +214,6 @@ export default function AuthPage() {
               <div className="form-group">
                 <label htmlFor="register-password">Password</label>
                 <div className="input-wrapper">
-                  <span className="icon">🔒</span>
                   <input
                     id="register-password"
                     type="password"
@@ -234,7 +229,6 @@ export default function AuthPage() {
               <div className="form-group">
                 <label htmlFor="register-confirm">Confirm Password</label>
                 <div className="input-wrapper">
-                  <span className="icon">🔒</span>
                   <input
                     id="register-confirm"
                     type="password"

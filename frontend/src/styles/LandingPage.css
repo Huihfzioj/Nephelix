@@ -51,7 +51,7 @@
 /* Landing Page Background */
 .landing-page {
   min-height: 100vh;
-  background: url('/src/assets/images/Landing\ Page.svg') center/cover no-repeat;
+  background: url('/landing-page.svg') center/cover no-repeat;
   background-attachment: fixed;
   overflow-x: hidden;
   display: flex;
