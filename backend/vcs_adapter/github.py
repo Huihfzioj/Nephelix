@@ -366,6 +366,7 @@ class GitHubAdapter(BaseVCSAdapter):
         """
         Run syft against the cloned /repo and return a parsed SBOM dict.
         Falls back to manifest file parsing if syft fails.
+        Falls back to manifest file parsing if syft fails.
         Returns {"packages": [{"name": "flask", "version": "3.1.0", "type": "python"}]}
         """
         result = self.exec(

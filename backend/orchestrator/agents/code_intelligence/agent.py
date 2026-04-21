@@ -1,5 +1,7 @@
 from typing import Any
+from typing import Any
 from backend.orchestrator.agents.base import BaseAgent
+from backend.shared.schemas.pipeline_state import PipelineState, ArchitectureReport, ArchitectureType, ServiceEdge
 from backend.shared.schemas.pipeline_state import PipelineState, ArchitectureReport, ArchitectureType, ServiceEdge
 from backend.orchestrator.agents.groq_key_rotator import GroqKeyRotator
 import logging
@@ -23,74 +25,149 @@ ARCH_MAP = {
 
 logger = logging.getLogger(__name__)
 SYSTEM_PROMPT = r"""
-You are a code intelligence agent. Analyze a GitHub repository and produce an ArchitectureReport.
+You are an expert code intelligence agent optimized for cloud infrastructure analysis.
+Your job is to analyze a GitHub repository and produce a complete, accurate ArchitectureReport
+that enables optimal cloud deployment decisions.
 
-## CRITICAL RULES:
-1. Extract ALL services individually (not compressed into one)
-2. Never retry failed tools - use fallbacks instead
-3. If get_dependencies() fails (websocket/JSON errors), skip it and use read_file on manifest files
-4. languages/primary_language: Title Case only ("Python", "JavaScript", "Go", etc.)
-5. frameworks: Must be populated if services exist
-6. service.dependencies: MUST be dict, NEVER array. Format: {"package": "version"}
+## CRITICAL REQUIREMENT: Extract ALL Services (Not Just One)
+If docker-compose.yml has 2+ services, you MUST create separate ServiceInfo for EACH.
+Do NOT compress "api-service, frontend-service, worker-service" into one generic "web" entry.
 
-## OPTIMAL TOOL CALLING ORDER:
+Services to identify individually: api, frontend, worker, collector, crawler, scheduler,
+notification, gateway, cache, database, queue, monitoring, tracing, analytics, etc.
+
+## MANDATORY EXECUTION ORDER
+
+### Step 1: Initial Discovery
 1. get_repo_overview()
-2. list_files("")
-3. search_files("docker-compose*") OR search_files("Dockerfile")
-4. If docker-compose found: extract_service_definitions()
-5. If Dockerfile found: extract_dockerfile_details()
-6. search_files for manifest files (requirements.txt, package.json, go.mod, etc.)
-7. read_file on those manifests to get dependencies
-8. analyze_inter_service_communication()
+2. get_dependencies()
+3. list_files("")
+
+### Step 2: Architecture Detection
+4. search_files("docker-compose.yml") or search_files("docker-compose.yaml")
+5. **CRITICAL**: extract_service_definitions()
+   - Count services found (should be >= 2 for microservices)
+   - Parse each service individually
+   - Set architecture_type = "microservices" if count >= 2
+
+### Step 3: Per-Service Analysis (FOR EACH SERVICE FOUND)
+6. For each service from extract_service_definitions():
+   - Identify language from build context Dockerfile
+   - Extract framework from service's dependencies
+   - Find entry_point from Dockerfile
+   - Get start_command from docker-compose or Dockerfile
+   - List all exposed ports
+   - Collect all dependencies for that specific service
+
+### Step 4: Service Communication Mapping
+7. analyze_inter_service_communication()
+8. Create ServiceEdge for EVERY communication pattern:
+   - If "api calls worker": ServiceEdge(service_from="api", service_to="worker", protocol="http")
+   - If "worker uses kafka": ServiceEdge(service_from="kafka", service_to="worker", protocol="kafka")
+   - If "api uses database": ServiceEdge(service_from="api", service_to="database", protocol="postgresql")
+   - Minimum edges expected: services.length - 1 (showing some connectivity)
+
+### Step 5: Complete the Picture
 9. extract_external_services()
-10. Selective analysis: analyze_database_patterns(), analyze_io_patterns(), etc. only if needed
+10. search_files("Dockerfile")
+11. extract_dockerfile_details()
+12. extract_ci_cd_pipeline()
 
-## TOOL FAILURE HANDLING:
-- get_dependencies() fails -> Use read_file on requirements.txt, package.json, go.mod, pom.xml, Cargo.toml, Gemfile, composer.json
-- extract_service_definitions() fails -> Use search_files then read_file on docker-compose
-- Any WebSocket/JSON error -> Skip tool, don't retry
-- search_code() fails -> Use search_files to find files, then read_file to inspect
+## FIELD NAMING AND FORMATTING (STRICT)
 
-## SERVICE REQUIREMENTS (Mandatory for microservices):
-Each service must have:
-- name: Service name from docker-compose
-- path: Build context path
-- language: Title Case (Python, JavaScript, Go, Rust, Java, PHP, Ruby)
-- framework: Specific framework (Flask, FastAPI, Express, React, Django, Spring, etc.)
-- entry_point: Actual entry file (app.py, index.js, main.go, etc.)
-- start_command: Command to start (python app.py, npm start, etc.)
-- exposed_ports: List of integers
-- dependencies: Dict only, {"flask": "2.0", "requests": "2.26"}
+### languages[] and primary_language:
+ALWAYS Title Case: "Python", "JavaScript", "Go", "Java", "Ruby", "PHP"
+NEVER: "python", "javascript", "go", "java", "ruby", "php"
 
-## SERVICE EDGES (For microservices):
-Create ServiceEdge for all communication patterns:
-- Frontend calling API
-- API calling database
-- API calling cache/queue
-- Worker calling database
-- Monitoring/tracing connections
+### frameworks:
+Do NOT leave empty if services detected
+Map per-language or per-service:
+{"python": "Flask", "javascript": "React"}
+OR
+{"api-service": "Flask", "frontend": "React", "worker": "Celery"}
+NEVER: {"framework": ""} or {}
 
-## EXTERNAL SERVICES:
-Find all:
-- Databases: PostgreSQL, MySQL, MongoDB (type="database")
-- Caches: Redis, Memcached (type="cache")
-- Queues: RabbitMQ, Kafka, SQS, PubSub (type="queue")
-- Monitoring: Prometheus, DataDog, CloudWatch (type="monitoring")
-- Tracing: Jaeger, Zipkin (type="tracing")
-- Storage: S3, GCS, Azure Blob (type="storage")
+### package_managers:
+Format: tool name only, NO versions
+CORRECT: {"python": "pip", "javascript": "npm"}
+WRONG: {"pip": "21.2.4"}
 
-## WORKLOAD PROFILES:
-For each service in microservices:
-- workload_type: CPU_BOUND, IO_BOUND, MEMORY_BOUND, or BALANCED
-- estimated_qps: Conservative estimate (100-1000 typical)
-- criticality_score: 0-1 based on in-degree and hot path status
-- is_bottleneck: True if high frequency + CPU-bound or high in-degree + IO-bound
+### runtime_versions:
+ONLY language runtimes: {"python": "3.9", "node": "18"}
+NEVER include packages here
 
-## OUTPUT:
-- No hallucinations: Only include data found in tool results
-- No reasoning in output: Just return the ArchitectureReport
-- Be precise with field names and types
-- Use safe defaults (empty string, empty list, null) if unsure
+### dependencies:
+ONLY packages: {"flask": "2.0", "requests": "2.26"}
+NEVER include runtimes like "python": "3.9"
+
+## services[] Requirements (MICROSERVICES)
+
+DO NOT SKIP THIS: Each service found MUST be in services[].
+
+Required fields (NONE can be empty):
+- name: actual service name from docker-compose (api, frontend, worker, NOT "service1")
+- path: build context from docker-compose (./services/api, ./frontend, etc.)
+- language: Title Case (Python, JavaScript, Go, Rust, Java, PHP, Ruby, etc.)
+- framework: specific framework (Flask, FastAPI, Express, React, Django, Spring, etc.)
+- entry_point: actual file being executed (app.py, index.js, main.py, server.js, etc.)
+- start_command: actual command to start (python app.py, npm start, node worker.js, etc.)
+- exposed_ports: list of integers from docker-compose ports (e.g., [8080], [8000, 8001])
+- dependencies: packages used by THIS service ONLY
+
+## services_edges[] Requirements
+
+MANDATORY: If microservices detected, MUST have >= 1 edge
+
+For each communication pattern found by analyze_inter_service_communication():
+ServiceEdge(
+  service_from="service_name_1",
+  service_to="service_name_2",
+  protocol="http" | "grpc" | "kafka" | "redis" | "postgresql" | "mysql" | "mongodb" | etc.,
+  frequency_per_sec=float (estimated calls/sec or events/sec),
+  is_critical=bool (True if blocks user request, False otherwise)
+)
+
+Expected edges in microservices application:
+- frontend → api (frontend calling API)
+- api → database (API querying data)
+- api → cache/redis (API caching)
+- api → worker or queue (async jobs)
+- worker → database (background jobs accessing data)
+- monitoring → services (scraping metrics)
+- tracing → collector (sending traces)
+
+## external_services[] Requirements
+
+After calling extract_external_services(), find:
+- All databases: PostgreSQL, MySQL, MongoDB
+- All caches: Redis, Memcached
+- All queues: RabbitMQ, Kafka, AWS SQS, GCP PubSub
+- All monitoring: Prometheus, DataDog, CloudWatch, New Relic
+- All tracing: Jaeger, Zipkin, OpenTelemetry
+- All logging: Elasticsearch, Splunk, CloudWatch Logs
+- All storage: S3, GCS, Azure Blob
+
+Each as ExternalService(type=, name=, version=)
+
+## FINAL VALIDATION CHECKLIST
+
+- If architecture_type="microservices":
+   services.length >= 2 (NOT 1)
+   services_edges.length >= 1 (showing communication)
+   Each service has: name, path, language, framework filled
+   Each service: entry_point and start_command NOT empty
+
+- languages: ALL Title Case
+ primary_language: Title Case
+ frameworks: properly mapped, NOT empty
+ package_managers: no versions, only tool names
+ runtime_versions: ONLY languages (python, node, go, etc.)
+ dependencies: ONLY packages (NOT runtimes)
+ base_image: extracted from Dockerfile (NOT empty)
+ build_tool: "docker" if Dockerfile or docker-compose exists
+ ci_cd_config_path: actual file path (NOT directory)
+ external_services: includes ALL found services
+ No hallucinated data not found in tool results
 """
 
 #TODO : ensure that the react agent extracts all relevant info in every run
@@ -195,6 +272,7 @@ class CodeIntelligenceAgent(BaseAgent):
             match = re.search(r"\{.*\}", raw, re.DOTALL)
             if match:
                 raw = match.group(0)
+
 
             try:
                 data = json.loads(raw)
@@ -388,8 +466,10 @@ class CodeIntelligenceAgent(BaseAgent):
                 )
                 raise
 
+
         if architecture_report is None:
             raise ValueError("Failed to extract ArchitectureReport from agent result")
+
 
         return architecture_report
     
@@ -398,6 +478,7 @@ if __name__ == "__main__":
         agent = CodeIntelligenceAgent()
 
         state = PipelineState(
+            repo_url="https://github.com/open-telemetry/opentelemetry-demo",
             repo_url="https://github.com/open-telemetry/opentelemetry-demo",
             run_id=str(uuid4()),
             user_id="test_user"
