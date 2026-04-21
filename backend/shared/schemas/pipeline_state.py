@@ -33,6 +33,30 @@ class ExternalServiceType(str, Enum):
     STORAGE = "storage"
     EMAIL = "email"
     SEARCH = "search"
+    MONITORING = "monitoring"
+    TRACING = "tracing"
+
+class WorkloadType(str, Enum):
+    """Classification of service workload characteristics"""
+    CPU_BOUND = "cpu_bound"  # Heavy computation, AI/ML, crypto, compression
+    IO_BOUND = "io_bound"    # Network/database heavy, API aggregation
+    MEMORY_BOUND = "memory_bound"  # Caching, session storage, in-memory processing
+    BALANCED = "balanced"  # Typical API service, mixed workload
+
+class ServiceWorkloadProfile(BaseModel):
+    """Characterization of a service's computational and resource profile"""
+    service_name: str
+    workload_type: WorkloadType = WorkloadType.BALANCED
+    estimated_qps: float = 0.0  # Queries per second at peak
+    in_degree: int = 0  # How many other services depend on this
+    out_degree: int = 0  # How many services this depends on
+    criticality_score: float = 0.0  # 0-1, higher = more critical to system
+    is_bottleneck: bool = False  # Likely bottleneck based on load
+    is_hot_path: bool = False  # On critical request path
+    recommended_replicas: int = 1
+    recommended_cpu: str = "0.25"
+    recommended_memory: str = "256Mi"
+    notes: str = ""
 
 class ExternalService(BaseModel):
     """An external dependency the app connects to at runtime
@@ -49,6 +73,11 @@ class ServiceEdge(BaseModel):
     frequency_per_sec: float = 0.0
     data_size_kb: float = 0.0
     is_critical: bool = False  # If this service fails, whole system fails
+    communication_pattern: str = "sync_http"  # "sync_http", "async_queue", "event_stream", "rpc", "cache"
+    avg_latency_ms: float = 0.0  # Expected average latency
+    p99_latency_ms: float = 0.0  # 99th percentile latency (burst/worst case)
+    request_size_kb: float = 0.0  # Average request payload size
+    response_size_kb: float = 0.0  # Average response payload size
 
 class ServiceInfo(BaseModel):
     """Represents one deployable unit inside the repo.
@@ -63,6 +92,59 @@ class ServiceInfo(BaseModel):
     build_output_dir: str = ""
     exposed_ports: list[int] = Field(default_factory=list)
     dependencies: dict[str, str] = Field(default_factory=dict)
+
+class StorageSpec(BaseModel):
+    """Persistent storage requirements for a service"""
+    service_name: str
+    mount_path: str  # /data, /var/lib/postgresql, etc.
+    size: str = "10Gi"  # Storage size (1Gi, 100Gi, etc.)
+    storage_class: str = "standard"  # Storage class name
+    access_mode: str = "ReadWriteOnce"  # ReadWriteOnce, ReadWriteMany, ReadOnlyMany
+    retention_on_delete: bool = False  # Keep PVC after pod deletion
+
+class ConfigSpec(BaseModel):
+    """ConfigMap/Secret configuration for a service"""
+    name: str  # Config name
+    type: str = "configmap"  # "configmap" or "secret"
+    keys: dict[str, str] = Field(default_factory=dict)  # key: value pairs
+    mount_path: Optional[str] = None  # If mounted as volume, where to mount
+    env_vars: dict[str, str] = Field(default_factory=dict)  # Env vars to inject from this config
+
+class IngressRoute(BaseModel):
+    """API gateway/ingress routing rule"""
+    path: str  # /api, /graphql, / etc.
+    service_name: str  # Service to route to
+    service_port: int  # Service port
+    protocols: list[str] = Field(default_factory=lambda: ["http"])  # ["http", "https", "grpc"]
+    tls_enabled: bool = False
+    auth_required: bool = False
+    rate_limit_rps: Optional[float] = None  # Requests per second
+
+class DatabaseInitSpec(BaseModel):
+    """Database initialization configuration"""
+    db_service_name: str  # postgres, mysql, mongodb name from external_services
+    init_script_path: str = ""  # Path to init script in repo (migrations/, schema.sql, etc.)
+    init_script_content: str = ""  # Inline initialization script
+    run_on_startup: bool = True  # Run init job on first deployment
+    idempotent: bool = True  # Safe to run multiple times
+
+class SecuritySpec(BaseModel):
+    """TLS, mTLS, and security policies"""
+    tls_enabled: bool = False
+    mtls_enabled: bool = False  # Service-to-service mutual TLS
+    certificate_secret: str = ""  # K8s secret name for cert
+    certificate_issuer: str = ""  # cert-manager issuer name
+    network_policies: list[str] = Field(default_factory=list)  # Ingress/egress rules
+
+class NodeAffinitySpec(BaseModel):
+    """Pod scheduling and node affinity"""
+    service_name: str
+    node_pool: str = ""  # Node pool name/label (e.g., "compute-optimized", "memory-optimized")
+    zone_spread: bool = False  # Spread across availability zones
+    data_locality: bool = False  # Co-locate with persistent data
+    gpu_required: bool = False  # Requires GPU node
+    preferred_az: list[str] = Field(default_factory=list)  # ["us-east-1a", "us-east-1b"]
+
 #-----------Agent outputs-----------
 
 class PipelineConfig(BaseModel):
@@ -85,6 +167,7 @@ class ArchitectureReport(BaseModel):
     architecture_type: ArchitectureType = ArchitectureType.UNKNOWN
     services: list[ServiceInfo] = Field(default_factory=list)
     services_edges: list[ServiceEdge] = Field(default_factory=list)  # Inter-service communication
+    services_workload_profiles: list[ServiceWorkloadProfile] = Field(default_factory=list)  # Workload & criticality analysis
     dependencies: dict[str, Any] = Field(default_factory=dict)  # dependency name : version or nested structure
     required_env_vars: list[str] = Field(default_factory=list)
     Optional_env_vars: list[str] = Field(default_factory=list)
@@ -116,6 +199,30 @@ class ArchitectureReport(BaseModel):
     compose_path:      str       = ""
     healthcheck_path:  str       = ""
     volume_mounts:     list[str] = Field(default_factory=list)
+
+    # IaC-specific enhancements (for Terraform/K8s generation)
+    storage_specs: list[StorageSpec] = Field(default_factory=list)  # Persistent storage for each service
+    config_specs: list[ConfigSpec] = Field(default_factory=list)  # ConfigMaps and Secrets
+    ingress_routes: list[IngressRoute] = Field(default_factory=list)  # API gateway routing
+    security_specs: SecuritySpec = Field(default_factory=SecuritySpec)  # TLS, mTLS, network policies
+    node_affinity_specs: list[NodeAffinitySpec] = Field(default_factory=list)  # Pod scheduling
+
+    # Container registry info
+    container_registry: str = ""  # e.g., nephelixacr.azurecr.io
+    container_registry_secret: str = ""  # K8s secret name for registry credentials
+    image_pull_policy: str = "IfNotPresent"  # IfNotPresent, Always, Never
+
+    # API Gateway / Ingress configuration
+    api_gateway_enabled: bool = False
+    api_gateway_type: str = ""  # "nginx", "istio", "kong", "aws-alb"
+    api_gateway_domain: str = ""
+
+    # Auto-scaling configuration
+    enable_hpa: bool = False  # Horizontal Pod Autoscaling
+    hpa_target_cpu_percent: int = 80
+    hpa_target_memory_percent: int = 70
+    hpa_min_replicas: int = 1
+    hpa_max_replicas: int = 10
 
 class TransformationReport(BaseModel):
     """Output of transformation Agent"""

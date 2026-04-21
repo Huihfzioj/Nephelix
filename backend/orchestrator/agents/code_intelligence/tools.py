@@ -40,11 +40,7 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
 
     @tool
     async def get_repo_overview() -> str:
-        """
-        First tool to call. Returns repository name, description, topics,
-        language breakdown, default branch, and fork status.
-        Use this to orient before doing anything else.
-        """
+        """Get repository metadata: name, description, languages, fork status."""
         meta = await vcs.get_repo_meta(repo_url)
         return json.dumps({
             "name":           meta.name,
@@ -57,14 +53,7 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
 
     @tool
     async def list_files(path: str = "") -> str:
-        """
-        List all files under a path in the repository.
-        Use this to understand the project structure before reading any files.
-        Pass an empty string to list the repo root.
-
-        Args:
-            path: subdirectory to list, empty string for repo root
-        """
+        """List files in a repository path. Pass empty string for root."""
         files = await vcs.list_files(repo_url, path)
         if not files:
             return f"No files found under path: '{path}'"
@@ -72,16 +61,7 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
 
     @tool
     async def read_file(path: str) -> str:
-        """
-        Read a single file from the repository by its path relative to repo root.
-        Use for: Dockerfiles, docker-compose.yml, CI/CD configs, Procfiles,
-        dependency manifests, and entry point source files.
-        Limit calls to files directly relevant to the analysis.
-
-        Args:
-            path: relative path from repo root e.g. "app.py",
-                  "Dockerfile", ".github/workflows/ci.yml"
-        """
+        """Read a single file from the repository. Returns max 4000 chars."""
         content = await vcs.read_file(repo_url, path)
         if not content:
             return f"File not found: {path}"
@@ -89,14 +69,7 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
 
     @tool
     async def find_env_var_declarations(source_file: str) -> str:
-        """
-        Scan a single source file for environment variable references:
-        os.getenv, os.environ, process.env, os.Getenv, ENV[], System.getenv.
-        Call this on the main entry point file once you have identified it.
-
-        Args:
-            source_file: relative path to the file to scan e.g. "app.py"
-        """
+        """Find environment variable references in a source file."""
         content = await vcs.read_file(repo_url, source_file)
         if not content:
             return f"File not found: {source_file}"
@@ -121,28 +94,7 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
 
     @tool
     async def search_files(pattern: str = "**/*") -> str:
-        """
-        Search for files by filename glob pattern.
-        Use this to check whether specific files exist before reading them.
-        Always call this before read_file to confirm a file exists.
-
-        Call separately for each pattern — do not combine patterns.
-
-        Examples:
-          search_files("Dockerfile")
-          search_files("docker-compose.yml")
-          search_files("requirements.txt")
-          search_files("*.tf")
-          search_files("Chart.yaml")
-          search_files(".github/workflows/*.yml")
-          search_files(".gitlab-ci.yml")
-          search_files("Jenkinsfile")
-          search_files("azure-pipelines.yml")
-          search_files(".circleci/config.yml")
-
-        Args:
-            pattern: glob pattern e.g. "*.py", "Dockerfile", "**/*.yml"
-        """
+        """Search for files by glob pattern. Examples: Dockerfile, *.py, **/*.yml"""
         files = await vcs.find_files(repo_url, pattern)
         if not files:
             return f"No files matched pattern: {pattern}"
@@ -150,20 +102,7 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
 
     @tool
     async def search_code(pattern: str) -> str:
-        """
-        Search file contents across the repository using a regex pattern (grep).
-        Use for finding: ports, framework usage, start commands, env var references,
-        CI/CD deployment targets (docker push, kubectl apply, helm upgrade).
-
-        Examples:
-          search_code("app\\.run\\(port=|uvicorn\\.run\\(")
-          search_code("os\\.getenv|os\\.environ|process\\.env")
-          search_code("FastAPI|Flask|Django|Express|Spring")
-          search_code("docker push|kubectl apply|helm upgrade")
-
-        Args:
-            pattern: extended regex pattern
-        """
+        """Search file contents using regex pattern."""
         if getattr(vcs, "clone_succeeded", False):
             # Sandbox available — grep inside the container off the event loop
             loop = asyncio.get_event_loop()
@@ -183,19 +122,7 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
 
     @tool
     async def get_dependencies() -> str:
-        """
-        Run Syft SBOM analysis on the cloned repository.
-        Returns all detected packages with exact versions across any ecosystem:
-        Python (pip/poetry/conda), Node.js (npm/yarn), Go, Rust, Java, Ruby, .NET.
-
-        Use this as the primary source for:
-          - dependencies (the packages the project uses)
-          - runtime_versions (look for python, node, go entries)
-          - frameworks (look for flask, django, fastapi, express, spring, etc.)
-
-        Only available when the repository has been cloned into the sandbox.
-        If it returns an error, fall back to read_file on manifest files.
-        """
+        """Get all project dependencies and versions via SBOM analysis."""
         if not getattr(vcs, "clone_succeeded", False):
             return (
                 "Syft not available: repository not cloned into sandbox. "
@@ -216,18 +143,7 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
 
     @tool
     async def analyze_concurrency_patterns() -> str:
-        """
-        Detect concurrency and threading patterns that determine compute scaling needs.
-        Look for: threading, async/await, coroutines, parallelization libraries,
-        thread pools, process pools, event loops, reactor patterns.
-
-        Returns findings on:
-        - Async patterns (asyncio, aiohttp, trio, tokio, etc.)
-        - Thread patterns (concurrent.futures, threading module, pthreads)
-        - Process parallelization (multiprocessing, forking, process pools)
-        - Reactive patterns (RxPython, RxJS, reactive streams)
-        - GPU/CUDA patterns (torch, tensorflow GPU usage)
-        """
+        """Detect async/threading/multiprocessing patterns."""
         if not getattr(vcs, "clone_succeeded", False):
             return "Concurrency analysis unavailable: repository not cloned"
 
@@ -257,20 +173,7 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
 
     @tool
     async def analyze_database_patterns() -> str:
-        """
-        Analyze database interaction patterns to determine data tier requirements.
-        Looks for: ORM usage, query complexity, transaction patterns,
-        bulk operations, connection pooling, caching strategies.
-
-        Returns findings on:
-        - ORM/query builders (SQLAlchemy, Django ORM, Sequelize, etc.)
-        - Query patterns (N+1 queries, batch queries, stored procedures)
-        - Transaction handling (ACID, eventual consistency patterns)
-        - Database types (SQL, NoSQL, in-memory stores)
-        - Connection pooling and management
-        - Schema migration tools
-        - Caching layers (Redis, Memcached)
-        """
+        """Detect database patterns: ORM, queries, transactions, caching."""
         patterns = {
             "sqlalchemy": r"from\s+sqlalchemy|import\s+sqlalchemy|Session\(|query\(",
             "orm_usage": r"\.all\(\)|\.filter|\.select|\.where|join\(",
@@ -295,18 +198,7 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
 
     @tool
     async def analyze_io_patterns() -> str:
-        """
-        Detect I/O-bound characteristics (network, file, external API calls).
-        Determines if workload is CPU-bound or I/O-bound for scaling decisions.
-
-        Returns findings on:
-        - HTTP client libraries and call patterns
-        - File I/O (size handling, streaming)
-        - External service dependencies
-        - Request/response serialization (JSON, protobuf, msgpack)
-        - Event streaming (Kafka, RabbitMQ, SNS, Pub/Sub)
-        - S3/blob storage access patterns
-        """
+        """Detect I/O patterns: HTTP, file I/O, streaming, S3, queues."""
         patterns = {
             "http_clients": r"requests\.|httpx\.|aiohttp\.|urllib|requests\.Session",
             "rest_calls": r"\.get\(|\.post\(|\.put\(|\.delete\(|\.patch\(",
@@ -331,18 +223,7 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
 
     @tool
     async def analyze_state_management() -> str:
-        """
-        Determine if application is stateless or stateful, affecting scaling strategy.
-        Looks for: session storage, distributed caching, in-memory state,
-        sticky sessions, session affinity requirements.
-
-        Returns findings on:
-        - Session storage (Redis, Memcached, database, in-memory)
-        - State machine patterns (workflow engines, state bags)
-        - In-memory caches
-        - Distributed state coordination (etcd, Zookeeper, DynamoDB)
-        - File system dependencies
-        """
+        """Detect state management: sessions, caching, workflows."""
         patterns = {
             "session_redis": r"from\s+flask_session|RedisSessionInterface|session_redis",
             "session_stores": r"session\[|SESSION|request\.session",
@@ -365,19 +246,7 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
 
     @tool
     async def analyze_memory_cpu_characteristics() -> str:
-        """
-        Detect CPU-intensive vs memory-intensive workload patterns.
-        Helps determine compute tier (burstable, standard, memory-optimized, compute-optimized).
-
-        Returns findings on:
-        - Numerical computations (NumPy, SciPy, TensorFlow, PyTorch)
-        - Data processing (Pandas, Polars, Dask)
-        - Compression/decompression
-        - Cryptography operations
-        - Image/video processing
-        - ML model inference
-        - Heavy string manipulation
-        """
+        """Detect CPU/memory intensive patterns: ML, data processing, crypto."""
         patterns = {
             "numpy_scipy": r"import\s+numpy|import\s+scipy|np\.|scipy\.",
             "pandas_polars": r"import\s+pandas|import\s+polars|pd\.|pl\.",
@@ -402,19 +271,7 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
 
     @tool
     async def analyze_storage_requirements() -> str:
-        """
-        Estimate storage tier requirements (object storage, block storage, databases).
-        Looks for: file upload handling, temporary file creation, logging patterns,
-        artifact storage, data retention policies.
-
-        Returns findings on:
-        - S3/object storage usage patterns
-        - Temporary file creation
-        - Log aggregation (ELK, CloudWatch, Stackdriver)
-        - Database size patterns
-        - Media/asset handling
-        - Archive patterns
-        """
+        """Detect storage patterns: S3, uploads, temp files, logging."""
         patterns = {
             "s3_storage": r"boto3|s3\.|put_object|get_object|multipart",
             "file_uploads": r"request\.files|multipart|FormData|upload",
@@ -436,12 +293,7 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
 
     @tool
     async def extract_service_definitions() -> str:
-        """
-        Parse docker-compose.yml to extract all microservices and their configurations.
-        This is critical for microservices architecture analysis.
-
-        Returns: JSON with service names, ports, environments, volumes, and build contexts.
-        """
+        """Parse docker-compose to extract microservice configurations."""
         if not getattr(vcs, "clone_succeeded", False):
             return "Service extraction unavailable: repository not cloned"
 
@@ -478,10 +330,7 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
 
     @tool
     async def analyze_inter_service_communication() -> str:
-        """
-        Detect communication patterns between services: HTTP calls, gRPC, queues, events.
-        Identifies which service calls which, protocol type, and data flow direction.
-        """
+        """Detect service-to-service communication patterns."""
         if not getattr(vcs, "clone_succeeded", False):
             return "Communication analysis unavailable"
 
@@ -507,9 +356,7 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
 
     @tool
     async def extract_external_services() -> str:
-        """
-        Identify external service dependencies: databases, caches, message queues, APIs.
-        """
+        """Identify external service dependencies: databases, caches, queues."""
         external_services = {
             "databases": [],
             "caches": [],
@@ -549,9 +396,7 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
 
     @tool
     async def extract_dockerfile_details() -> str:
-        """
-        Parse Dockerfile to extract base image, exposed ports, entry point, and build artifacts.
-        """
+        """Extract Dockerfile details: base image, ports, entry point."""
         try:
             dockerfile_content = await vcs.read_file(repo_url, "Dockerfile")
             if not dockerfile_content:
@@ -595,9 +440,7 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
 
     @tool
     async def extract_ci_cd_pipeline() -> str:
-        """
-        Parse CI/CD workflows to extract deployment patterns, build steps, and deployment targets.
-        """
+        """Extract CI/CD workflows: platform, deployment targets."""
         ci_files = [
             ".github/workflows/ci.yml",
             ".github/workflows/deploy.yml",

@@ -7,10 +7,8 @@ from uuid import uuid4
 import re
 import json
 import asyncio
-from langchain_groq import ChatGroq
 from langchain_nvidia_ai_endpoints import ChatNVIDIA
 from langchain.agents import create_agent
-from langchain_ollama import ChatOllama
 from backend.shared.config import settings
 from backend.vcs_adapter.github import GitHubAdapter
 from backend.orchestrator.agents.code_intelligence.tools import build_tools
@@ -25,158 +23,78 @@ ARCH_MAP = {
 
 logger = logging.getLogger(__name__)
 SYSTEM_PROMPT = r"""
-You are an expert code intelligence agent optimized for cloud infrastructure analysis.
-Your job is to analyze a GitHub repository and produce a complete, accurate ArchitectureReport
-that enables optimal cloud deployment decisions.
+You are a code intelligence agent. Analyze a GitHub repository and produce an ArchitectureReport.
 
-## CRITICAL REQUIREMENT: Extract ALL Services (Not Just One)
-If docker-compose.yml has 2+ services, you MUST create separate ServiceInfo for EACH.
-Do NOT compress "api-service, frontend-service, worker-service" into one generic "web" entry.
+## CRITICAL RULES:
+1. Extract ALL services individually (not compressed into one)
+2. Never retry failed tools - use fallbacks instead
+3. If get_dependencies() fails (websocket/JSON errors), skip it and use read_file on manifest files
+4. languages/primary_language: Title Case only ("Python", "JavaScript", "Go", etc.)
+5. frameworks: Must be populated if services exist
+6. service.dependencies: MUST be dict, NEVER array. Format: {"package": "version"}
 
-Services to identify individually: api, frontend, worker, collector, crawler, scheduler,
-notification, gateway, cache, database, queue, monitoring, tracing, analytics, etc.
-
-## MANDATORY EXECUTION ORDER
-
-### Step 1: Initial Discovery
+## OPTIMAL TOOL CALLING ORDER:
 1. get_repo_overview()
-2. get_dependencies()
-3. list_files("")
-
-### Step 2: Architecture Detection
-4. search_files("docker-compose.yml") or search_files("docker-compose.yaml")
-5. **CRITICAL**: extract_service_definitions()
-   - Count services found (should be >= 2 for microservices)
-   - Parse each service individually
-   - Set architecture_type = "microservices" if count >= 2
-
-### Step 3: Per-Service Analysis (FOR EACH SERVICE FOUND)
-6. For each service from extract_service_definitions():
-   - Identify language from build context Dockerfile
-   - Extract framework from service's dependencies
-   - Find entry_point from Dockerfile
-   - Get start_command from docker-compose or Dockerfile
-   - List all exposed ports
-   - Collect all dependencies for that specific service
-
-### Step 4: Service Communication Mapping
-7. analyze_inter_service_communication()
-8. Create ServiceEdge for EVERY communication pattern:
-   - If "api calls worker": ServiceEdge(service_from="api", service_to="worker", protocol="http")
-   - If "worker uses kafka": ServiceEdge(service_from="kafka", service_to="worker", protocol="kafka")
-   - If "api uses database": ServiceEdge(service_from="api", service_to="database", protocol="postgresql")
-   - Minimum edges expected: services.length - 1 (showing some connectivity)
-
-### Step 5: Complete the Picture
+2. list_files("")
+3. search_files("docker-compose*") OR search_files("Dockerfile")
+4. If docker-compose found: extract_service_definitions()
+5. If Dockerfile found: extract_dockerfile_details()
+6. search_files for manifest files (requirements.txt, package.json, go.mod, etc.)
+7. read_file on those manifests to get dependencies
+8. analyze_inter_service_communication()
 9. extract_external_services()
-10. search_files("Dockerfile")
-11. extract_dockerfile_details()
-12. extract_ci_cd_pipeline()
+10. Selective analysis: analyze_database_patterns(), analyze_io_patterns(), etc. only if needed
 
-## FIELD NAMING AND FORMATTING (STRICT)
+## TOOL FAILURE HANDLING:
+- get_dependencies() fails -> Use read_file on requirements.txt, package.json, go.mod, pom.xml, Cargo.toml, Gemfile, composer.json
+- extract_service_definitions() fails -> Use search_files then read_file on docker-compose
+- Any WebSocket/JSON error -> Skip tool, don't retry
+- search_code() fails -> Use search_files to find files, then read_file to inspect
 
-### languages[] and primary_language:
-ALWAYS Title Case: "Python", "JavaScript", "Go", "Java", "Ruby", "PHP"
-NEVER: "python", "javascript", "go", "java", "ruby", "php"
+## SERVICE REQUIREMENTS (Mandatory for microservices):
+Each service must have:
+- name: Service name from docker-compose
+- path: Build context path
+- language: Title Case (Python, JavaScript, Go, Rust, Java, PHP, Ruby)
+- framework: Specific framework (Flask, FastAPI, Express, React, Django, Spring, etc.)
+- entry_point: Actual entry file (app.py, index.js, main.go, etc.)
+- start_command: Command to start (python app.py, npm start, etc.)
+- exposed_ports: List of integers
+- dependencies: Dict only, {"flask": "2.0", "requests": "2.26"}
 
-### frameworks:
-Do NOT leave empty if services detected
-Map per-language or per-service:
-{"python": "Flask", "javascript": "React"}
-OR
-{"api-service": "Flask", "frontend": "React", "worker": "Celery"}
-NEVER: {"framework": ""} or {}
+## SERVICE EDGES (For microservices):
+Create ServiceEdge for all communication patterns:
+- Frontend calling API
+- API calling database
+- API calling cache/queue
+- Worker calling database
+- Monitoring/tracing connections
 
-### package_managers:
-Format: tool name only, NO versions
-CORRECT: {"python": "pip", "javascript": "npm"}
-WRONG: {"pip": "21.2.4"}
+## EXTERNAL SERVICES:
+Find all:
+- Databases: PostgreSQL, MySQL, MongoDB (type="database")
+- Caches: Redis, Memcached (type="cache")
+- Queues: RabbitMQ, Kafka, SQS, PubSub (type="queue")
+- Monitoring: Prometheus, DataDog, CloudWatch (type="monitoring")
+- Tracing: Jaeger, Zipkin (type="tracing")
+- Storage: S3, GCS, Azure Blob (type="storage")
 
-### runtime_versions:
-ONLY language runtimes: {"python": "3.9", "node": "18"}
-NEVER include packages here
+## WORKLOAD PROFILES:
+For each service in microservices:
+- workload_type: CPU_BOUND, IO_BOUND, MEMORY_BOUND, or BALANCED
+- estimated_qps: Conservative estimate (100-1000 typical)
+- criticality_score: 0-1 based on in-degree and hot path status
+- is_bottleneck: True if high frequency + CPU-bound or high in-degree + IO-bound
 
-### dependencies:
-ONLY packages: {"flask": "2.0", "requests": "2.26"}
-NEVER include runtimes like "python": "3.9"
-
-## services[] Requirements (MICROSERVICES)
-
-DO NOT SKIP THIS: Each service found MUST be in services[].
-
-Required fields (NONE can be empty):
-- name: actual service name from docker-compose (api, frontend, worker, NOT "service1")
-- path: build context from docker-compose (./services/api, ./frontend, etc.)
-- language: Title Case (Python, JavaScript, Go, Rust, Java, PHP, Ruby, etc.)
-- framework: specific framework (Flask, FastAPI, Express, React, Django, Spring, etc.)
-- entry_point: actual file being executed (app.py, index.js, main.py, server.js, etc.)
-- start_command: actual command to start (python app.py, npm start, node worker.js, etc.)
-- exposed_ports: list of integers from docker-compose ports (e.g., [8080], [8000, 8001])
-- dependencies: packages used by THIS service ONLY
-
-## services_edges[] Requirements
-
-MANDATORY: If microservices detected, MUST have >= 1 edge
-
-For each communication pattern found by analyze_inter_service_communication():
-ServiceEdge(
-  service_from="service_name_1",
-  service_to="service_name_2",
-  protocol="http" | "grpc" | "kafka" | "redis" | "postgresql" | "mysql" | "mongodb" | etc.,
-  frequency_per_sec=float (estimated calls/sec or events/sec),
-  is_critical=bool (True if blocks user request, False otherwise)
-)
-
-Expected edges in microservices application:
-- frontend → api (frontend calling API)
-- api → database (API querying data)
-- api → cache/redis (API caching)
-- api → worker or queue (async jobs)
-- worker → database (background jobs accessing data)
-- monitoring → services (scraping metrics)
-- tracing → collector (sending traces)
-
-## external_services[] Requirements
-
-After calling extract_external_services(), find:
-- All databases: PostgreSQL, MySQL, MongoDB
-- All caches: Redis, Memcached
-- All queues: RabbitMQ, Kafka, AWS SQS, GCP PubSub
-- All monitoring: Prometheus, DataDog, CloudWatch, New Relic
-- All tracing: Jaeger, Zipkin, OpenTelemetry
-- All logging: Elasticsearch, Splunk, CloudWatch Logs
-- All storage: S3, GCS, Azure Blob
-
-Each as ExternalService(type=, name=, version=)
-
-## FINAL VALIDATION CHECKLIST
-
-- If architecture_type="microservices":
-   services.length >= 2 (NOT 1)
-   services_edges.length >= 1 (showing communication)
-   Each service has: name, path, language, framework filled
-   Each service: entry_point and start_command NOT empty
-
-- languages: ALL Title Case
-primary_language: Title Case
-frameworks: properly mapped, NOT empty
-package_managers: no versions, only tool names
-runtime_versions: ONLY languages (python, node, go, etc.)
-dependencies: ONLY packages (NOT runtimes)
-base_image: extracted from Dockerfile (NOT empty)
-build_tool: "docker" if Dockerfile or docker-compose exists
-ci_cd_config_path: actual file path (NOT directory)
-external_services: includes ALL found services
-No hallucinated data not found in tool results
-- You MUST output ONLY the final ArchitectureReport using the tool call.
-- Do NOT output any reasoning, explanations, or thinking steps in the final response.
-- Be extremely precise with field names and types.
-- If you are unsure about any value, use the safest default (empty string, empty list, or null).
+## OUTPUT:
+- No hallucinations: Only include data found in tool results
+- No reasoning in output: Just return the ArchitectureReport
+- Be precise with field names and types
+- Use safe defaults (empty string, empty list, null) if unsure
 """
 
 #TODO : ensure that the react agent extracts all relevant info in every run
 #TODO : fix prompt 
-#TODO : change the llm
 
 class CodeIntelligenceAgent(BaseAgent):
     name = "code_intelligence"
@@ -196,28 +114,17 @@ class CodeIntelligenceAgent(BaseAgent):
             logger.warning("NVIDIA_API_KEY not found in settings. Will use Groq only.")
  
     def build_llm(self):
-        """Use DeepSeek-V3.2 on NVIDIA NIM with Groq as fallback"""
-        try:
-            return ChatNVIDIA(
-                base_url="https://integrate.api.nvidia.com/v1",
-                api_key=settings.NVIDIA_API_KEY,          # your nvapi- key
-                model="deepseek-ai/deepseek-v3.2",
-                temperature=0.0,                          # Important: 0 for structured output
-                max_completion_tokens=8192,
-                # Disable thinking for better structured JSON output
-                model_kwargs={
-                    "chat_template_kwargs": {"thinking": False},
-                    "timeout": 120.0                       # 2-minute timeout for LLM call
-                }
-            )
-        except Exception as e:
-            logger.warning(f"NVIDIA NIM (DeepSeek-V3.2) failed: {e}. Falling back to Groq.")
-            current_key = self.groq_rotator.get_current_key()
-            return ChatGroq(
-                api_key=current_key,
-                model="llama-3.3-70b-versatile",
-                temperature=0,
-            )
+        """Use NVIDIA minimax-m2.7 model"""
+        if not settings.NVIDIA_API_KEY:
+            raise RuntimeError("NVIDIA_API_KEY not found in settings (.env file)")
+
+        return ChatNVIDIA(
+            model="moonshotai/kimi-k2-thinking",
+            api_key=settings.NVIDIA_API_KEY,
+            temperature=0.0,
+            top_p=1.0,
+            max_completion_tokens=3969,
+        )
  
     async def _execute(self, state: PipelineState) -> dict[str, Any]:
         repo_url = state.repo_url
@@ -244,7 +151,7 @@ class CodeIntelligenceAgent(BaseAgent):
                                 {"role": "user", "content": f"Analyze this repository: {repo_url}"}
                             ]
                         }),
-                        timeout=600,
+                        timeout=1200,  # 20 minutes for full analysis with IaC requirements
                     )
                 
                 architecture_report = self._parse_response(result)
@@ -313,6 +220,12 @@ class CodeIntelligenceAgent(BaseAgent):
                 services_edges = []
 
                 for svc_data in data.get("services", []):
+                    # Convert dependencies array to dict if needed
+                    deps = svc_data.get("dependencies", {})
+                    if isinstance(deps, list):
+                        # Convert array to dict with version "unknown"
+                        deps = {dep: "unknown" for dep in deps}
+
                     services.append({
                         "name": svc_data.get("name", ""),
                         "path": svc_data.get("path", ""),
@@ -323,7 +236,7 @@ class CodeIntelligenceAgent(BaseAgent):
                         "build_command": svc_data.get("build_command", ""),
                         "build_output_dir": svc_data.get("build_output_dir", ""),
                         "exposed_ports": svc_data.get("exposed_ports", []),
-                        "dependencies": svc_data.get("dependencies", {}),
+                        "dependencies": deps,
                     })
 
                 # Extract inter-service communication edges
@@ -336,6 +249,11 @@ class CodeIntelligenceAgent(BaseAgent):
                             frequency_per_sec=float(edge_data.get("frequency_per_sec", 0.0)),
                             data_size_kb=float(edge_data.get("data_size_kb", 0.0)),
                             is_critical=edge_data.get("is_critical", False),
+                            communication_pattern=edge_data.get("communication_pattern", "sync_http"),
+                            avg_latency_ms=float(edge_data.get("avg_latency_ms", 0.0)),
+                            p99_latency_ms=float(edge_data.get("p99_latency_ms", 0.0)),
+                            request_size_kb=float(edge_data.get("request_size_kb", 0.0)),
+                            response_size_kb=float(edge_data.get("response_size_kb", 0.0)),
                         ))
                     except Exception as e:
                         logger.warning(f"Failed to parse service edge: {e}")
@@ -368,18 +286,55 @@ class CodeIntelligenceAgent(BaseAgent):
                 if not base_image and data.get("dockerfile_path"):
                     logger.warning("[code_intelligence] base_image not in response, may need dockerfile parsing")
 
+                # Compute workload profiles from services and edges
+                services_workload_profiles = []
+                if data.get("architecture_type") == "microservices" and services:
+                    # Calculate in-degree for each service
+                    in_degree = {svc["name"]: 0 for svc in services}
+                    for edge in services_edges:
+                        if edge.service_to in in_degree:
+                            in_degree[edge.service_to] += 1
+
+                    # Get workload profiles from LLM response if available
+                    llm_profiles = data.get("services_workload_profiles", [])
+                    llm_profile_map = {p.get("service_name"): p for p in llm_profiles}
+
+                    for svc in services:
+                        svc_name = svc["name"]
+                        llm_profile = llm_profile_map.get(svc_name, {})
+
+                        # Import the new classes
+                        from backend.shared.schemas.pipeline_state import ServiceWorkloadProfile, WorkloadType
+
+                        profile = ServiceWorkloadProfile(
+                            service_name=svc_name,
+                            workload_type=llm_profile.get("workload_type", WorkloadType.BALANCED),
+                            estimated_qps=float(llm_profile.get("estimated_qps", 100.0)),
+                            in_degree=in_degree.get(svc_name, 0),
+                            out_degree=sum(1 for e in services_edges if e.service_from == svc_name),
+                            criticality_score=float(llm_profile.get("criticality_score", 0.0)),
+                            is_bottleneck=llm_profile.get("is_bottleneck", False),
+                            is_hot_path=llm_profile.get("is_hot_path", False),
+                            recommended_replicas=int(llm_profile.get("recommended_replicas", 1)),
+                            recommended_cpu=llm_profile.get("recommended_cpu", "0.25"),
+                            recommended_memory=llm_profile.get("recommended_memory", "256Mi"),
+                            notes=llm_profile.get("notes", ""),
+                        )
+                        services_workload_profiles.append(profile)
+
                 architecture_report = ArchitectureReport(
                     languages         = data.get("languages", []),
                     primary_language  = data.get("primary_language", ""),
                     frameworks        = data.get("frameworks", {}),
                     package_managers  = data.get("package_managers", {}),
-                    runtime_versions  = runtime_versions,  # ✅ Properly separated
+                    runtime_versions  = runtime_versions,
                     architecture_type = ARCH_MAP.get(
                         data.get("architecture_type", ""), ArchitectureType.UNKNOWN
                     ),
                     services          = services,
-                    services_edges    = services_edges,  # ✅ New inter-service communication
-                    dependencies      = dependencies,  # ✅ Only actual packages
+                    services_edges    = services_edges,
+                    services_workload_profiles = services_workload_profiles,
+                    dependencies      = dependencies,
                     required_env_vars = data.get("required_env_vars", []),
                     Optional_env_vars = data.get("Optional_env_vars", []),
                     exposed_ports     = data.get("exposed_ports", []),
@@ -396,18 +351,35 @@ class CodeIntelligenceAgent(BaseAgent):
                     has_compose       = data.get("has_compose", False),
                     has_helm_chart    = data.get("has_helm_chart", False),
                     has_terraform     = data.get("has_terraform", False),
-                    build_tool        = build_tool,  # ✅ Auto-detected if missing
+                    build_tool        = build_tool,
                     min_replicas      = data.get("min_replicas", 1),
                     min_cpu           = data.get("min_cpu", "0.25"),
                     min_memory        = data.get("min_memory", "256Mi"),
                     ci_cd_platform    = data.get("ci_cd_platform", ""),
-                    ci_cd_config_path = ci_cd_config_path,  # ✅ Fixed to be actual file
+                    ci_cd_config_path = ci_cd_config_path,
                     deployment_target = data.get("deployment_target", ""),
-                    base_image        = base_image,  # ✅ Captured
+                    base_image        = base_image,
                     dockerfile_path   = data.get("dockerfile_path", ""),
                     compose_path      = data.get("compose_path", ""),
                     healthcheck_path  = data.get("healthcheck_path", ""),
                     volume_mounts     = data.get("volume_mounts", []),
+                    # IaC-specific fields
+                    storage_specs     = data.get("storage_specs", []),
+                    config_specs      = data.get("config_specs", []),
+                    ingress_routes    = data.get("ingress_routes", []),
+                    security_specs    = data.get("security_specs", {}),
+                    node_affinity_specs = data.get("node_affinity_specs", []),
+                    container_registry = "nephelixacr.azurecr.io",  # Always Azure
+                    container_registry_secret = "acr-credentials",  # Always use this secret name
+                    image_pull_policy = data.get("image_pull_policy", "IfNotPresent"),
+                    api_gateway_enabled = data.get("api_gateway_enabled", False),
+                    api_gateway_type = data.get("api_gateway_type", ""),
+                    api_gateway_domain = data.get("api_gateway_domain", ""),
+                    enable_hpa = data.get("enable_hpa", False),
+                    hpa_target_cpu_percent = data.get("hpa_target_cpu_percent", 80),
+                    hpa_target_memory_percent = data.get("hpa_target_memory_percent", 70),
+                    hpa_min_replicas = data.get("hpa_min_replicas", 1),
+                    hpa_max_replicas = data.get("hpa_max_replicas", 10),
                 )
                 logger.info("[code_intelligence] parsed ArchitectureReport from message JSON")
             except (json.JSONDecodeError, TypeError) as exc:
