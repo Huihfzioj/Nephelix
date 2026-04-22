@@ -107,8 +107,8 @@ export default function AuthPage() {
       <div className="auth-container">
         <div className="auth-card">
           <div className="auth-header">
-            <h1>Infrastructure That Thinks.</h1>
-            <p>Built for Developers</p>
+            <img src="/Logo.svg" alt="Nephelix Logo" style={{ display: 'block', margin: '0 auto 0.25rem', height: '80px' }} />
+            <h1 style={{ marginTop: 0 }}>Nephelix</h1>
           </div>
 
           <div className="auth-tabs">
