@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     MYSQL_USER: str = "root"
     MYSQL_PASSWORD: Optional[str] = None
     MYSQL_DATABASE: str = "nephelix"
+    NVIDIA_API_KEY: Optional[str] = None
 
     class Config:
         env_file = str(ENV_FILE)

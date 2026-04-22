@@ -38,13 +38,10 @@ CI_PATHS = [
 
 def build_tools(repo_url: str, vcs: BaseVCSAdapter):
 
+
     @tool
     async def get_repo_overview() -> str:
-        """
-        First tool to call. Returns repository name, description, topics,
-        language breakdown, default branch, and fork status.
-        Use this to orient before doing anything else.
-        """
+        """Get repository metadata: name, description, languages, fork status."""
         meta = await vcs.get_repo_meta(repo_url)
         return json.dumps({
             "name":           meta.name,
@@ -70,6 +67,7 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
             return f"No files found under path: '{path}'"
         return "\n".join(f.path for f in files)
 
+
     @tool
     async def read_file(path: str) -> str:
         """
@@ -87,6 +85,7 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
             return f"File not found: {path}"
         return content[:4000]
 
+
     @tool
     async def find_env_var_declarations(source_file: str) -> str:
         """
@@ -100,6 +99,7 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
         content = await vcs.read_file(repo_url, source_file)
         if not content:
             return f"File not found: {source_file}"
+
 
         patterns = [
             r'os\.getenv\(["\']([A-Z][A-Z0-9_]+)["\']',
@@ -115,9 +115,11 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
         for pat in patterns:
             found.update(re.findall(pat, content))
 
+
         if not found:
             return f"No environment variable declarations found in {source_file}"
         return json.dumps(sorted(found))
+
 
     @tool
     async def search_files(pattern: str = "**/*") -> str:
@@ -148,6 +150,7 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
             return f"No files matched pattern: {pattern}"
         return "\n".join(f.path for f in files)
 
+
     @tool
     async def search_code(pattern: str) -> str:
         """
@@ -177,9 +180,11 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
             )
             results = await vcs.search_code_api(repo_url, pattern)
 
+
         if not results:
             return f"No matches found for pattern: {pattern}"
         return "\n".join(results)
+
 
     @tool
     async def get_dependencies() -> str:
@@ -202,17 +207,24 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
                 "Fall back to read_file on requirements.txt, package.json, etc."
             )
 
+
         loop = asyncio.get_event_loop()
         sbom = await loop.run_in_executor(None, vcs.run_syft)
 
-        if not sbom or not sbom.get("packages"):
+
+        packages = sbom.get("packages", [])
+        if not packages:
             return (
                 "Syft found no packages. "
                 "Fall back to read_file on manifest files (requirements.txt, "
                 "pyproject.toml, package.json, go.mod, Cargo.toml, etc.)"
             )
 
-        return json.dumps(sbom["packages"])
+        if len(packages) > 100:
+            logger.info(f"[get_dependencies] Truncating {len(packages)} packages to 100 to prevent output truncation")
+            packages = packages[:100]
+
+        return json.dumps(packages)
 
     @tool
     async def analyze_concurrency_patterns() -> str:

@@ -6,3 +6,4 @@ __pycache__/
 *.json
 tfplan
 frontend/src/assets/
+frontend/public/

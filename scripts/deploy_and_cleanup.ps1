@@ -138,7 +138,7 @@ switch ($Action.ToLower()) {
         az acr create `
           --resource-group nephelix-infra-rg `
           --name nephelixacr `
-          --sku Basic `
+          --sku Standard `
           --admin-enabled true `
           --output none
 

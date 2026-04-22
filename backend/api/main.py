@@ -1,5 +1,6 @@
 # backend/api/main.py
 
+import logging
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from backend.api.db.session import init_db
@@ -10,6 +11,12 @@ logger_config = {
     "level": "INFO",
     "format": "%(asctime)s [%(name)s] %(levelname)s — %(message)s",
 }
+
+# ── Configure logging ──────────────────────────────────────────────────────────
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(name)s] %(levelname)s — %(message)s"
+)
 
 app = FastAPI(title="Nephelix", version="0.1.0")
 

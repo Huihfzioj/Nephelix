@@ -42,8 +42,8 @@ SANDBOX_IMAGE = os.environ.get(
     "SANDBOX_IMAGE",
     "nephelixacr.azurecr.io/nephelix-sandbox:latest"
 )
-SANDBOX_ACR_SERVER   = os.environ.get("SANDBOX_ACR_SERVER",   "")
-SANDBOX_ACR_USERNAME = os.environ.get("SANDBOX_ACR_USERNAME", "")
+SANDBOX_ACR_SERVER   = os.environ.get("SANDBOX_ACR_SERVER",   "nephelixacr.azurecr.io")
+SANDBOX_ACR_USERNAME = os.environ.get("SANDBOX_ACR_USERNAME", "nephelixacr")
 SANDBOX_ACR_PASSWORD = os.environ.get("SANDBOX_ACR_PASSWORD", "")
 
 SANDBOX_CPU_CORES = 0.5
@@ -129,7 +129,7 @@ class GitHubAdapter(BaseVCSAdapter):
         return h
 
     def get_client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(headers=self.headers(), timeout=15, follow_redirects=True)
+        return httpx.AsyncClient(headers=self.headers(), timeout=30, follow_redirects=True)
 
     # ── Sandbox lifecycle ─────────────────────────────────────────────────────
 
@@ -372,6 +372,18 @@ class GitHubAdapter(BaseVCSAdapter):
             ["syft", "/repo", "-o", "json"],
             timeout=120,
         )
+
+        # Save raw output to file for analysis
+        import os
+        output_dir = os.path.expanduser("~/.claude/projects/c--Users-hedil-Downloads-Helexia/debug")
+        os.makedirs(output_dir, exist_ok=True)
+        output_file = os.path.join(output_dir, "syft_raw_output.json")
+
+        if result.stdout:
+            with open(output_file, 'w', encoding='utf-8', errors='replace') as f:
+                f.write(result.stdout)
+            logger.info("[github_adapter] Saved syft raw output to %s", output_file)
+
         if result.exit_code != 0:
             logger.warning("[github_adapter] syft failed with exit code %d: %s", result.exit_code, result.stderr)
             # Fall back to manifest parsing
@@ -400,32 +412,66 @@ class GitHubAdapter(BaseVCSAdapter):
         try:
             sbom = json.loads(json_str)
         except json.JSONDecodeError:
-            # Try more aggressive escape fixing
+            # Aggressive preprocessing for malformed JSON
             import re
 
-            # Fix invalid escape sequences: \X where X is not a valid JSON escape
+            # Step 1: Fix invalid escape sequences (e.g., \@, \+, \:, \o, \p)
             json_fixed = re.sub(r'\\([^"\\/bfnrtu])', r'\1', json_str)
-            # Remove control characters that aren't valid JSON
+
+            # Step 2: Remove control characters not valid in JSON
             json_fixed = re.sub(r'[\x00-\x1f]', '', json_fixed)
+
+            # Step 3: Fix missing closing quotes on version strings in dependencies
+            # Pattern: "key":"value, -> "key":"value",
+            # Matches: ":"<value>,  where value starts and should end before the comma
+            json_fixed = re.sub(r'(":"[^",]*)\,(?=")', r'\1",', json_fixed)
+
+            # Step 4: Fix missing opening quotes on object keys
+            json_fixed = re.sub(r'([{,]\s*)([a-zA-Z_][a-zA-Z0-9_]*)":', r'\1"\2":', json_fixed)
+
+            # Step 5: Remove leading commas in arrays
+            json_fixed = re.sub(r'\[(\s*),', r'[\1', json_fixed)
+
+            # Step 6: Remove trailing commas before brackets
+            json_fixed = re.sub(r',(\s*[}\]])', r'\1', json_fixed)
+
+            # Step 7: Fix incomplete/invalid unicode escapes
+            json_fixed = re.sub(r'\\u[^0-9a-fA-F]', '', json_fixed)
+
+            # Step 8: Remove any remaining lone backslashes
+            json_fixed = re.sub(r'\\(?!["\\/bfnrtu])', '', json_fixed)
 
             try:
                 sbom = json.loads(json_fixed)
             except json.JSONDecodeError as e:
-                logger.warning("[github_adapter] syft JSON still invalid after fix: %s at char %d, falling back",
+                logger.warning("[github_adapter] syft JSON still invalid after aggressive fix: %s at char %d",
                              e.msg, e.pos)
+                # Save problematic JSON for debugging
+                import os
+                try:
+                    debug_file = os.path.join(os.path.expanduser("~/.claude/projects/c--Users-hedil-Downloads-Helexia/debug"),
+                                            "syft_problematic_fixed.json")
+                    with open(debug_file, 'w', encoding='utf-8', errors='replace') as f:
+                        f.write(json_fixed[:e.pos + 500] if e.pos else json_fixed[:1000])
+                    logger.info("[github_adapter] Saved problematic fixed JSON to %s", debug_file)
+                except:
+                    pass
+                logger.warning("[github_adapter] Syft JSON parsing failed completely, using manifest parsing instead")
                 return self._parse_manifest_files()
 
         # Filter to only actual packages, exclude workflow files and other non-package artifacts
         package_types = {
-            "python-package", "npm-package", "go-module", "gem", "cargo",
-            "java-archive", "apk", "deb", "rpm", "jar", "wheel", "egg"
+            "npm", "gem", "python", "go-module", "cargo", "jar",
+            "maven-jar", "apk", "deb", "rpm", "wheel", "egg",
+            "java-archive", "php-composer", "rust-crate",
+            "dotnet", "haskell", "perl", "r-package", "swift"
         }
 
         packages = []
         for artifact in sbom.get("artifacts", []):
             artifact_type = artifact.get("type", "")
 
-            # Only include recognized package types
+            # Only include recognized package types (skip workflows, directories, etc.)
             if artifact_type in package_types:
                 packages.append({
                     "name":    artifact.get("name", ""),
