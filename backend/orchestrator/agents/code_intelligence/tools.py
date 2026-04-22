@@ -212,14 +212,19 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
         sbom = await loop.run_in_executor(None, vcs.run_syft)
 
 
-        if not sbom or not sbom.get("packages"):
+        packages = sbom.get("packages", [])
+        if not packages:
             return (
                 "Syft found no packages. "
                 "Fall back to read_file on manifest files (requirements.txt, "
                 "pyproject.toml, package.json, go.mod, Cargo.toml, etc.)"
             )
 
-        return json.dumps(sbom["packages"])
+        if len(packages) > 100:
+            logger.info(f"[get_dependencies] Truncating {len(packages)} packages to 100 to prevent output truncation")
+            packages = packages[:100]
+
+        return json.dumps(packages)
 
     @tool
     async def analyze_concurrency_patterns() -> str:
