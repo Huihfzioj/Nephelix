@@ -9,7 +9,7 @@ export default function LandingPage() {
       {/* Header with Logo */}
       <header className="Header-Container">
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 }}>
-          <img src="/src/assets/images/Logo.svg" alt="Helexia Logo" className="logo" style={{ display: 'block', lineHeight: 1 }} />
+          <img src="/Logo.svg" alt="Helexia Logo" className="logo" style={{ display: 'block', lineHeight: 1 }} />
           <span style={{
             fontFamily: "'Satoshi', sans-serif",
             fontSize: 'clamp(0.95rem, 1.3vw, 1.15rem)',

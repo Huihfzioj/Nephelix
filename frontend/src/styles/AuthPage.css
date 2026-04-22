@@ -1,6 +1,6 @@
 .auth-page {
   min-height: 100vh;
-  background: linear-gradient(135deg, #87ceeb 0%, #b0e0e6 50%, #e0f6ff 100%);
+  background: url('/landing-page.svg') center/cover no-repeat;
   background-attachment: fixed;
   display: flex;
   align-items: center;
@@ -21,7 +21,7 @@
   display: flex;
   align-items: center;
   gap: 0.5rem;
-  color: rgba(0, 50, 100, 0.8);
+  color: #15313d;
   font-weight: 500;
   transition: all 0.3s ease;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
@@ -51,12 +51,12 @@
 }
 
 .auth-card {
-  background: rgba(255, 255, 255, 0.95);
+  background: rgba(255, 255, 255, 0.08);
   backdrop-filter: blur(10px);
-  border-radius: 16px;
+  border-radius: 24px;
   padding: 2.5rem;
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.1);
-  border: 1px solid rgba(255, 255, 255, 0.2);
+  border: 1px solid rgba(255, 255, 255, 0.15);
 }
 
 .auth-header {
@@ -66,13 +66,13 @@
 
 .auth-header h1 {
   font-size: 1.8rem;
-  color: rgba(0, 50, 100, 1);
+  color: #15313d;
   margin-bottom: 0.5rem;
 }
 
 .auth-header p {
   font-size: 0.95rem;
-  color: rgba(0, 50, 100, 0.7);
+  color: rgba(21, 49, 61, 0.7);
   font-style: italic;
 }
 
@@ -90,7 +90,7 @@
   padding: 0.8rem 1rem;
   border: none;
   background: transparent;
-  color: rgba(0, 50, 100, 0.6);
+  color: rgba(21, 49, 61, 0.6);
   font-weight: 500;
   cursor: pointer;
   border-radius: 6px;
@@ -98,12 +98,12 @@
 }
 
 .auth-tabs .tab:hover {
-  color: rgba(0, 50, 100, 0.8);
+  color: rgba(21, 49, 61, 0.8);
 }
 
 .auth-tabs .tab.active {
   background: white;
-  color: rgba(0, 50, 100, 1);
+  color: #15313d;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
 }
 
@@ -131,7 +131,7 @@
 .form-group label {
   font-size: 0.85rem;
   font-weight: 600;
-  color: rgba(0, 50, 100, 0.8);
+  color: rgba(21, 49, 61, 0.8);
   margin-bottom: 0.4rem;
 }
 
@@ -139,7 +139,7 @@
   display: flex;
   align-items: center;
   background: rgba(0, 0, 0, 0.02);
-  border: 2px solid rgba(0, 50, 100, 0.1);
+  border: 2px solid rgba(21, 49, 61, 0.1);
   border-radius: 8px;
   padding: 0.8rem 1rem;
   transition: all 0.3s ease;
@@ -152,7 +152,7 @@
 
 .input-wrapper svg,
 .input-wrapper .icon {
-  color: rgba(0, 50, 100, 0.5);
+  color: rgba(21, 49, 61, 0.5);
   margin-right: 0.7rem;
   flex-shrink: 0;
 }
@@ -162,12 +162,12 @@
   background: transparent;
   flex: 1;
   font-size: 0.95rem;
-  color: rgba(0, 50, 100, 0.9);
+  color: rgba(21, 49, 61, 0.9);
   outline: none;
 }
 
 .input-wrapper input::placeholder {
-  color: rgba(0, 50, 100, 0.4);
+  color: rgba(21, 49, 61, 0.4);
 }
 
 .submit-btn {
@@ -216,7 +216,7 @@
 .auth-footer {
   text-align: center;
   font-size: 0.85rem;
-  color: rgba(0, 50, 100, 0.7);
+  color: rgba(21, 49, 61, 0.7);
 }
 
 .link-btn {
