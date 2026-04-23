@@ -3,6 +3,8 @@ import Layout from './components/layout/Layout';
 import LandingPage from './pages/LandingPage';
 import AuthPage from './pages/AuthPage';
 import DashboardPage from './pages/DashboardPage';
+import MyPoliciesPage from './pages/MyPoliciesPage';
+import PolicyGenerationPage from './pages/PolicyGenerationPage';
 import NewDeploymentPage from './pages/NewDeploymentPage';
 import PipelineStatusPage from './pages/PipelineStatusPage';
 import AuditReportPage from './pages/AuditReportPage';
@@ -22,6 +24,8 @@ function App() {
         {/* Protected routes with layout */}
         <Route element={<Layout />}>
           <Route path="/dashboard" element={<DashboardPage />} />
+          <Route path="/policies" element={<MyPoliciesPage />} />
+          <Route path="/policy-generation" element={<PolicyGenerationPage />} />
           <Route path="/new-deployment" element={<NewDeploymentPage />} />
           <Route path="/pipeline/:runId" element={<PipelineStatusPage />} />
           <Route path="/audit/:runId" element={<AuditReportPage />} />

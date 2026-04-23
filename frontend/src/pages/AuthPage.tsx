@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
+import { login, register, DEMO_CREDENTIALS } from '../store/authStore';
 import '../styles/AuthPage.css';
 
 type AuthTabType = 'login' | 'register';
@@ -12,10 +13,7 @@ export default function AuthPage() {
   const [error, setError] = useState<string>('');
 
   // Login form state
-  const [loginData, setLoginData] = useState({
-    email: '',
-    password: '',
-  });
+  const [loginData, setLoginData] = useState({ email: '', password: '' });
 
   // Register form state
   const [registerData, setRegisterData] = useState({
@@ -27,9 +25,7 @@ export default function AuthPage() {
 
   useEffect(() => {
     const tab = searchParams.get('tab') as AuthTabType;
-    if (tab === 'login' || tab === 'register') {
-      setActiveTab(tab);
-    }
+    if (tab === 'login' || tab === 'register') setActiveTab(tab);
   }, [searchParams]);
 
   const handleLoginChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -44,18 +40,19 @@ export default function AuthPage() {
     setError('');
   };
 
+  /** Fill the login form with a demo account with one click. */
+  const fillDemo = (email: string, password: string) => {
+    setLoginData({ email, password });
+    setError('');
+  };
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
     setError('');
-
     try {
-      // TODO: Replace with actual API call
-      console.log('Login attempt:', loginData);
-      // Simulate successful login
-      setTimeout(() => {
-        navigate('/dashboard');
-      }, 500);
+      login(loginData.email, loginData.password);
+      navigate('/dashboard');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Login failed');
       setLoading(false);
@@ -70,25 +67,15 @@ export default function AuthPage() {
       setError('Passwords do not match');
       return;
     }
-
     if (registerData.password.length < 8) {
       setError('Password must be at least 8 characters');
       return;
     }
 
     setLoading(true);
-
     try {
-      // TODO: Replace with actual API call
-      console.log('Register attempt:', {
-        name: registerData.name,
-        email: registerData.email,
-        password: registerData.password,
-      });
-      // Simulate successful registration
-      setTimeout(() => {
-        navigate('/dashboard');
-      }, 500);
+      register(registerData.name, registerData.email);
+      navigate('/dashboard');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Registration failed');
       setLoading(false);
@@ -97,20 +84,45 @@ export default function AuthPage() {
 
   return (
     <div className="auth-page">
-      <button
-        onClick={() => navigate('/')}
-        className="back-btn"
-      >
+      <button onClick={() => navigate('/')} className="back-btn">
         ← Back
       </button>
 
       <div className="auth-container">
         <div className="auth-card">
           <div className="auth-header">
-            <h1>Infrastructure That Thinks.</h1>
-            <p>Built for Developers</p>
+            <img
+              src="/Logo.svg"
+              alt="Nephelix Logo"
+              style={{ display: 'block', margin: '0 auto 0.25rem', height: '80px' }}
+            />
+            <h1 style={{ marginTop: 0 }}>Nephelix</h1>
           </div>
 
+          {/* ── Demo credentials hint ─────────────────────────────────── */}
+          <div className="demo-accounts">
+            <p className="demo-accounts__title">Default demo accounts</p>
+            <div className="demo-accounts__grid">
+              {DEMO_CREDENTIALS.map((cred) => (
+                <button
+                  key={cred.role}
+                  type="button"
+                  className={`demo-account-card demo-account-card--${cred.role}`}
+                  onClick={() => {
+                    setActiveTab('login');
+                    fillDemo(cred.email, cred.password);
+                  }}
+                  title={`Sign in as ${cred.label}`}
+                >
+                  <span className="demo-account-card__badge">{cred.label}</span>
+                  <span className="demo-account-card__email">{cred.email}</span>
+                  <span className="demo-account-card__pwd">{cred.password}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* ── Tabs ─────────────────────────────────────────────────── */}
           <div className="auth-tabs">
             <button
               className={`tab ${activeTab === 'login' ? 'active' : ''}`}
@@ -160,21 +172,13 @@ export default function AuthPage() {
                 </div>
               </div>
 
-              <button
-                type="submit"
-                className="submit-btn"
-                disabled={loading}
-              >
+              <button type="submit" className="submit-btn" disabled={loading}>
                 {loading ? 'Logging in...' : 'Log In'}
               </button>
 
               <p className="auth-footer">
                 Don't have an account?{' '}
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('register')}
-                  className="link-btn"
-                >
+                <button type="button" onClick={() => setActiveTab('register')} className="link-btn">
                   Sign up
                 </button>
               </p>
@@ -241,21 +245,13 @@ export default function AuthPage() {
                 </div>
               </div>
 
-              <button
-                type="submit"
-                className="submit-btn"
-                disabled={loading}
-              >
+              <button type="submit" className="submit-btn" disabled={loading}>
                 {loading ? 'Creating account...' : 'Sign Up'}
               </button>
 
               <p className="auth-footer">
                 Already have an account?{' '}
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('login')}
-                  className="link-btn"
-                >
+                <button type="button" onClick={() => setActiveTab('login')} className="link-btn">
                   Log in
                 </button>
               </p>
