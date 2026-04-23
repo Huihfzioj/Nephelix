@@ -50,7 +50,7 @@ SANDBOX_CPU_CORES = 0.5
 SANDBOX_MEMORY_GB = 1.0
 
 # Must be longer than the agent's asyncio.wait_for timeout (600s in agent.py).
-SANDBOX_TIMEOUT_S = 720  # 12 min — safely covers the 600s agent timeout
+SANDBOX_TIMEOUT_S = 1320 # 12 min — safely covers the 600s agent timeout
 
 
 class GitHubAdapter(BaseVCSAdapter):
@@ -129,7 +129,16 @@ class GitHubAdapter(BaseVCSAdapter):
         return h
 
     def get_client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(headers=self.headers(), timeout=30, follow_redirects=True)
+        return httpx.AsyncClient(
+        headers=self.headers(),
+        timeout=httpx.Timeout(
+            connect=10,   # connection establishment
+            read=60,      # reading response body — raise from 30
+            write=10,
+            pool=5,
+        ),
+        follow_redirects=True,
+    )
 
     # ── Sandbox lifecycle ─────────────────────────────────────────────────────
 
@@ -360,101 +369,189 @@ class GitHubAdapter(BaseVCSAdapter):
             if line.strip()
         ][:200]
 
-    # ── Syft SBOM ─────────────────────────────────────────────────────────────
+    # ── Syft SBOM helpers ─────────────────────────────────────────────────────
+
+    @staticmethod
+    def _strip_ansi(text: str) -> str:
+        """Remove ANSI terminal escape sequences from text."""
+        # Covers CSI sequences (\x1b[...m/A/K/J etc.) and other ESC sequences
+        ansi_re = re.compile(r'\x1b(?:\[[0-9;?]*[A-Za-z]|[^\[])') 
+        return ansi_re.sub('', text)
+
+    @staticmethod
+    def _repair_truncated_json(json_str: str) -> str:
+        """
+        Attempt to repair a truncated JSON string by closing any open
+        brackets/braces.  Also strips trailing commas that appear just before
+        the synthetic closing tokens.
+        """
+        # Walk the string tracking open structures (ignoring chars inside strings)
+        stack: list[str] = []
+        in_string = False
+        escape_next = False
+        for ch in json_str:
+            if escape_next:
+                escape_next = False
+                continue
+            if ch == '\\' and in_string:
+                escape_next = True
+                continue
+            if ch == '"':
+                in_string = not in_string
+                continue
+            if in_string:
+                continue
+            if ch in ('{', '['):
+                stack.append(ch)
+            elif ch == '}':
+                if stack and stack[-1] == '{':
+                    stack.pop()
+            elif ch == ']':
+                if stack and stack[-1] == '[':
+                    stack.pop()
+
+        # Strip trailing comma so we can close cleanly
+        tail = json_str.rstrip()
+        if tail.endswith(','):
+            tail = tail[:-1]
+
+        # Close open structures in reverse order
+        closers = {'[': ']', '{': '}'}
+        for opener in reversed(stack):
+            tail += closers[opener]
+        return tail
 
     def run_syft(self) -> dict:
         """
         Run syft against the cloned /repo and return a parsed SBOM dict.
-        Falls back to manifest file parsing if syft fails.
+
+        Strategy (avoids ANSI pollution and WebSocket truncation):
+          1. Run syft with --quiet and redirect JSON output to /tmp/syft_out.json
+             inside the container.  --quiet suppresses the progress spinner so
+             stdout stays clean.  Writing to a file sidesteps the WebSocket
+             120-second read timeout that previously caused truncation.
+          2. cat the file back via a second exec call.
+          3. Strip any residual ANSI codes before JSON extraction.
+          4. If the JSON is still malformed (e.g. partially written), attempt
+             structural repair before falling back to manifest parsing.
+
         Returns {"packages": [{"name": "flask", "version": "3.1.0", "type": "python"}]}
         """
-        result = self.exec(
-            ["syft", "/repo", "-o", "json"],
-            timeout=120,
+        import os
+
+        # ── Step 1: Run syft quietly into a temp file ─────────────────────────
+        # Use sh -c so we can chain commands and capture the exit code cleanly.
+        # --quiet suppresses the ANSI spinner; -o json=... writes to a file.
+        run_result = self.exec(
+            [
+                "/bin/sh", "-c",
+                "syft /repo --quiet -o json=/tmp/syft_out.json && echo SYFT_OK || echo SYFT_FAIL",
+            ],
+            timeout=180,  # give syft plenty of time to finish
         )
 
-        # Save raw output to file for analysis
-        import os
+        if "SYFT_FAIL" in run_result.stdout or run_result.exit_code != 0:
+            logger.warning(
+                "[github_adapter] syft command failed (exit %d): %s",
+                run_result.exit_code, run_result.stderr or run_result.stdout,
+            )
+            return self._parse_manifest_files()
+
+        # ── Step 2: Read the JSON file back from the container ─────────────────
+        cat_result = self.exec(
+            ["/bin/sh", "-c", "cat /tmp/syft_out.json"],
+            timeout=60,
+        )
+
+        raw_stdout = cat_result.stdout or ""
+
+        # Save raw output for debugging
         output_dir = os.path.expanduser("~/.claude/projects/c--Users-hedil-Downloads-Helexia/debug")
         os.makedirs(output_dir, exist_ok=True)
         output_file = os.path.join(output_dir, "syft_raw_output.json")
+        if raw_stdout:
+            try:
+                with open(output_file, 'w', encoding='utf-8', errors='replace') as f:
+                    f.write(raw_stdout)
+                logger.info("[github_adapter] Saved syft raw output (%d chars) to %s",
+                            len(raw_stdout), output_file)
+            except OSError as exc:
+                logger.warning("[github_adapter] Could not save debug file: %s", exc)
 
-        if result.stdout:
-            with open(output_file, 'w', encoding='utf-8', errors='replace') as f:
-                f.write(result.stdout)
-            logger.info("[github_adapter] Saved syft raw output to %s", output_file)
-
-        if result.exit_code != 0:
-            logger.warning("[github_adapter] syft failed with exit code %d: %s", result.exit_code, result.stderr)
-            # Fall back to manifest parsing
+        if not raw_stdout.strip():
+            logger.warning("[github_adapter] syft output file was empty, falling back to manifest parsing")
             return self._parse_manifest_files()
 
-        if not result.stdout or result.stdout.strip() == "":
-            logger.warning("[github_adapter] syft returned empty output, falling back to manifest parsing")
-            return self._parse_manifest_files()
+        # ── Step 3: Strip ANSI escape codes (defensive — shouldn't be present) ─
+        stdout = self._strip_ansi(raw_stdout).strip()
 
-        # Extract JSON from output (may have progress messages mixed in)
-        stdout = result.stdout.strip()
-
-        # Log first 500 chars for debugging
         logger.debug("[github_adapter] syft output (first 500 chars): %s", stdout[:500])
 
+        # ── Step 4: Locate the JSON object boundaries ──────────────────────────
         json_start = stdout.find('{')
-        json_end = stdout.rfind('}')
+        json_end   = stdout.rfind('}')
 
         if json_start == -1 or json_end == -1 or json_end < json_start:
-            logger.warning("[github_adapter] no valid JSON found in syft output, falling back to manifest parsing")
+            logger.warning(
+                "[github_adapter] no valid JSON found in syft output, falling back to manifest parsing"
+            )
             logger.debug("[github_adapter] full syft output: %s", stdout[:1000])
             return self._parse_manifest_files()
 
-        json_str = stdout[json_start:json_end+1]
+        json_str = stdout[json_start:json_end + 1]
 
+        # ── Step 5: Parse — with progressive repair on failure ─────────────────
+        sbom: dict | None = None
+
+        # Attempt 1: raw parse (fast path)
         try:
             sbom = json.loads(json_str)
         except json.JSONDecodeError:
-            # Aggressive preprocessing for malformed JSON
-            import re
+            pass
 
-            # Step 1: Fix invalid escape sequences (e.g., \@, \+, \:, \o, \p)
+        if sbom is None:
+            # Attempt 2: common fix-ups for malformed escape sequences
+            # Step 2a: Fix invalid escape sequences (e.g., \@, \+, \:)
             json_fixed = re.sub(r'\\([^"\\/bfnrtu])', r'\1', json_str)
-
-            # Step 2: Remove control characters not valid in JSON
+            # Step 2b: Remove control characters not valid in JSON
             json_fixed = re.sub(r'[\x00-\x1f]', '', json_fixed)
-
-            # Step 3: Fix missing closing quotes on version strings in dependencies
-            # Pattern: "key":"value, -> "key":"value",
-            # Matches: ":"<value>,  where value starts and should end before the comma
-            json_fixed = re.sub(r'(":"[^",]*)\,(?=")', r'\1",', json_fixed)
-
-            # Step 4: Fix missing opening quotes on object keys
-            json_fixed = re.sub(r'([{,]\s*)([a-zA-Z_][a-zA-Z0-9_]*)":', r'\1"\2":', json_fixed)
-
-            # Step 5: Remove leading commas in arrays
-            json_fixed = re.sub(r'\[(\s*),', r'[\1', json_fixed)
-
-            # Step 6: Remove trailing commas before brackets
+            # Step 2c: Remove trailing commas before ] or }
             json_fixed = re.sub(r',(\s*[}\]])', r'\1', json_fixed)
-
-            # Step 7: Fix incomplete/invalid unicode escapes
-            json_fixed = re.sub(r'\\u[^0-9a-fA-F]', '', json_fixed)
-
-            # Step 8: Remove any remaining lone backslashes
-            json_fixed = re.sub(r'\\(?!["\\/bfnrtu])', '', json_fixed)
+            # Step 2d: Remove leading commas in arrays
+            json_fixed = re.sub(r'\[(\s*),', r'[\1', json_fixed)
+            # Step 2e: Fix incomplete unicode escapes
+            json_fixed = re.sub(r'\\u(?![0-9a-fA-F]{4})', '', json_fixed)
+            # Step 2f: Remove remaining lone backslashes
+            json_fixed = re.sub(r'\\(?!["\/bfnrtu])', '', json_fixed)
 
             try:
                 sbom = json.loads(json_fixed)
+            except json.JSONDecodeError:
+                pass
+
+        if sbom is None:
+            # Attempt 3: the JSON may be truncated (WebSocket cut off mid-stream).
+            # Repair by closing any open brackets/braces, then try again.
+            logger.warning(
+                "[github_adapter] syft JSON malformed — attempting truncation repair"
+            )
+            repaired = self._repair_truncated_json(json_fixed)
+            try:
+                sbom = json.loads(repaired)
+                logger.info("[github_adapter] syft JSON recovered after truncation repair")
             except json.JSONDecodeError as e:
-                logger.warning("[github_adapter] syft JSON still invalid after aggressive fix: %s at char %d",
-                             e.msg, e.pos)
-                # Save problematic JSON for debugging
-                import os
+                logger.warning(
+                    "[github_adapter] syft JSON still invalid after repair: %s at char %d",
+                    e.msg, e.pos,
+                )
+                # Save for post-mortem
                 try:
-                    debug_file = os.path.join(os.path.expanduser("~/.claude/projects/c--Users-hedil-Downloads-Helexia/debug"),
-                                            "syft_problematic_fixed.json")
+                    debug_file = os.path.join(output_dir, "syft_problematic_fixed.json")
                     with open(debug_file, 'w', encoding='utf-8', errors='replace') as f:
-                        f.write(json_fixed[:e.pos + 500] if e.pos else json_fixed[:1000])
-                    logger.info("[github_adapter] Saved problematic fixed JSON to %s", debug_file)
-                except:
+                        snippet = repaired[:e.pos + 500] if e.pos else repaired[:2000]
+                        f.write(snippet)
+                    logger.info("[github_adapter] Saved problematic JSON to %s", debug_file)
+                except OSError:
                     pass
                 logger.warning("[github_adapter] Syft JSON parsing failed completely, using manifest parsing instead")
                 return self._parse_manifest_files()

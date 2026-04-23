@@ -4,6 +4,7 @@ import asyncio
 import logging
 from langchain_core.tools import tool
 from backend.vcs_adapter.base import BaseVCSAdapter
+from typing import Any 
 
 logger = logging.getLogger(__name__)
 
@@ -461,32 +462,109 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
             compose_content = await vcs.read_file(repo_url, "docker-compose.yml")
             if not compose_content:
                 compose_content = await vcs.read_file(repo_url, "docker-compose.yaml")
-        except:
+        except Exception:
             return "docker-compose.yml not found"
 
-        # Simple YAML parsing without external deps
-        services = {}
-        current_service = None
+        lines = compose_content.splitlines()
+        services: dict[str, dict] = {}
 
-        for line in compose_content.split('\n'):
-            line_stripped = line.strip()
-            if ':' not in line_stripped:
+        in_services = False
+        services_indent = None
+        current_service = None
+        current_service_indent = None
+        current_key = None
+        current_key_indent = None
+
+        for raw_line in lines:
+            if not raw_line.strip() or raw_line.lstrip().startswith('#'):
                 continue
 
-            key, value = line_stripped.split(':', 1)
-            key = key.strip()
-            value = value.strip()
+            indent = len(raw_line) - len(raw_line.lstrip(' '))
+            line = raw_line.strip()
 
-            # Detect service definitions (no leading spaces means top-level key)
-            if value == '' and not line.startswith(' '):
-                current_service = key
-                services[current_service] = {"config": {}}
-            elif current_service and key in ['image', 'build', 'ports', 'environment', 'env_file', 'volumes', 'depends_on', 'command', 'entrypoint']:
-                if key not in services[current_service]["config"]:
-                    services[current_service]["config"][key] = []
-                services[current_service]["config"][key].append(value)
+            if line == "services:":
+                in_services = True
+                services_indent = indent
+                current_service = None
+                continue
 
-        return json.dumps({"services": services}, indent=2)
+            if in_services and services_indent is not None and indent <= services_indent:
+                in_services = False
+                current_service = None
+                current_key = None
+
+            if not in_services:
+                continue
+
+            if line.endswith(':') and not line.startswith('- '):
+                key = line[:-1].strip()
+                if current_service is None or indent == (services_indent + 2):
+                    current_service = key
+                    current_service_indent = indent
+                    services[current_service] = {
+                        "config": {
+                            "image": "",
+                            "build": "",
+                            "ports": [],
+                            "environment": [],
+                            "volumes": [],
+                            "depends_on": [],
+                            "command": "",
+                            "entrypoint": "",
+                        }
+                    }
+                    current_key = None
+                    current_key_indent = None
+                    continue
+
+            if not current_service or current_service not in services:
+                continue
+
+            if ':' in line and not line.startswith('- '):
+                key, value = line.split(':', 1)
+                key = key.strip()
+                value = value.strip().strip('"').strip("'")
+
+                if key in ["image", "build", "command", "entrypoint"]:
+                    services[current_service]["config"][key] = value
+                    current_key = None
+                    current_key_indent = None
+                elif key in ["ports", "environment", "volumes", "depends_on"]:
+                    current_key = key
+                    current_key_indent = indent
+                    if value and key == "depends_on":
+                        services[current_service]["config"]["depends_on"].append(value)
+                    elif value and key in ["ports", "environment", "volumes"]:
+                        services[current_service]["config"][key].append(value)
+                elif current_key == "depends_on" and indent > (current_key_indent or 0):
+                    dep_name = key
+                    if dep_name and dep_name not in services[current_service]["config"]["depends_on"]:
+                        services[current_service]["config"]["depends_on"].append(dep_name)
+
+            elif line.startswith('- ') and current_key and current_key_indent is not None and indent > current_key_indent:
+                item = line[2:].strip().strip('"').strip("'")
+                if current_key == "depends_on":
+                    item = item.split(':', 1)[0].strip()
+                    if item and item not in services[current_service]["config"]["depends_on"]:
+                        services[current_service]["config"]["depends_on"].append(item)
+                else:
+                    services[current_service]["config"][current_key].append(item)
+
+        edges = []
+        for src, payload in services.items():
+            for dst in payload.get("config", {}).get("depends_on", []):
+                if dst in services:
+                    edges.append({"service_from": src, "service_to": dst})
+
+        return json.dumps(
+            {
+                "services": services,
+                "service_count": len(services),
+                "service_names": sorted(list(services.keys())),
+                "depends_on_edges": edges,
+            },
+            indent=2,
+        )
 
     @tool
     async def analyze_inter_service_communication() -> str:
@@ -496,68 +574,285 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
         """
         if not getattr(vcs, "clone_succeeded", False):
             return "Communication analysis unavailable"
+        compose_content = await vcs.read_file(repo_url, "docker-compose.yml")
+        if not compose_content:
+            compose_content = await vcs.read_file(repo_url, "docker-compose.yaml")
 
-        patterns = {
-            "http_service_calls": r"http://[a-zA-Z0-9\-_]+:|http://localhost:|requests\.(get|post|put|delete)",
-            "grpc_calls": r"grpc\.|\.stub\(|Channel\(",
-            "kafka": r"KafkaProducer|KafkaConsumer|topic\.publish",
-            "rabbitmq": r"pika\.|amqp:|basic_publish",
-            "aws_sqs": r"send_message|receive_message",
-            "gcp_pubsub": r"publisher\.publish",
-            "redis": r"redis\.Redis|redis_client",
-            "database": r"conn\.|cursor\(|query\(|execute\(",
-        }
+        edges = []
+        services: dict[str, list[str]] = {}
+        current_service = None
+        current_key = None
+        in_services = False
+        services_indent = None
+        current_key_indent = None
 
-        findings = {}
-        loop = asyncio.get_event_loop()
-        for comm_type, regex in patterns.items():
-            results = await loop.run_in_executor(None, vcs.grep_repo, regex)
-            if results:
-                findings[comm_type] = {"count": len(results), "files_sample": results[:3]}
+        for raw_line in (compose_content or "").splitlines():
+            if not raw_line.strip() or raw_line.lstrip().startswith('#'):
+                continue
+            indent = len(raw_line) - len(raw_line.lstrip(' '))
+            line = raw_line.strip()
 
-        return json.dumps(findings, indent=2)
+            if line == "services:":
+                in_services = True
+                services_indent = indent
+                continue
+
+            if in_services and services_indent is not None and indent <= services_indent:
+                in_services = False
+                current_service = None
+                current_key = None
+
+            if not in_services:
+                continue
+
+            if line.endswith(':') and not line.startswith('- ') and indent == services_indent + 2:
+                current_service = line[:-1].strip()
+                services[current_service] = []
+                current_key = None
+                current_key_indent = None
+                continue
+
+            if not current_service:
+                continue
+
+            if line.startswith("depends_on:"):
+                current_key = "depends_on"
+                current_key_indent = indent
+                continue
+
+            if current_key == "depends_on" and current_key_indent is not None and indent > current_key_indent:
+                dep = ""
+                if line.startswith('- '):
+                    dep = line[2:].strip().split(':', 1)[0].strip()
+                elif line.endswith(':'):
+                    dep = line[:-1].strip()
+                if dep and dep not in services[current_service]:
+                    services[current_service].append(dep)
+
+        def _service_role(name: str) -> str:
+            lowered = name.lower()
+            role_keywords = {
+                "queue": ["kafka", "rabbit", "rmq", "sqs", "sns", "pubsub", "nats", "queue", "broker", "stream"],
+                "cache": ["redis", "valkey", "memcache", "cache"],
+                "database": ["postgres", "mysql", "maria", "mongo", "cassandra", "dynamo", "sqlite", "sql", "db"],
+                "observability": ["otel", "collector", "jaeger", "grafana", "prometheus", "loki", "tempo"],
+                "search": ["search", "opensearch", "elasticsearch"],
+                "frontend": ["frontend", "web", "ui", "proxy", "gateway", "ingress", "edge"],
+                "worker": ["worker", "consumer", "processor", "job", "cron", "scheduler", "batch"],
+                "auth": ["auth", "identity", "sso", "oauth", "oidc", "login"],
+                "api": ["api", "service", "backend", "server"],
+            }
+            for role, keywords in role_keywords.items():
+                if any(keyword in lowered for keyword in keywords):
+                    return role
+            return "unknown"
+
+        def _edge_profile(service_from: str, service_to: str) -> dict[str, Any]:
+            src = service_from.lower()
+            dst = service_to.lower()
+            src_role = _service_role(service_from)
+            dst_role = _service_role(service_to)
+
+            if dst_role == "queue":
+                if any(keyword in dst for keyword in ["rabbit", "rmq"]):
+                    protocol = "amqp"
+                elif any(keyword in dst for keyword in ["kafka"]):
+                    protocol = "kafka"
+                elif any(keyword in dst for keyword in ["nats"]):
+                    protocol = "nats"
+                elif any(keyword in dst for keyword in ["sqs", "sns", "pubsub"]):
+                    protocol = "http"
+                else:
+                    protocol = "queue"
+                return {
+                    "protocol": protocol,
+                    "communication_pattern": "async_queue",
+                    "frequency_per_sec": 5.0 if src_role != "worker" else 20.0,
+                    "data_size_kb": 5.0,
+                    "is_critical": True,
+                    "avg_latency_ms": 50.0,
+                    "p99_latency_ms": 150.0,
+                    "request_size_kb": 2.0,
+                    "response_size_kb": 2.0,
+                }
+
+            if dst_role == "cache":
+                protocol = "memcached" if "memcache" in dst else "redis"
+                return {
+                    "protocol": protocol,
+                    "communication_pattern": "cache",
+                    "frequency_per_sec": 10.0,
+                    "data_size_kb": 2.0,
+                    "is_critical": True,
+                    "avg_latency_ms": 10.0,
+                    "p99_latency_ms": 30.0,
+                    "request_size_kb": 1.0,
+                    "response_size_kb": 1.0,
+                }
+
+            if dst_role == "database":
+                if any(keyword in dst for keyword in ["mongo"]):
+                    protocol = "mongodb"
+                elif any(keyword in dst for keyword in ["cassandra"]):
+                    protocol = "cql"
+                elif any(keyword in dst for keyword in ["dynamo"]):
+                    protocol = "aws-api"
+                else:
+                    protocol = "sql"
+                return {
+                    "protocol": protocol,
+                    "communication_pattern": "sync_db",
+                    "frequency_per_sec": 8.0 if src_role != "worker" else 4.0,
+                    "data_size_kb": 5.0,
+                    "is_critical": True,
+                    "avg_latency_ms": 30.0,
+                    "p99_latency_ms": 120.0,
+                    "request_size_kb": 2.0,
+                    "response_size_kb": 2.0,
+                }
+
+            if dst_role == "observability":
+                protocol = "grpc" if any(keyword in dst for keyword in ["collector", "jaeger", "tempo"]) else "http"
+                pattern = "rpc" if protocol == "grpc" else "sync_http"
+                return {
+                    "protocol": protocol,
+                    "communication_pattern": pattern,
+                    "frequency_per_sec": 20.0,
+                    "data_size_kb": 4.0,
+                    "is_critical": True,
+                    "avg_latency_ms": 20.0 if protocol == "grpc" else 35.0,
+                    "p99_latency_ms": 60.0 if protocol == "grpc" else 100.0,
+                    "request_size_kb": 1.0,
+                    "response_size_kb": 2.0,
+                }
+
+            if dst_role == "search":
+                return {
+                    "protocol": "http",
+                    "communication_pattern": "sync_query",
+                    "frequency_per_sec": 3.0,
+                    "data_size_kb": 5.0,
+                    "is_critical": True,
+                    "avg_latency_ms": 45.0,
+                    "p99_latency_ms": 120.0,
+                    "request_size_kb": 2.0,
+                    "response_size_kb": 3.0,
+                }
+
+            if src_role in {"frontend", "api", "auth"} or dst_role in {"api", "auth"}:
+                return {
+                    "protocol": "http",
+                    "communication_pattern": "sync_http",
+                    "frequency_per_sec": 5.0,
+                    "data_size_kb": 5.0,
+                    "is_critical": True,
+                    "avg_latency_ms": 40.0,
+                    "p99_latency_ms": 120.0,
+                    "request_size_kb": 2.0,
+                    "response_size_kb": 3.0,
+                }
+
+            if src_role == "worker" or dst_role == "worker":
+                return {
+                    "protocol": "http",
+                    "communication_pattern": "async_event" if "event" in dst or "topic" in dst else "sync_http",
+                    "frequency_per_sec": 2.0,
+                    "data_size_kb": 4.0,
+                    "is_critical": False,
+                    "avg_latency_ms": 60.0,
+                    "p99_latency_ms": 180.0,
+                    "request_size_kb": 2.0,
+                    "response_size_kb": 2.0,
+                }
+
+            if any(keyword in dst for keyword in ["grpc", "rpc", "service"]):
+                return {
+                    "protocol": "grpc",
+                    "communication_pattern": "rpc",
+                    "frequency_per_sec": 4.0,
+                    "data_size_kb": 4.0,
+                    "is_critical": True,
+                    "avg_latency_ms": 20.0,
+                    "p99_latency_ms": 70.0,
+                    "request_size_kb": 1.0,
+                    "response_size_kb": 2.0,
+                }
+
+            return {
+                "protocol": "http",
+                "communication_pattern": "sync_http",
+                "frequency_per_sec": 1.0,
+                "data_size_kb": 5.0,
+                "is_critical": False,
+                "avg_latency_ms": 50.0,
+                "p99_latency_ms": 150.0,
+                "request_size_kb": 2.0,
+                "response_size_kb": 2.0,
+            }
+
+        for service_from, deps in services.items():
+            for service_to in deps:
+                edge = _edge_profile(service_from, service_to)
+
+                edges.append(
+                    {
+                        "service_from": service_from,
+                        "service_to": service_to,
+                        **edge,
+                    }
+                )
+
+        return json.dumps({"services_edges": edges, "edge_count": len(edges)}, indent=2)
 
     @tool
     async def extract_external_services() -> str:
         """
         Identify external service dependencies: databases, caches, message queues, APIs.
         """
-        external_services = {
-            "databases": [],
-            "caches": [],
-            "queues": [],
-            "monitoring": [],
-            "tracing": [],
-        }
+        compose_content = await vcs.read_file(repo_url, "docker-compose.yml")
+        if not compose_content:
+            compose_content = await vcs.read_file(repo_url, "docker-compose.yaml")
 
-        try:
-            compose_content = await vcs.read_file(repo_url, "docker-compose.yml")
-            if not compose_content:
-                compose_content = await vcs.read_file(repo_url, "docker-compose.yaml")
+        service_names = []
+        in_services = False
+        services_indent = None
+        for raw_line in (compose_content or "").splitlines():
+            if not raw_line.strip() or raw_line.lstrip().startswith('#'):
+                continue
+            indent = len(raw_line) - len(raw_line.lstrip(' '))
+            line = raw_line.strip()
+            if line == "services:":
+                in_services = True
+                services_indent = indent
+                continue
+            if in_services and services_indent is not None and indent <= services_indent:
+                in_services = False
+            if in_services and indent == services_indent + 2 and line.endswith(':') and not line.startswith('- '):
+                service_names.append(line[:-1].strip())
 
-            for line in compose_content.split('\n'):
-                line_lower = line.lower()
+        external_services = []
+        seen = set()
 
-                if 'postgres' in line_lower:
-                    external_services["databases"].append({"type": "postgres", "source": "docker-compose"})
-                elif 'mysql' in line_lower:
-                    external_services["databases"].append({"type": "mysql", "source": "docker-compose"})
-                elif 'mongodb' in line_lower:
-                    external_services["databases"].append({"type": "mongodb", "source": "docker-compose"})
-                elif 'redis' in line_lower:
-                    external_services["caches"].append({"type": "redis", "source": "docker-compose"})
-                elif 'rabbit' in line_lower:
-                    external_services["queues"].append({"type": "rabbitmq", "source": "docker-compose"})
-                elif 'kafka' in line_lower:
-                    external_services["queues"].append({"type": "kafka", "source": "docker-compose"})
-                elif 'prometheus' in line_lower:
-                    external_services["monitoring"].append({"type": "prometheus", "source": "docker-compose"})
-                elif 'jaeger' in line_lower:
-                    external_services["tracing"].append({"type": "jaeger", "source": "docker-compose"})
-        except:
-            pass
+        rules = [
+            ("database", ["postgres", "mysql", "mariadb", "mongodb", "mongo"]),
+            ("cache", ["redis", "valkey", "memcache", "memcached"]),
+            ("queue", ["kafka", "rabbit", "sqs", "pubsub"]),
+            ("monitoring", ["prometheus", "grafana"]),
+            ("tracing", ["jaeger", "zipkin"]),
+            ("search", ["opensearch", "elasticsearch"]),
+        ]
 
-        return json.dumps(external_services, indent=2)
+        for svc in service_names:
+            low = svc.lower()
+            for svc_type, tokens in rules:
+                if any(token in low for token in tokens):
+                    key = f"{svc_type}:{svc}"
+                    if key not in seen:
+                        external_services.append({"type": svc_type, "name": svc, "version": ""})
+                        seen.add(key)
+                    break
+
+        return json.dumps({"external_services": external_services}, indent=2)
 
     @tool
     async def extract_dockerfile_details() -> str:
