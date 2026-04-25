@@ -23,6 +23,8 @@ class Settings(BaseSettings):
     MYSQL_USER: str = "root"
     MYSQL_PASSWORD: Optional[str] = None
     MYSQL_DATABASE: str = "nephelix"
+    # Optional full SQLAlchemy URL override (e.g. Postgres)
+    DATABASE_URL: Optional[str] = None
     NVIDIA_API_KEY: Optional[str] = None
 
     class Config:

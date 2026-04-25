@@ -1,21 +1,36 @@
+import os
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker, declarative_base
 from backend.shared.config import settings
 
-DATABASE_URL = (
-    f"mysql+pymysql://{settings.MYSQL_USER}:"
-    f"{settings.MYSQL_PASSWORD}@{settings.MYSQL_HOST}:"
-    f"{settings.MYSQL_PORT}/{settings.MYSQL_DATABASE}"
-)
-# Create SQLAlchemy engine
-engine = create_engine(
-    DATABASE_URL,
-    echo=False,  # Set to True for SQL debugging
-    pool_pre_ping=True,  # Verify connections before using
-    pool_recycle=3600,  # Recycle connections after 1 hour
-)
-# Create session factory
+
+def _resolve_database_url() -> str:
+    return (
+        settings.DATABASE_URL
+        or os.getenv("DATABASE_URL")
+        or (
+            f"mysql+pymysql://{settings.MYSQL_USER}:"
+            f"{settings.MYSQL_PASSWORD}@{settings.MYSQL_HOST}:"
+            f"{settings.MYSQL_PORT}/{settings.MYSQL_DATABASE}"
+        )
+    )
+
+
+def _make_engine(url: str):
+    return create_engine(url, echo=False, pool_pre_ping=True, pool_recycle=3600)
+
+
+DATABASE_URL = _resolve_database_url()
+engine = _make_engine(DATABASE_URL)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+
+def configure_database_url(url: str) -> None:
+    """Re-wire the engine and session factory at runtime (called after Key Vault load)."""
+    global DATABASE_URL, engine, SessionLocal
+    DATABASE_URL = url
+    engine = _make_engine(url)
+    SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 # Declarative base for ORM models
 Base = declarative_base()
 
@@ -30,3 +45,10 @@ def get_db():
 def init_db():
     """Initialize database by creating all tables."""
     Base.metadata.create_all(bind=engine)
+    # Credential management models live in a separate declarative base
+    try:
+        from backend.api.models.user import Base as CredentialBase
+        CredentialBase.metadata.create_all(bind=engine)
+    except Exception:
+        # Don't fail app startup if credential models aren't importable in some contexts
+        pass

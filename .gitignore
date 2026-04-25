@@ -1,5 +1,6 @@
 env/
 .env
+.env.credentials
 vector_db/
 *.png
 __pycache__/
