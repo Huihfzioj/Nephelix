@@ -45,10 +45,10 @@ def get_db():
 def init_db():
     """Initialize database by creating all tables."""
     Base.metadata.create_all(bind=engine)
-    # Credential management models live in a separate declarative base
+    # Models that share the user.py declarative base (users, orgs, cloud_accounts, etc.)
     try:
-        from backend.api.models.user import Base as CredentialBase
-        CredentialBase.metadata.create_all(bind=engine)
+        import backend.api.models.cloud  # registers CloudAccount with the base
+        from backend.api.models.user import Base as AppBase
+        AppBase.metadata.create_all(bind=engine)
     except Exception:
-        # Don't fail app startup if credential models aren't importable in some contexts
         pass
