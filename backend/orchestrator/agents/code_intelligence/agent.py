@@ -321,6 +321,57 @@ class CodeIntelligenceAgent(BaseAgent):
                 if files:
                     out[name] = files
 
+            # --- Batch-extract EXPOSE + HEALTHCHECK from full Dockerfiles --------
+            # Reads entire Dockerfile but outputs only the two directive lines, so
+            # total output is ~50 chars × N services — well under PTY buffer.
+            _expose_script = "\n".join([
+                "import json",
+                f"paths={repr(df_paths)}",
+                "result={}",
+                "for name,path in paths.items():",
+                "    try:",
+                "        content=open('/repo/'+path).read()",
+                "        ports=[]",
+                "        hc=''",
+                "        for line in content.splitlines():",
+                "            u=line.strip().upper()",
+                "            if u.startswith('EXPOSE '):",
+                "                for tok in line.strip()[7:].split():",
+                "                    p=tok.split('/')[0]",
+                "                    if p.isdigit(): ports.append(int(p))",
+                "            elif u.startswith('HEALTHCHECK ') and not hc:",
+                "                hc=line.strip()",
+                "        if ports or hc: result[name]={'ports':ports,'hc':hc}",
+                "    except: pass",
+                "print(json.dumps(result))",
+            ])
+            _expose_b64 = base64.b64encode(_expose_script.encode()).decode()
+            _expose_expr = f"exec(__import__('base64').b64decode(b'{_expose_b64}').decode())"
+
+            expose_result = await loop.run_in_executor(
+                None, lambda: vcs.exec(["python3", "-c", _expose_expr], timeout=30)
+            )
+            expose_data: dict[str, dict] = {}
+            try:
+                raw_out = _clean_pty(expose_result.stdout or "")
+                json_start = raw_out.find("{")
+                if json_start != -1:
+                    expose_data = json.loads(raw_out[json_start:])
+                logger.info(
+                    "[code_intelligence] expose batch: %d services with EXPOSE/HEALTHCHECK",
+                    len(expose_data),
+                )
+            except Exception as exc:
+                logger.warning("[code_intelligence] expose batch parse failed: %s", exc)
+
+            # Merge expose data into out entries
+            for name, edata in expose_data.items():
+                entry = out.setdefault(name, {})
+                if edata.get("ports"):
+                    entry["expose_ports"] = edata["ports"]
+                if edata.get("hc"):
+                    entry["healthcheck_line"] = edata["hc"]
+
         else:
             # ── Fallback: GitHub Contents API with bounded concurrency ---------
             sem = asyncio.Semaphore(5)
@@ -381,11 +432,15 @@ class CodeIntelligenceAgent(BaseAgent):
             "golang":                      "Go",
             "python":                      "Python",
             "node":                        "JavaScript",
+            "oven/bun":                    "JavaScript",   # Bun — JS/TS, upgraded later by tsconfig check
+            "denoland/deno":               "TypeScript",
             "eclipse-temurin":             "Java",
             "openjdk":                     "Java",
             "amazoncorretto":              "Java",
             "gcr.io/distroless/java":      "Java",
-            "gradle":                      "Kotlin",   # Gradle builder → JVM, usually Kotlin
+            "bellsoft/liberica":           "Java",
+            "azul/zulu":                   "Java",
+            "gradle":                      "Java",         # Gradle builds Java AND Kotlin; manifest pins Kotlin
             "maven":                       "Java",
             "mcr.microsoft.com/dotnet":    "C#",
             "dotnet/aspnet":               "C#",
@@ -400,62 +455,116 @@ class CodeIntelligenceAgent(BaseAgent):
             "swift":                       "Swift",
             "gcc":                         "C++",
             "clang":                       "C++",
+            "scala":                       "Scala",
+            "pytorch/pytorch":             "Python",
+            "tensorflow/tensorflow":       "Python",
+            "jupyter/":                    "Python",
         }
-        # Images with no user source code — language stays empty
+        # Images whose containers ARE the service — no user source code compiled on top.
+        # When FROM matches one of these prefixes, language stays "" (infra node).
         _INFRA_PREFIXES = (
-            "nginx:", "nginx@", "envoyproxy/", "ghcr.io/open-feature/",
+            # Proxies / API gateways
+            "nginx:", "nginx@", "envoyproxy/", "traefik:", "traefik@",
+            "haproxy:", "haproxy@",
+            # Observability
+            "jaegertracing/", "prom/", "grafana/", "openzipkin/",
+            "otel/", "ghcr.io/open-telemetry/",
+            # Feature flags / experimentation
+            "ghcr.io/open-feature/",
+            # Relational databases
+            "postgres:", "postgres@", "mysql:", "mysql@", "mariadb:",
+            "bitnami/postgresql", "bitnami/mysql", "bitnami/mariadb",
+            # NoSQL databases
+            "mongo:", "mongo@", "cassandra:", "couchdb:", "neo4j:",
+            "bitnami/mongodb", "bitnami/cassandra",
+            "cockroachdb/", "ghcr.io/cockroachdb/",
+            # Caches
+            "redis:", "redis@", "memcached:", "valkey/", "bitnami/redis",
+            # Search
+            "opensearchproject/", "elasticsearch:", "docker.elastic.co/",
+            "kibana:", "logstash:", "bitnami/elasticsearch",
+            # Message queues / brokers
             "bitnami/kafka", "confluentinc/", "apache/kafka",
-            "opensearchproject/", "grafana/", "prom/", "jaegertracing/",
-            "valkey/", "redis:", "redis@",
+            "rabbitmq:", "rabbitmq@", "nats:", "nats@",
+            "bitnami/rabbitmq", "bitnami/nats",
+            # Object storage
+            "minio/", "bitnami/minio",
+            # Secrets / service discovery
+            "vault:", "hashicorp/vault", "consul:", "hashicorp/consul",
+            # Time-series / metrics stores
+            "influxdb:", "telegraf:", "victoriametrics/",
+            # Generic bitnami infra catchall (bitnami only packages infra)
+            "bitnami/zookeeper", "bitnami/etcd",
         )
 
         _MANIFEST_FRAMEWORKS: dict[str, dict[str, str]] = {
             "requirements.txt": {
-                "fastapi":   "FastAPI",  "flask":     "Flask",
-                "django":    "Django",   "tornado":   "Tornado",
-                "locust":    "Locust",   "mkdocs":    "MkDocs",
-                "starlette": "Starlette",
+                "fastapi":   "FastAPI",   "flask":     "Flask",
+                "django":    "Django",    "tornado":   "Tornado",
+                "starlette": "Starlette", "aiohttp":   "aiohttp",
+                "sanic":     "Sanic",     "falcon":    "Falcon",
+                "pyramid":   "Pyramid",   "bottle":    "Bottle",
+                "locust":    "Locust",    "mkdocs":    "MkDocs",
+                "grpc":      "gRPC",      "celery":    "Celery",
             },
             "pyproject.toml": {
-                "fastapi":   "FastAPI",  "flask":     "Flask",
-                "django":    "Django",   "locust":    "Locust",
+                "fastapi":   "FastAPI",   "flask":     "Flask",
+                "django":    "Django",    "aiohttp":   "aiohttp",
+                "sanic":     "Sanic",     "starlette": "Starlette",
+                "locust":    "Locust",    "celery":    "Celery",
             },
             "package.json": {
-                "@nestjs/core": "NestJS",   "express":  "Express",
-                "\"next\"":     "Next.js",  "fastify":  "Fastify",
-                "koa":          "Koa",
+                "@nestjs/core":    "NestJS",   "express":       "Express",
+                "\"next\"":        "Next.js",  "fastify":       "Fastify",
+                "koa":             "Koa",      "@hapi/hapi":    "Hapi",
+                "hono":            "Hono",     "moleculer":     "Moleculer",
+                "\"react\"":       "React",    "\"vue\"":       "Vue",
+                "@angular/core":   "Angular",  "svelte":        "Svelte",
+                "nuxt":            "Nuxt",     "\"remix\"":     "Remix",
+                "@trpc/server":    "tRPC",     "graphql":       "GraphQL",
             },
             "go.mod": {
-                "gin-gonic/gin":   "Gin",   "labstack/echo": "Echo",
-                "gofiber/fiber":   "Fiber", "go-chi/chi":    "Chi",
+                "gin-gonic/gin":    "Gin",    "labstack/echo":   "Echo",
+                "gofiber/fiber":    "Fiber",  "go-chi/chi":      "Chi",
+                "gorilla/mux":      "Gorilla","beego/beego":      "Beego",
+                "google.golang.org/grpc": "gRPC",
             },
             "Cargo.toml": {
                 "actix-web": "Actix-Web", "rocket":  "Rocket",
                 "axum":      "Axum",      "warp":    "Warp",
-                "tonic":     "Tonic",
+                "tonic":     "Tonic",     "poem":    "Poem",
+                "salvo":     "Salvo",     "ntex":    "ntex",
             },
             "pom.xml": {
-                "spring-boot": "Spring Boot", "quarkus": "Quarkus",
-                "micronaut":   "Micronaut",
+                "spring-boot": "Spring Boot", "quarkus":   "Quarkus",
+                "micronaut":   "Micronaut",   "vertx":     "Vert.x",
+                "jakarta":     "Jakarta EE",
             },
             "build.gradle": {
                 "org.springframework.boot": "Spring Boot",
                 "spring-boot":              "Spring Boot",
                 "quarkus":                  "Quarkus",
+                "micronaut":                "Micronaut",
             },
             "build.gradle.kts": {
                 "org.springframework.boot": "Spring Boot",
                 "spring-boot":              "Spring Boot",
                 "quarkus":                  "Quarkus",
+                "micronaut":                "Micronaut",
             },
             "Gemfile": {
                 "rails":   "Rails",   "sinatra": "Sinatra",
+                "hanami":  "Hanami",  "grape":   "Grape",
+                "roda":    "Roda",
             },
             "composer.json": {
-                "laravel/framework": "Laravel", "symfony/": "Symfony",
+                "laravel/framework":   "Laravel",  "symfony/":       "Symfony",
+                "slim/slim":           "Slim",     "cakephp/cakephp":"CakePHP",
+                "yiisoft/yii2":        "Yii",      "codeigniter4/":  "CodeIgniter",
             },
             "mix.exs": {
-                "phoenix":  "Phoenix", "plug":     "Plug",
+                "phoenix":  "Phoenix", "plug":      "Plug",
+                "broadway": "Broadway","absinthe":  "Absinthe",
             },
         }
 
@@ -475,16 +584,20 @@ class CodeIntelligenceAgent(BaseAgent):
         result: dict[str, dict] = {}
 
         for name, files in service_files.items():
-            dockerfile = files.get("dockerfile", "")
-            manifest   = files.get("manifest", "")
-            mf_file    = files.get("manifest_file", "")
+            dockerfile       = files.get("dockerfile", "")
+            manifest         = files.get("manifest", "")
+            mf_file          = files.get("manifest_file", "")
+            # Pre-extracted by the EXPOSE batch — full-file grep, no char limit.
+            # Takes precedence over Dockerfile text parse (which may be truncated).
+            pre_expose_ports: list[int] = files.get("expose_ports", [])
+            healthcheck_line: str       = files.get("healthcheck_line", "")
 
             language        = ""
             framework       = ""
             entry_point     = ""
             start_command   = ""
             build_command   = ""
-            exposed_ports: list[int] = []
+            exposed_ports: list[int] = list(pre_expose_ports)  # start from grep results
             runtime_version = ""
 
             # ── Parse Dockerfile ─────────────────────────────────────────────
@@ -523,7 +636,9 @@ class CodeIntelligenceAgent(BaseAgent):
                                     runtime_version = tag
                             break
 
-                elif upper.startswith("EXPOSE "):
+                elif upper.startswith("EXPOSE ") and not pre_expose_ports:
+                    # Only parse from truncated Dockerfile text when the full-file
+                    # grep batch didn't already supply authoritative port data.
                     for tok in line[7:].split():
                         port_str = tok.split("/")[0]
                         if port_str.isdigit():
@@ -533,10 +648,27 @@ class CodeIntelligenceAgent(BaseAgent):
 
                 elif upper.startswith("RUN ") and not build_command:
                     cmd = line[4:].strip()
-                    if any(kw in cmd for kw in [
-                        "install", "build", "compile", "gradle",
-                        "mvn", "go build", "cargo build", "mix deps",
-                    ]):
+                    # Skip OS-level package manager commands — not the app build
+                    _os_install = cmd.startswith((
+                        "apt-get", "apt ", "apk ", "yum ", "dnf ",
+                        "zypper ", "pacman ", "brew ", "choco ",
+                    ))
+                    _app_build = any(kw in cmd for kw in [
+                        "npm run", "npm install", "npm ci",
+                        "yarn install", "yarn build", "yarn ci",
+                        "pnpm install", "pnpm build",
+                        "pip install -r", "pip install --",
+                        "poetry install", "pipenv install",
+                        "go build", "go install",
+                        "cargo build", "cargo install",
+                        "mvn", "gradlew", "gradle ",
+                        "dotnet build", "dotnet publish", "dotnet restore",
+                        "mix deps", "mix compile", "mix release",
+                        "bundle install", "bundle exec",
+                        "composer install", "composer update",
+                        "cmake", "make ", "gcc ", "g++ ", "clang ",
+                    ])
+                    if not _os_install and _app_build:
                         build_command = cmd[:250]
 
                 elif upper.startswith("ENTRYPOINT "):
@@ -568,14 +700,25 @@ class CodeIntelligenceAgent(BaseAgent):
                     if keyword.lower() in manifest.lower():
                         framework = fw_name
                         break
-                # manifest file type can pin the language even when FROM was ARG-based
+                # manifest file type pins language — also corrects FROM-line heuristics.
+                # build.gradle.kts is definitive proof of Kotlin even if FROM was gradle:*
+                # (which we map to Java by default since Gradle serves both JVM languages).
                 _MF_LANG: dict[str, str] = {
-                    "mix.exs": "Elixir", "Gemfile": "Ruby", "Cargo.toml": "Rust",
-                    "go.mod": "Go", "composer.json": "PHP",
-                    "build.gradle": "Java", "build.gradle.kts": "Kotlin",
+                    "mix.exs":          "Elixir",
+                    "Gemfile":          "Ruby",
+                    "Cargo.toml":       "Rust",
+                    "go.mod":           "Go",
+                    "composer.json":    "PHP",
+                    "build.gradle":     "Java",
+                    "build.gradle.kts": "Kotlin",
                 }
-                if not language and mf_file in _MF_LANG:
-                    language = _MF_LANG[mf_file]
+                if mf_file in _MF_LANG:
+                    _mf_lang = _MF_LANG[mf_file]
+                    if not language:
+                        language = _mf_lang
+                    elif mf_file == "build.gradle.kts" and language == "Java":
+                        # gradle:* FROM mapped to Java; .kts manifest overrides to Kotlin
+                        language = "Kotlin"
                 # .csproj files → C#
                 if not language and mf_file.endswith(".csproj"):
                     language = "C#"
@@ -666,16 +809,31 @@ class CodeIntelligenceAgent(BaseAgent):
                             if _ln.startswith('[') and _in_deps:
                                 _in_deps = False; continue
                             if _in_deps and '=' in _ln and not _ln.startswith('#'):
-                                _n, _v = _ln.split('=', 1)
+                                _n, _v_raw = _ln.split('=', 1)
                                 _n = _n.strip()
-                                _v = _v.strip().strip('"').strip("'").split('.')[0]
+                                _v_raw = _v_raw.strip()
+                                # Handle dict syntax: { version = "1.0", features = [...] }
+                                if _v_raw.startswith('{'):
+                                    _vm = re.search(r'version\s*=\s*"([^"]+)"', _v_raw)
+                                    _v = _vm.group(1) if _vm else ""
+                                else:
+                                    _v = _v_raw.strip('"').strip("'").split(' ')[0]
                                 if re.match(r'^[A-Za-z0-9_-]+$', _n):
                                     deps[_n] = _v
                     elif mf_file == "pom.xml":
-                        _arts = re.findall(r'<artifactId>([^<]+)</artifactId>', manifest)
-                        _vers = re.findall(r'<version>([^<]+)</version>', manifest)
-                        for _i, _art in enumerate(_arts[:30]):
-                            deps[_art] = _vers[_i] if _i < len(_vers) else ""
+                        # Extract deps from within <dependency> blocks only —
+                        # pairing by index is wrong because <version> also appears
+                        # in <parent>, <project>, <plugin> elements.
+                        for _dep_block in re.finditer(
+                            r'<dependency>(.*?)</dependency>', manifest, re.DOTALL
+                        ):
+                            _blk = _dep_block.group(1)
+                            _art_m = re.search(r'<artifactId>([^<]+)</artifactId>', _blk)
+                            _ver_m = re.search(r'<version>([^<]+)</version>', _blk)
+                            if _art_m:
+                                deps[_art_m.group(1).strip()] = (
+                                    _ver_m.group(1).strip() if _ver_m else ""
+                                )
                     elif mf_file in ("build.gradle", "build.gradle.kts"):
                         # Groovy/Kotlin DSL: implementation("group:artifact:version") or
                         # implementation 'group:artifact:version'
@@ -706,16 +864,17 @@ class CodeIntelligenceAgent(BaseAgent):
 
             if language or exposed_ports or entry_point:
                 result[name] = {
-                    "language":        language,
-                    "framework":       framework,
-                    "path":            path,
-                    "entry_point":     entry_point,
-                    "start_command":   start_command,
-                    "build_command":   build_command,
+                    "language":         language,
+                    "framework":        framework,
+                    "path":             path,
+                    "entry_point":      entry_point,
+                    "start_command":    start_command,
+                    "build_command":    build_command,
                     "build_output_dir": build_output_dir,
-                    "exposed_ports":   exposed_ports,
-                    "runtime_version": runtime_version,
-                    "dependencies":    deps,
+                    "exposed_ports":    exposed_ports,
+                    "runtime_version":  runtime_version,
+                    "dependencies":     deps,
+                    "healthcheck_line": healthcheck_line,
                 }
 
         return result
@@ -2002,11 +2161,16 @@ class CodeIntelligenceAgent(BaseAgent):
             "c#", "ruby", "php", "rust", "elixir", "erlang", "swift",
             "c++", "scala", "haskell", "perl", "r", "dart", "lua",
         }
+        # Languages whose versions must contain a '.' (e.g. Kotlin 2.1, not JVM target '8' or '11').
+        # Node-style single-number versions (22, 24) are valid for JS/TS, so those are exempted.
+        _DOTTED_VERSION_LANGS = {"kotlin", "elixir", "erlang", "rust", "php", "ruby", "swift",
+                                 "haskell", "scala", "perl", "dart", "lua", "c++", "c#"}
         runtime_versions = {
             k: v for k, v in report.runtime_versions.items()
             if k.lower() in _VALID_LANG_RV
             and v and str(v).lower() not in ("none", "unknown", "")
             and str(v)[0].isdigit()  # version tags always start with a digit
+            and (k.lower() not in _DOTTED_VERSION_LANGS or "." in str(v))
         }
 
         # ── 7b. Deduplicate languages (preserve order, case-insensitive) ───────
@@ -2141,10 +2305,15 @@ class CodeIntelligenceAgent(BaseAgent):
             if _e.service_from in _out_deg:
                 _out_deg[_e.service_from] += 1
 
-        _MEM_KW  = {"redis", "valkey", "memcache", "cache", "db", "database"}
-        _IO_KW   = {"kafka", "queue", "broker", "stream", "otel", "collector",
-                    "jaeger", "prometheus", "grafana", "opensearch", "elasticsearch"}
-        _CPU_KW  = {"load", "generator", "locust", "fraud", "llm", "recommendation"}
+        _MEM_KW  = {"redis", "valkey", "memcach", "cache", "session", "store", "-db",
+                    "database", "postgres", "mysql", "mongo", "sqlite"}
+        _IO_KW   = {"kafka", "queue", "broker", "stream", "collect", "export",
+                    "monitor", "trace", "search", "elastic", "metric", "log",
+                    "sink", "forwarder", "relay", "proxy", "gateway"}
+        # Generic compute-heavy patterns — avoids repo-specific names like "locust","fraud"
+        _CPU_KW  = {"worker", "processor", "compute", "inference", "llm", "ml",
+                    "ai", "crunch", "compress", "encrypt", "render", "transform",
+                    "batch", "job", "task", "pipeline"}
         _LANG_IO = {"Python", "JavaScript", "TypeScript", "Ruby", "PHP", "Elixir"}
         _LANG_CPU = {"Go", "Rust", "C++", "Java", "Kotlin", "C#"}
 
@@ -2206,7 +2375,177 @@ class CodeIntelligenceAgent(BaseAgent):
                 notes = "",
             ))
 
-        # ── 10. Detect API gateway type and enable HPA deterministically ─────────
+        # ── 10. Backfill exposed_ports with language defaults ────────────────────
+        # When the grep batch found no EXPOSE and Dockerfile parse missed it,
+        # fall back to canonical port conventions so K8s Services have valid ports.
+        _DEFAULT_PORT: dict[str, int] = {
+            "Go": 8080, "Python": 8080, "TypeScript": 3000, "JavaScript": 3000,
+            "Java": 8080, "Kotlin": 8080, "C#": 8080, "Rust": 8080,
+            "PHP": 80, "Ruby": 3000, "Elixir": 4000,
+        }
+        _backfilled_svcs: list[ServiceInfo] = []
+        for _svc in new_services:
+            if not _svc.exposed_ports and _svc.language in _DEFAULT_PORT:
+                _svc = _svc.model_copy(
+                    update={"exposed_ports": [_DEFAULT_PORT[_svc.language]]}
+                )
+            _backfilled_svcs.append(_svc)
+        new_services = _backfilled_svcs
+
+        # Re-aggregate top-level exposed_ports after port backfill
+        _seen_p2: set[int] = set()
+        _all_p2: list[int] = []
+        for _svc in new_services:
+            for _p in (_svc.exposed_ports or []):
+                if _p not in _seen_p2:
+                    _seen_p2.add(_p)
+                    _all_p2.append(_p)
+        if _all_p2:
+            exposed_ports = sorted(_all_p2)
+
+        # ── 11. Generate storage_specs from external services ─────────────────────
+        # Stateful services (DB, cache, queue, search) need PVCs.  Derive specs
+        # from the external_services list rather than relying on LLM output.
+        from backend.shared.schemas.pipeline_state import StorageSpec, IngressRoute, NodeAffinitySpec
+
+        existing_storage_names = {s.service_name for s in report.storage_specs}
+        storage_specs: list[StorageSpec] = list(report.storage_specs)
+
+        _EXT_STORAGE: dict = {
+            # type → (mount_path, size, storage_class, access_mode)
+            "database":  ("/var/lib/data",                  "20Gi", "premium",  "ReadWriteOnce"),
+            "cache":     ("/data",                           "5Gi",  "standard", "ReadWriteOnce"),
+            "queue":     ("/var/lib/data",                   "20Gi", "standard", "ReadWriteOnce"),
+            "search":    ("/usr/share/data",                 "30Gi", "standard", "ReadWriteOnce"),
+            "monitoring":("/prometheus",                     "10Gi", "standard", "ReadWriteOnce"),
+            "tracing":   ("/badger",                         "10Gi", "standard", "ReadWriteOnce"),
+            "storage":   ("/data",                           "50Gi", "standard", "ReadWriteMany"),
+        }
+        for _ext in ext_svcs:
+            if _ext.name in existing_storage_names:
+                continue
+            _stype = str(_ext.type.value if hasattr(_ext.type, "value") else _ext.type).lower()
+            if _stype in _EXT_STORAGE:
+                _mp, _sz, _sc, _am = _EXT_STORAGE[_stype]
+                storage_specs.append(StorageSpec(
+                    service_name=_ext.name,
+                    mount_path=_mp,
+                    size=_sz,
+                    storage_class=_sc,
+                    access_mode=_am,
+                    retention_on_delete=(_stype == "database"),
+                ))
+                existing_storage_names.add(_ext.name)
+
+        logger.info(
+            "[code_intelligence] storage_specs: %d entries (%d from external services)",
+            len(storage_specs),
+            len(storage_specs) - len(report.storage_specs),
+        )
+
+        # ── 12. Generate ingress_routes from gateway edges ────────────────────────
+        # Any service directly reachable from the proxy/gateway becomes a route.
+        ingress_routes: list[IngressRoute] = list(report.ingress_routes)
+        existing_route_svcs = {r.service_name for r in ingress_routes}
+
+        _proxy_names = {
+            _s.name for _s in new_services
+            if any(_h in _s.name.lower() for _h in {"proxy", "gateway", "router", "ingress", "lb", "edge"})
+        }
+
+        # Build a port lookup from finalized services
+        _svc_port_map: dict[str, int] = {
+            _s.name: (_s.exposed_ports[0] if _s.exposed_ports else 8080)
+            for _s in new_services
+        }
+
+        # Identify the primary frontend: the web-language service that receives
+        # the most traffic from the proxy.  It gets path "/"; all others get "/{name}".
+        # This generalizes across repos regardless of what the service is named.
+        _web_langs = {"TypeScript", "JavaScript", "PHP", "Ruby", "Python", "Elixir"}
+        _proxy_targets_from_edges = [
+            e.service_to for e in fixed_edges if e.service_from in _proxy_names
+        ]
+        _web_targets = [
+            t for t in _proxy_targets_from_edges
+            if any(s.name == t and s.language in _web_langs for s in new_services)
+        ]
+        # The web-language service with the most outbound edges is the main frontend
+        _main_frontend: str | None = None
+        if _web_targets:
+            _out_counts = {n: _out_deg.get(n, 0) for n in set(_web_targets)}
+            _main_frontend = max(_out_counts, key=lambda k: _out_counts[k])
+
+        for _edge in fixed_edges:
+            if _edge.service_from not in _proxy_names:
+                continue
+            _target = _edge.service_to
+            if _target in existing_route_svcs:
+                continue
+            _port = _svc_port_map.get(_target, 8080)
+            _proto = ["grpc"] if _edge.protocol in ("grpc", "rpc") else ["http", "https"]
+            _path = "/" if _target == _main_frontend else f"/{_target}"
+            ingress_routes.append(IngressRoute(
+                path=_path,
+                service_name=_target,
+                service_port=_port,
+                protocols=_proto,
+                tls_enabled=False,
+                auth_required=False,
+            ))
+            existing_route_svcs.add(_target)
+
+        logger.info("[code_intelligence] ingress_routes: %d routes", len(ingress_routes))
+
+        # ── 13. Generate node_affinity_specs from workload profiles ───────────────
+        node_affinity_specs: list[NodeAffinitySpec] = list(report.node_affinity_specs)
+        existing_affinity_svcs = {n.service_name for n in node_affinity_specs}
+
+        _POOL_BY_WORKLOAD: dict[str, str] = {
+            "cpu_bound":    "compute-optimized",
+            "memory_bound": "memory-optimized",
+            "io_bound":     "general",
+            "balanced":     "general",
+        }
+        for _prof in workload_profiles:
+            if _prof.service_name in existing_affinity_svcs:
+                continue
+            _wtype_str = str(
+                _prof.workload_type.value if hasattr(_prof.workload_type, "value")
+                else _prof.workload_type
+            ).lower()
+            node_affinity_specs.append(NodeAffinitySpec(
+                service_name=_prof.service_name,
+                node_pool=_POOL_BY_WORKLOAD.get(_wtype_str, "general"),
+                zone_spread=_prof.recommended_replicas >= 2,
+                data_locality=_wtype_str == "memory_bound",
+                gpu_required="llm" in _prof.service_name.lower(),
+            ))
+            existing_affinity_svcs.add(_prof.service_name)
+
+        # ── 14. Set report-level health_endpoint ─────────────────────────────────
+        # Use HEALTHCHECK CMD from Dockerfile when available; otherwise default
+        # to the most common health path observed across all services.
+        health_endpoint = report.health_endpoint
+        if not health_endpoint and parsed_service_data:
+            _hc_paths: list[str] = []
+            for _det in parsed_service_data.values():
+                _hc_line = _det.get("healthcheck_line", "")
+                if not _hc_line:
+                    continue
+                # Extract URL path from: HEALTHCHECK --interval=5s CMD curl http://localhost:8080/health
+                _hc_m = re.search(r'https?://[^/\s]+(/[^\s"\']*)', _hc_line)
+                if _hc_m:
+                    _hc_paths.append(_hc_m.group(1))
+            if _hc_paths:
+                # Use the most common path
+                health_endpoint = max(set(_hc_paths), key=_hc_paths.count)
+
+        if not health_endpoint:
+            # Universal default — works for Go, Python, Java, Node, .NET
+            health_endpoint = "/health"
+
+        # ── 15. Detect API gateway type and enable HPA deterministically ─────────
         # Always scan services — never use the LLM's value directly, since the LLM
         # alternates between 'nginx'/'Envoy'/'kong'/'' across runs.
         # Match proxy/gateway services by name first (high confidence), then
@@ -2282,6 +2621,10 @@ class CodeIntelligenceAgent(BaseAgent):
             "api_gateway_type":            api_gateway_type,
             "enable_hpa":                  enable_hpa,
             "container_registry":          "nephelixacr.azurecr.io",
+            "storage_specs":               storage_specs,
+            "ingress_routes":              ingress_routes,
+            "node_affinity_specs":         node_affinity_specs,
+            "health_endpoint":             health_endpoint,
         })
     
 if __name__ == "__main__":

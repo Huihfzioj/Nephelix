@@ -9,9 +9,9 @@ def _resolve_database_url() -> str:
         settings.DATABASE_URL
         or os.getenv("DATABASE_URL")
         or (
-            f"mysql+pymysql://{settings.MYSQL_USER}:"
-            f"{settings.MYSQL_PASSWORD}@{settings.MYSQL_HOST}:"
-            f"{settings.MYSQL_PORT}/{settings.MYSQL_DATABASE}"
+            f"postgresql+psycopg2://{settings.POSTGRES_USER}:"
+            f"{settings.POSTGRES_PASSWORD}@{settings.POSTGRES_HOST}:"
+            f"{settings.POSTGRES_PORT}/{settings.POSTGRES_DB}"
         )
     )
 
