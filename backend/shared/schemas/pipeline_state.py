@@ -209,7 +209,6 @@ class ArchitectureReport(BaseModel):
 
     # Container registry info
     container_registry: str = ""  # e.g., nephelixacr.azurecr.io
-    container_registry_secret: str = ""  # K8s secret name for registry credentials
     image_pull_policy: str = "IfNotPresent"  # IfNotPresent, Always, Never
 
     # API Gateway / Ingress configuration
