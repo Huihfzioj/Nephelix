@@ -1,0 +1,277 @@
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Path, status
+from pydantic import BaseModel, Field
+
+from backend.api.auth.jwt import get_current_user_id
+from backend.api.deps import get_cloud_account_service
+from backend.api.models.cloud import CloudAccountStatus, CloudType
+from backend.api.services.cloud_accounts import CloudAccountService
+from backend.finops.cloud_validators import CredentialValidationError
+
+router = APIRouter(prefix="/costs", tags=["costs"])
+
+
+# ── Credential payloads ────────────────────────────────────────────────
+
+class AwsCredentials(BaseModel):
+    access_key_id: str
+    secret_access_key: str
+
+
+class AzureCredentials(BaseModel):
+    client_id: str
+    client_secret: str
+    tenant_id: str
+    subscription_id: str
+
+
+class GcpCredentials(BaseModel):
+    service_account_json: str = Field(..., description="Full service account JSON key as a string")
+    project_id: str
+
+
+class RegisterCloudAccountRequest(BaseModel):
+    alias: str = Field(..., min_length=1, max_length=128, description="Friendly name for this account")
+    cloud_type: CloudType
+    aws:   Optional[AwsCredentials]   = None
+    azure: Optional[AzureCredentials] = None
+    gcp:   Optional[GcpCredentials]   = None
+
+    def credential_dict(self) -> dict:
+        mapping = {
+            CloudType.AWS:   self.aws,
+            CloudType.AZURE: self.azure,
+            CloudType.GCP:   self.gcp,
+        }
+        payload = mapping.get(self.cloud_type)
+        if payload is None:
+            raise ValueError(f"{self.cloud_type.value} credentials are required")
+        return payload.model_dump()
+
+
+# ── Response schema ────────────────────────────────────────────────────
+
+class CloudAccountResponse(BaseModel):
+    id:                uuid.UUID
+    org_id:            uuid.UUID
+    alias:             str
+    cloud_type:        CloudType
+    account_id:        Optional[str]
+    status:            CloudAccountStatus
+    error_message:     Optional[str]
+    last_validated_at: Optional[datetime]
+    last_synced_at:    Optional[datetime]
+    created_at:        datetime
+
+    class Config:
+        from_attributes = True
+
+
+# ── Endpoints ──────────────────────────────────────────────────────────
+
+@router.post(
+    "/orgs/{org_id}/accounts",
+    response_model=CloudAccountResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Connect a cloud account",
+)
+async def register_cloud_account(
+    org_id:  uuid.UUID = Path(...),
+    body:    RegisterCloudAccountRequest = ...,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    svc:     CloudAccountService = Depends(get_cloud_account_service),
+):
+    """
+    Validate cloud credentials and store them securely in the org's Key Vault.
+    Returns 400 if the credentials are rejected by the cloud provider.
+    Requires org admin role.
+    """
+    try:
+        creds = body.credential_dict()
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    try:
+        return svc.register(user_id, org_id, body.alias, body.cloud_type, creds)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except CredentialValidationError as exc:
+        raise HTTPException(status_code=400, detail=f"Credential validation failed: {exc}")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@router.get(
+    "/orgs/{org_id}/accounts",
+    response_model=list[CloudAccountResponse],
+    summary="List connected cloud accounts",
+)
+async def list_cloud_accounts(
+    org_id:  uuid.UUID = Path(...),
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    svc:     CloudAccountService = Depends(get_cloud_account_service),
+):
+    try:
+        return svc.list_accounts(user_id, org_id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+
+@router.get(
+    "/orgs/{org_id}/accounts/{account_id}",
+    response_model=CloudAccountResponse,
+    summary="Get a single cloud account",
+)
+async def get_cloud_account(
+    org_id:     uuid.UUID = Path(...),
+    account_id: uuid.UUID = Path(...),
+    user_id:    uuid.UUID = Depends(get_current_user_id),
+    svc:        CloudAccountService = Depends(get_cloud_account_service),
+):
+    try:
+        return svc.get_account(user_id, org_id, account_id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post(
+    "/orgs/{org_id}/accounts/{account_id}/validate",
+    response_model=CloudAccountResponse,
+    summary="Re-validate stored credentials",
+)
+async def validate_cloud_account(
+    org_id:     uuid.UUID = Path(...),
+    account_id: uuid.UUID = Path(...),
+    user_id:    uuid.UUID = Depends(get_current_user_id),
+    svc:        CloudAccountService = Depends(get_cloud_account_service),
+):
+    """
+    Re-fetch credentials from Key Vault and probe the cloud provider.
+    Updates status to 'active' or 'invalid'. Requires org admin role.
+    """
+    try:
+        return svc.validate_account(user_id, org_id, account_id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.delete(
+    "/orgs/{org_id}/accounts/{account_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Disconnect a cloud account",
+)
+async def delete_cloud_account(
+    org_id:     uuid.UUID = Path(...),
+    account_id: uuid.UUID = Path(...),
+    user_id:    uuid.UUID = Depends(get_current_user_id),
+    svc:        CloudAccountService = Depends(get_cloud_account_service),
+):
+    """
+    Remove the account record and soft-delete its credentials from Key Vault.
+    Requires org admin role.
+    """
+    try:
+        svc.delete_account(user_id, org_id, account_id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+# ── Personal cloud accounts (users without an org) ─────────────────────
+
+@router.post(
+    "/accounts",
+    response_model=CloudAccountResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Connect a personal cloud account",
+)
+async def register_personal_cloud_account(
+    body:    RegisterCloudAccountRequest = ...,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    svc:     CloudAccountService = Depends(get_cloud_account_service),
+):
+    """
+    Connect a cloud account to the current user's personal vault.
+    Used by solo users who are not part of any organization.
+    """
+    try:
+        creds = body.credential_dict()
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    try:
+        return svc.register_personal(user_id, body.alias, body.cloud_type, creds)
+    except CredentialValidationError as exc:
+        raise HTTPException(status_code=400, detail=f"Credential validation failed: {exc}")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@router.get(
+    "/accounts",
+    response_model=list[CloudAccountResponse],
+    summary="List personal cloud accounts",
+)
+async def list_personal_cloud_accounts(
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    svc:     CloudAccountService = Depends(get_cloud_account_service),
+):
+    return svc.list_personal_accounts(user_id)
+
+
+@router.get(
+    "/accounts/{account_id}",
+    response_model=CloudAccountResponse,
+    summary="Get a personal cloud account",
+)
+async def get_personal_cloud_account(
+    account_id: uuid.UUID = Path(...),
+    user_id:    uuid.UUID = Depends(get_current_user_id),
+    svc:        CloudAccountService = Depends(get_cloud_account_service),
+):
+    try:
+        return svc.get_personal_account(user_id, account_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post(
+    "/accounts/{account_id}/validate",
+    response_model=CloudAccountResponse,
+    summary="Re-validate a personal cloud account",
+)
+async def validate_personal_cloud_account(
+    account_id: uuid.UUID = Path(...),
+    user_id:    uuid.UUID = Depends(get_current_user_id),
+    svc:        CloudAccountService = Depends(get_cloud_account_service),
+):
+    try:
+        return svc.validate_personal_account(user_id, account_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.delete(
+    "/accounts/{account_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Disconnect a personal cloud account",
+)
+async def delete_personal_cloud_account(
+    account_id: uuid.UUID = Path(...),
+    user_id:    uuid.UUID = Depends(get_current_user_id),
+    svc:        CloudAccountService = Depends(get_cloud_account_service),
+):
+    try:
+        svc.delete_personal_account(user_id, account_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))

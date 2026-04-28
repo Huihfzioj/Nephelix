@@ -1,6 +1,6 @@
+import base64
 import datetime
 from pathlib import Path
-from typing import Any
 from typing import Any
 from backend.orchestrator.agents.base import BaseAgent
 from backend.shared.schemas.pipeline_state import PipelineState, ArchitectureReport, ArchitectureType, ServiceEdge
@@ -13,6 +13,7 @@ import asyncio
 from langchain_nvidia_ai_endpoints import ChatNVIDIA
 from langchain.agents import create_agent
 from backend.shared.config import settings
+from backend.vcs_adapter.base import BaseVCSAdapter
 from backend.vcs_adapter.github import GitHubAdapter
 from backend.orchestrator.agents.code_intelligence.tools import build_tools
 import yaml
@@ -26,7 +27,17 @@ ARCH_MAP = {
 }
 
 logger = logging.getLogger(__name__)
-DETERMINISTIC_PREFETCH_TOOLS = {
+
+# Tools whose output forms the authoritative structural skeleton (ground truth).
+# They are run deterministically before the LLM and must NOT be re-run by the LLM.
+STRUCTURAL_PREFETCH_TOOLS = {
+    "extract_service_definitions",
+    "extract_external_services",
+    "analyze_inter_service_communication",
+}
+
+# Tools that produce advisory/analysis data (also pre-run, also excluded from LLM tool list).
+ANALYSIS_PREFETCH_TOOLS = {
     "get_dependencies",
     "analyze_concurrency_patterns",
     "analyze_database_patterns",
@@ -35,106 +46,72 @@ DETERMINISTIC_PREFETCH_TOOLS = {
     "analyze_memory_cpu_characteristics",
     "analyze_storage_requirements",
 }
+
+DETERMINISTIC_PREFETCH_TOOLS = STRUCTURAL_PREFETCH_TOOLS | ANALYSIS_PREFETCH_TOOLS
 SYSTEM_PROMPT = r"""
 You are a code intelligence agent.
 
-## STEP 0 — REQUIRED BEFORE ANYTHING ELSE
-Repository metadata (languages, default branch, description) is pre-fetched and provided
-in the user message as trusted context.
-Your very first action MUST be to call at least one repository discovery tool:
-    - list_files(), search_files(), read_file(), or search_code()
-If you have not called at least one discovery tool, you have not started the task yet.
-
-## You are analyzing a repository you have NEVER seen before.
-Even if the repository name appears familiar, the files have changed.
-All data must come from tool results, not from memory.
-
-## TOOL BUDGET
-- Use the fewest tool calls needed to ground the report.
-- Prefer compose files, manifests, and entrypoint files over broad tree walks.
-- Do not enumerate the entire repository unless the root layout is unclear.
-- Stop calling tools once you can fill the report with grounded data.
+## Your role: enhance a pre-built structural skeleton
+The user message contains four pre-computed sections:
+1. REPOSITORY METADATA — GitHub API data (languages, description, default branch)
+2. STRUCTURAL SKELETON — deterministically parsed from docker-compose.yml and IaC files.
+   This is GROUND TRUTH. Do NOT contradict it, do NOT add services, do NOT remove services.
+3. DETERMINISTIC ANALYSIS — advisory data from static analysis tools.
+4. PER-SERVICE FILES — pre-read Dockerfiles and primary manifests for every service.
+   Use these DIRECTLY to fill in per-service fields. Do NOT call read_file for any service
+   that appears in this section.
 
 ## CRITICAL: NEVER RETRY A FAILED TOOL
 - Each tool call gets ONE attempt only
 - If a tool returns an error, skip it immediately
 - NEVER call the same tool twice
 
-## Your execution strategy
-1. Use `search_files("docker-compose*")` or `list_files("")` to locate the topology file.
-2. Use `extract_service_definitions()` and `extract_external_services()` early.
-3. Read only the most relevant Dockerfiles and manifests for services you actually found.
-4. Use `analyze_inter_service_communication()` only after you know the service list.
-5. Use `search_code("health|/health|healthz|ready|liveness")` only if it adds concrete value.
-6. Deterministic analysis results may be precomputed in the user message; prefer using them before calling the corresponding analysis tools again.
+## CRITICAL: NEVER mix read_file calls with ArchitectureReport in the same message
+If you need to read extra files, call ONLY read_file tools in that message, then wait for
+the results. Call ArchitectureReport ALONE in a separate message after processing all results.
 
-## CRITICAL FOR TERRAFORMATION: Service Details
-For EACH service, extract and include in ServiceInfo:
-- name: from docker-compose service name
-- path: from build context in docker-compose
-- language: detect from Dockerfile base image or manifest file
-- framework: from imports, package.json keywords, pom.xml, etc.
-- entry_point: from Dockerfile ENTRYPOINT or entry script filename
-- start_command: from Dockerfile CMD or docker-compose command property
-- build_command: from Dockerfile RUN commands, extract the build steps (e.g., "pip install -r requirements.txt", "npm install", "go build")
-- build_output_dir: where binaries/artifacts are placed (e.g., "/app/bin", "dist/", "target/")
-- exposed_ports: from Dockerfile EXPOSE or docker-compose ports
-- dependencies: JSON object {package_name: version} from manifests (MUST be dict, not array)
+## Your ONLY job: fill per-service details from PER-SERVICE FILES
 
-## Languages and Primary Language
-- Start with the pre-fetched languages provided in the user message
-- Also add any languages detected from service definitions
-- primary_language = language with most services/files
+For EACH service in the skeleton, look it up in PER-SERVICE FILES and extract:
+- language: from the Dockerfile FROM line base image:
+    golang:* → Go | python:* → Python | node:* → JavaScript | eclipse-temurin:*/openjdk:* → Java
+    mcr.microsoft.com/dotnet:* → C# | rust:* → Rust | php:* → PHP | ruby:* → Ruby
+    elixir:* → Elixir | erlang:* → Erlang | kotlin:* → Kotlin
+    nginx:* / envoy:* → leave language="" (infrastructure image, no code)
+- framework: from manifest dependencies, e.g. "fastapi" → FastAPI, "spring-boot" → Spring Boot,
+    "@nestjs/core" → NestJS, "gin" → Gin, "actix-web" → Actix-Web, "phoenix" → Phoenix
+- path: directory portion of the Dockerfile path (e.g. "src/accounting")
+- entry_point: from Dockerfile CMD or ENTRYPOINT — the actual executable/script
+- start_command: same as entry_point if single string, or CMD array joined with spaces
+- build_command: from RUN install/build steps in the Dockerfile
+- build_output_dir: where built artifacts land (e.g. "dist/", "/app/bin", "_build")
+- exposed_ports: integers from Dockerfile EXPOSE lines (max 5)
+- dependencies: {"package_name": "version"} from the manifest — MUST be a dict, never an array
 
-## Dependencies: Combine Everything
-- Start with pre-fetched metadata in the user message if relevant
-- Merge with parsed manifest files from each service
-- For microservices: Aggregate ALL service dependencies into root dependencies dict
-- Format: {"package_name": "version"} NEVER arrays
+For services NOT in PER-SERVICE FILES (external images like grafana, prometheus, valkey-cart):
+leave language/framework/entry_point/start_command/build_command as empty strings and
+exposed_ports/dependencies as empty.
 
-## Communication Patterns: Use ACTUAL Protocols
-From docker-compose depends_on and code analysis:
-- gRPC, RPC → communication_pattern="rpc"
-- Kafka, RabbitMQ, SQS, PubSub → communication_pattern="async_queue"
-- Redis, Memcached → communication_pattern="cache"
-- HTTP, REST, GraphQL → communication_pattern="sync_http"
-- WebSocket, SSE → communication_pattern="event_stream"
-
-## Service Edges: MUST Include
-- service_from, service_to: from docker-compose depends_on
-- protocol: inferred from service communication (gRPC, HTTP, Kafka, etc.)
-- frequency_per_sec: estimate from code patterns (e.g., API calls in loops) or default 1.0
-- data_size_kb: estimate payload size or default 5.0
-- is_critical: true if in hot path (checkout, payment flows)
-- communication_pattern: mapped from protocol
-- latencies: estimate from code patterns (gRPC ~5ms, HTTP ~50ms, queue ~100ms)
-
-## Output Fields (MUST Fill for Terraform)
-- languages, primary_language, frameworks, package_managers
-- services: with name, path, language, framework, entry_point, start_command, build_command, build_output_dir, exposed_ports, dependencies
-- services_edges: with correct communication_pattern and realistic latencies
-- external_services: databases, caches, queues from docker-compose
-- build_tool: "docker" if Dockerfile/compose
+## Output fields
+Fill all ArchitectureReport fields. Key ones:
+- frameworks: {"Language": "FrameworkName"} — keyed by language, NOT by service name.
+  Only include REAL programming languages: Go, Python, TypeScript, JavaScript, Java, C#,
+  Rust, PHP, Ruby, Elixir, Kotlin, C++. Omit Makefile, Jinja, CMake, Shell, CSS, HTML, etc.
+- package_managers: {"Language": "pip/npm/go mod/…"} — same language keys as frameworks
+- runtime_versions: {"Language": "version"} — from FROM line tag, e.g. "golang:1.21" → Go: "1.21"
+- architecture_type: "microservices" if 2+ services
+- ci_cd_platform: "github_actions" if .github/workflows found, else ""
+- has_dockerfile / has_compose: reflect what is in the skeleton
+- build_tool: "docker" when Dockerfiles present
 - deployment_target: "container"
-- has_dockerfile: true if found
-- has_compose: true if docker-compose.yml found
-- architecture_type: set to "microservices" when there are 2 or more services
-- ci_cd_platform: "github_actions" if .github/workflows found
-- min_replicas, min_cpu, min_memory: realistic values based on workload
-- health_endpoint: from code search or Docker HEALTHCHECK
 
-## Strict Rules for Terraform Generation
-- service.dependencies MUST be {"name": "version"}, never empty dict
-- entry_point, start_command, build_command MUST be filled (never empty strings)
-- exposed_ports MUST be a small list of ACTUAL ports found in the code (e.g. [8080, 3000]). DO NOT hallucinate numbers and NEVER generate long sequential lists. Max 5 ports.
-- If docker-compose has depends_on entries, services_edges MUST NOT be empty.
-- If compose includes postgres/mysql/mongo/redis/valkey/kafka/rabbitmq/prometheus/grafana/jaeger/opensearch, external_services MUST include them.
-- has_dockerfile and has_compose must reflect what was actually found
-- Never hallucinate—only from observed data; if unsure, make reasonable defaults
-- Title Case languages: "Python", "JavaScript", "Go"
+## Rules
+- service.dependencies MUST be {"name": "version"}, never an empty dict or array
+- Title Case languages: "Python", "JavaScript", "Go", "TypeScript", "Java", "C#"
+- Never hallucinate — only use data observed in PER-SERVICE FILES
 
 ## Output
-Call ArchitectureReport tool exactly once when done with all required fields. No other text.
+Call ArchitectureReport tool exactly once, ALONE in its own message. No other text.
 """
 
 #TODO : ensure that the react agent extracts all relevant info in every run
@@ -162,7 +139,7 @@ class CodeIntelligenceAgent(BaseAgent):
             raise RuntimeError("NVIDIA_API_KEY not found in settings (.env file)")
 
         return ChatNVIDIA(
-            model="nvidia/llama-3.1-nemotron-ultra-253b-v1",
+            model="nvidia/llama-3.3-nemotron-super-49b-v1",
             api_key=settings.NVIDIA_API_KEY,
             temperature=0.1,
             top_p=1,
@@ -186,14 +163,722 @@ class CodeIntelligenceAgent(BaseAgent):
                 else:
                     text_result = str(raw_result)
 
-                if len(text_result) > 4000:
+                # Structural tools are ground truth — never truncate them.
+                # get_dependencies returns a large JSON array used programmatically;
+                # don't truncate it either (truncation breaks json.loads in _collect_tool_artifacts).
+                # Advisory analysis tools get a 4 000-char cap to avoid bloating the prompt.
+                _no_truncate = STRUCTURAL_PREFETCH_TOOLS | {"get_dependencies"}
+                if tool_name not in _no_truncate and len(text_result) > 4000:
                     text_result = text_result[:4000] + "\n... [truncated]"
                 prefetched[tool_name] = text_result
             except Exception as exc:
                 prefetched[tool_name] = f"unavailable: {type(exc).__name__}"
 
         return prefetched
- 
+
+    async def _prefetch_service_files(
+        self,
+        vcs: "BaseVCSAdapter",
+        repo_url: str,
+        structural_skeleton: dict[str, str],
+    ) -> dict[str, dict[str, str]]:
+        """Pre-read Dockerfile + primary manifest for every service.
+
+        When the ACI sandbox is available (clone_succeeded=True), uses two batch
+        exec calls (base64-encoded Python3 scripts) to read all files in one
+        round-trip — same approach as run_syft.  Falls back to the GitHub
+        Contents API with a concurrency semaphore when no sandbox is present.
+
+        Returns {service_name: {"dockerfile": content, "manifest_file": name, "manifest": content}}
+        """
+        dockerfile_map: dict[str, str] = {}
+        service_paths: dict[str, str] = {}
+        for raw in structural_skeleton.values():
+            try:
+                parsed = json.loads(raw) if isinstance(raw, str) else raw
+                if isinstance(parsed, dict):
+                    dockerfile_map.update(parsed.get("dockerfile_map") or {})
+                    service_paths.update(parsed.get("service_paths") or {})
+            except Exception:
+                continue
+
+        all_services = sorted(set(list(dockerfile_map) + list(service_paths)))
+        if not all_services:
+            return {}
+
+        MANIFEST_CANDIDATES = [
+            "requirements.txt", "pyproject.toml",
+            "package.json",
+            "go.mod",
+            "Cargo.toml",
+            "pom.xml", "build.gradle", "build.gradle.kts",
+            "Gemfile",
+            "composer.json",
+            "mix.exs",
+        ]
+
+        # Build the effective dockerfile path for each service (fall back to
+        # <service_path>/Dockerfile when dockerfile_map has no entry).
+        df_paths: dict[str, str] = {}
+        for name in all_services:
+            df_paths[name] = dockerfile_map.get(name) or f"{service_paths.get(name, name)}/Dockerfile"
+
+        out: dict[str, dict[str, str]] = {}
+
+        # ── Fast path: batch exec inside the cloned sandbox ───────────────────
+        if getattr(vcs, "clone_succeeded", False):
+            loop = asyncio.get_running_loop()
+
+            # --- Batch-read all Dockerfiles in one python3 exec call -----------
+            _df_script = "\n".join([
+                "import json",
+                f"paths={repr(df_paths)}",
+                "result={}",
+                "for name,path in paths.items():",
+                "    try:",
+                "        result[name]=open('/repo/'+path).read(1500)",
+                "    except:",
+                "        pass",
+                "print(json.dumps(result))",
+            ])
+            _df_b64 = base64.b64encode(_df_script.encode()).decode()
+            _df_expr = f"exec(__import__('base64').b64decode(b'{_df_b64}').decode())"
+
+            df_result = await loop.run_in_executor(
+                None, lambda: vcs.exec(["python3", "-c", _df_expr], timeout=60)
+            )
+            # Strip ANSI escapes, PTY line-wrap CR/LF artifacts, and null bytes.
+            # json.dumps encodes literal newlines as \n (2 chars), so raw CR/LF
+            # bytes in the stream are always PTY col-256 wrap artifacts.
+            _ansi_re = re.compile(r'\x1b(?:\[[0-9;?]*[A-Za-z]|[^\[])')
+            def _clean_pty(raw: str) -> str:
+                # Strip ANSI then all remaining control chars — json.dumps never
+                # emits raw control chars so every one is a PTY artifact.
+                cleaned = _ansi_re.sub("", raw)
+                return re.sub(r'[\x00-\x1f\x7f]', '', cleaned).strip()
+
+            dockerfiles: dict[str, str] = {}
+            try:
+                raw_out = _clean_pty(df_result.stdout or "")
+                json_start = raw_out.find("{")
+                if json_start != -1:
+                    dockerfiles = json.loads(raw_out[json_start:])
+            except Exception as exc:
+                logger.warning("[code_intelligence] dockerfile batch parse failed: %s", exc)
+
+            # --- Batch-read manifests for every service in one exec call -------
+            _svc_paths_repr = repr({n: service_paths.get(n, n) for n in all_services})
+            _mf_repr = repr(MANIFEST_CANDIDATES)
+            _mf_script = "\n".join([
+                "import json,glob as _glob",
+                f"svc_paths={_svc_paths_repr}",
+                f"manifests={_mf_repr}",
+                "result={}",
+                "for name,spath in svc_paths.items():",
+                "    for mf in manifests:",
+                "        try:",
+                "            content=open('/repo/'+spath+'/'+mf).read(800)",
+                "            result[name]={'manifest_file':mf,'manifest':content}",
+                "            break",
+                "        except:",
+                "            pass",
+                "    if name in result: continue",
+                "    # Fallback: find *.csproj for C# services",
+                "    for _f in _glob.glob('/repo/'+spath+'/*.csproj'):",
+                "        try:",
+                "            content=open(_f).read(800)",
+                "            result[name]={'manifest_file':_f.split('/')[-1],'manifest':content}",
+                "            break",
+                "        except:",
+                "            pass",
+                "print(json.dumps(result))",
+            ])
+            _mf_b64 = base64.b64encode(_mf_script.encode()).decode()
+            _mf_expr = f"exec(__import__('base64').b64decode(b'{_mf_b64}').decode())"
+
+            mf_result = await loop.run_in_executor(
+                None, lambda: vcs.exec(["python3", "-c", _mf_expr], timeout=60)
+            )
+            manifests_data: dict[str, dict] = {}
+            try:
+                raw_out = _clean_pty(mf_result.stdout or "")
+                json_start = raw_out.find("{")
+                if json_start != -1:
+                    manifests_data = json.loads(raw_out[json_start:])
+            except Exception as exc:
+                logger.warning("[code_intelligence] manifest batch parse failed: %s", exc)
+
+            # Merge dockerfile + manifest data per service
+            for name in all_services:
+                files: dict[str, str] = {}
+                df_content = dockerfiles.get(name, "")
+                if df_content:
+                    files["dockerfile"] = df_content
+                mf_entry = manifests_data.get(name, {})
+                if mf_entry:
+                    files["manifest_file"] = mf_entry.get("manifest_file", "")
+                    files["manifest"] = mf_entry.get("manifest", "")
+                if files:
+                    out[name] = files
+
+            # --- Batch-extract EXPOSE + HEALTHCHECK from full Dockerfiles --------
+            # Reads entire Dockerfile but outputs only the two directive lines, so
+            # total output is ~50 chars × N services — well under PTY buffer.
+            _expose_script = "\n".join([
+                "import json",
+                f"paths={repr(df_paths)}",
+                "result={}",
+                "for name,path in paths.items():",
+                "    try:",
+                "        content=open('/repo/'+path).read()",
+                "        ports=[]",
+                "        hc=''",
+                "        for line in content.splitlines():",
+                "            u=line.strip().upper()",
+                "            if u.startswith('EXPOSE '):",
+                "                for tok in line.strip()[7:].split():",
+                "                    p=tok.split('/')[0]",
+                "                    if p.isdigit(): ports.append(int(p))",
+                "            elif u.startswith('HEALTHCHECK ') and not hc:",
+                "                hc=line.strip()",
+                "        if ports or hc: result[name]={'ports':ports,'hc':hc}",
+                "    except: pass",
+                "print(json.dumps(result))",
+            ])
+            _expose_b64 = base64.b64encode(_expose_script.encode()).decode()
+            _expose_expr = f"exec(__import__('base64').b64decode(b'{_expose_b64}').decode())"
+
+            expose_result = await loop.run_in_executor(
+                None, lambda: vcs.exec(["python3", "-c", _expose_expr], timeout=30)
+            )
+            expose_data: dict[str, dict] = {}
+            try:
+                raw_out = _clean_pty(expose_result.stdout or "")
+                json_start = raw_out.find("{")
+                if json_start != -1:
+                    expose_data = json.loads(raw_out[json_start:])
+                logger.info(
+                    "[code_intelligence] expose batch: %d services with EXPOSE/HEALTHCHECK",
+                    len(expose_data),
+                )
+            except Exception as exc:
+                logger.warning("[code_intelligence] expose batch parse failed: %s", exc)
+
+            # Merge expose data into out entries
+            for name, edata in expose_data.items():
+                entry = out.setdefault(name, {})
+                if edata.get("ports"):
+                    entry["expose_ports"] = edata["ports"]
+                if edata.get("hc"):
+                    entry["healthcheck_line"] = edata["hc"]
+
+        else:
+            # ── Fallback: GitHub Contents API with bounded concurrency ---------
+            sem = asyncio.Semaphore(5)
+
+            async def _read_one(name: str) -> tuple[str, dict[str, str]]:
+                files: dict[str, str] = {}
+                async with sem:
+                    df_path = df_paths[name]
+                    try:
+                        content = await asyncio.wait_for(
+                            vcs.read_file(repo_url, df_path), timeout=15
+                        )
+                        if content:
+                            files["dockerfile"] = content[:1500]
+                    except Exception:
+                        pass
+
+                    svc_path = service_paths.get(name, name)
+                    for manifest in MANIFEST_CANDIDATES:
+                        try:
+                            content = await asyncio.wait_for(
+                                vcs.read_file(repo_url, f"{svc_path}/{manifest}"), timeout=15
+                            )
+                            if content:
+                                files["manifest_file"] = manifest
+                                files["manifest"] = content[:800]
+                                break
+                        except Exception:
+                            continue
+                return name, files
+
+            results = await asyncio.gather(
+                *[_read_one(n) for n in all_services], return_exceptions=True
+            )
+            for item in results:
+                if isinstance(item, tuple):
+                    name, files = item
+                    if files:
+                        out[name] = files
+
+        logger.info(
+            "[code_intelligence] pre-read service files: %d/%d services have data",
+            len(out), len(all_services),
+        )
+        return out
+
+    @staticmethod
+    def _parse_service_files(
+        service_files: dict[str, dict[str, str]],
+        service_paths: dict[str, str],
+    ) -> dict[str, dict]:
+        """Deterministically extract per-service metadata from pre-read Dockerfiles/manifests.
+
+        Returns {service_name: {language, framework, entry_point, start_command,
+                                build_command, build_output_dir, exposed_ports, runtime_version}}
+        """
+        _FROM_LANGUAGE: dict[str, str] = {
+            "golang":                      "Go",
+            "python":                      "Python",
+            "node":                        "JavaScript",
+            "oven/bun":                    "JavaScript",   # Bun — JS/TS, upgraded later by tsconfig check
+            "denoland/deno":               "TypeScript",
+            "eclipse-temurin":             "Java",
+            "openjdk":                     "Java",
+            "amazoncorretto":              "Java",
+            "gcr.io/distroless/java":      "Java",
+            "bellsoft/liberica":           "Java",
+            "azul/zulu":                   "Java",
+            "gradle":                      "Java",         # Gradle builds Java AND Kotlin; manifest pins Kotlin
+            "maven":                       "Java",
+            "mcr.microsoft.com/dotnet":    "C#",
+            "dotnet/aspnet":               "C#",
+            "dotnet/runtime":              "C#",
+            "dotnet/sdk":                  "C#",
+            "rust":                        "Rust",
+            "php":                         "PHP",
+            "ruby":                        "Ruby",
+            "elixir":                      "Elixir",
+            "erlang":                      "Erlang",
+            "kotlin":                      "Kotlin",
+            "swift":                       "Swift",
+            "gcc":                         "C++",
+            "clang":                       "C++",
+            "scala":                       "Scala",
+            "pytorch/pytorch":             "Python",
+            "tensorflow/tensorflow":       "Python",
+            "jupyter/":                    "Python",
+        }
+        # Images whose containers ARE the service — no user source code compiled on top.
+        # When FROM matches one of these prefixes, language stays "" (infra node).
+        _INFRA_PREFIXES = (
+            # Proxies / API gateways
+            "nginx:", "nginx@", "envoyproxy/", "traefik:", "traefik@",
+            "haproxy:", "haproxy@",
+            # Observability
+            "jaegertracing/", "prom/", "grafana/", "openzipkin/",
+            "otel/", "ghcr.io/open-telemetry/",
+            # Feature flags / experimentation
+            "ghcr.io/open-feature/",
+            # Relational databases
+            "postgres:", "postgres@", "mysql:", "mysql@", "mariadb:",
+            "bitnami/postgresql", "bitnami/mysql", "bitnami/mariadb",
+            # NoSQL databases
+            "mongo:", "mongo@", "cassandra:", "couchdb:", "neo4j:",
+            "bitnami/mongodb", "bitnami/cassandra",
+            "cockroachdb/", "ghcr.io/cockroachdb/",
+            # Caches
+            "redis:", "redis@", "memcached:", "valkey/", "bitnami/redis",
+            # Search
+            "opensearchproject/", "elasticsearch:", "docker.elastic.co/",
+            "kibana:", "logstash:", "bitnami/elasticsearch",
+            # Message queues / brokers
+            "bitnami/kafka", "confluentinc/", "apache/kafka",
+            "rabbitmq:", "rabbitmq@", "nats:", "nats@",
+            "bitnami/rabbitmq", "bitnami/nats",
+            # Object storage
+            "minio/", "bitnami/minio",
+            # Secrets / service discovery
+            "vault:", "hashicorp/vault", "consul:", "hashicorp/consul",
+            # Time-series / metrics stores
+            "influxdb:", "telegraf:", "victoriametrics/",
+            # Generic bitnami infra catchall (bitnami only packages infra)
+            "bitnami/zookeeper", "bitnami/etcd",
+        )
+
+        _MANIFEST_FRAMEWORKS: dict[str, dict[str, str]] = {
+            "requirements.txt": {
+                "fastapi":   "FastAPI",   "flask":     "Flask",
+                "django":    "Django",    "tornado":   "Tornado",
+                "starlette": "Starlette", "aiohttp":   "aiohttp",
+                "sanic":     "Sanic",     "falcon":    "Falcon",
+                "pyramid":   "Pyramid",   "bottle":    "Bottle",
+                "locust":    "Locust",    "mkdocs":    "MkDocs",
+                "grpc":      "gRPC",      "celery":    "Celery",
+            },
+            "pyproject.toml": {
+                "fastapi":   "FastAPI",   "flask":     "Flask",
+                "django":    "Django",    "aiohttp":   "aiohttp",
+                "sanic":     "Sanic",     "starlette": "Starlette",
+                "locust":    "Locust",    "celery":    "Celery",
+            },
+            "package.json": {
+                "@nestjs/core":    "NestJS",   "express":       "Express",
+                "\"next\"":        "Next.js",  "fastify":       "Fastify",
+                "koa":             "Koa",      "@hapi/hapi":    "Hapi",
+                "hono":            "Hono",     "moleculer":     "Moleculer",
+                "\"react\"":       "React",    "\"vue\"":       "Vue",
+                "@angular/core":   "Angular",  "svelte":        "Svelte",
+                "nuxt":            "Nuxt",     "\"remix\"":     "Remix",
+                "@trpc/server":    "tRPC",     "graphql":       "GraphQL",
+            },
+            "go.mod": {
+                "gin-gonic/gin":    "Gin",    "labstack/echo":   "Echo",
+                "gofiber/fiber":    "Fiber",  "go-chi/chi":      "Chi",
+                "gorilla/mux":      "Gorilla","beego/beego":      "Beego",
+                "google.golang.org/grpc": "gRPC",
+            },
+            "Cargo.toml": {
+                "actix-web": "Actix-Web", "rocket":  "Rocket",
+                "axum":      "Axum",      "warp":    "Warp",
+                "tonic":     "Tonic",     "poem":    "Poem",
+                "salvo":     "Salvo",     "ntex":    "ntex",
+            },
+            "pom.xml": {
+                "spring-boot": "Spring Boot", "quarkus":   "Quarkus",
+                "micronaut":   "Micronaut",   "vertx":     "Vert.x",
+                "jakarta":     "Jakarta EE",
+            },
+            "build.gradle": {
+                "org.springframework.boot": "Spring Boot",
+                "spring-boot":              "Spring Boot",
+                "quarkus":                  "Quarkus",
+                "micronaut":                "Micronaut",
+            },
+            "build.gradle.kts": {
+                "org.springframework.boot": "Spring Boot",
+                "spring-boot":              "Spring Boot",
+                "quarkus":                  "Quarkus",
+                "micronaut":                "Micronaut",
+            },
+            "Gemfile": {
+                "rails":   "Rails",   "sinatra": "Sinatra",
+                "hanami":  "Hanami",  "grape":   "Grape",
+                "roda":    "Roda",
+            },
+            "composer.json": {
+                "laravel/framework":   "Laravel",  "symfony/":       "Symfony",
+                "slim/slim":           "Slim",     "cakephp/cakephp":"CakePHP",
+                "yiisoft/yii2":        "Yii",      "codeigniter4/":  "CodeIgniter",
+            },
+            "mix.exs": {
+                "phoenix":  "Phoenix", "plug":      "Plug",
+                "broadway": "Broadway","absinthe":  "Absinthe",
+            },
+        }
+
+        _BUILD_OUTPUT: dict[str, str] = {
+            "Go":         "/app",
+            "JavaScript": "dist/",
+            "TypeScript": "dist/",
+            "C#":         "/app/build",
+            "Java":       "/app/build",
+            "Kotlin":     "/app/build",
+            "Rust":       "target/release",
+            "Ruby":       "",
+            "PHP":        "",
+            "Elixir":     "_build/prod/rel",
+        }
+
+        result: dict[str, dict] = {}
+
+        for name, files in service_files.items():
+            dockerfile       = files.get("dockerfile", "")
+            manifest         = files.get("manifest", "")
+            mf_file          = files.get("manifest_file", "")
+            # Pre-extracted by the EXPOSE batch — full-file grep, no char limit.
+            # Takes precedence over Dockerfile text parse (which may be truncated).
+            pre_expose_ports: list[int] = files.get("expose_ports", [])
+            healthcheck_line: str       = files.get("healthcheck_line", "")
+
+            language        = ""
+            framework       = ""
+            entry_point     = ""
+            start_command   = ""
+            build_command   = ""
+            exposed_ports: list[int] = list(pre_expose_ports)  # start from grep results
+            runtime_version = ""
+
+            # ── Parse Dockerfile ─────────────────────────────────────────────
+            for raw_line in dockerfile.splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                upper = line.upper()
+
+                if upper.startswith("FROM ") and not language:
+                    # BuildKit multi-platform Dockerfiles prefix the image with
+                    # --platform=... flags.  Skip all flag tokens to get the image.
+                    rest = line[5:].split()
+                    image_ref = next((t for t in rest if not t.startswith("--")), "")
+                    if not image_ref:
+                        continue
+                    image_lc = image_ref.lower()
+                    # Strip registry prefixes so "docker.io/library/python:3.14"
+                    # matches the "python" prefix just like "python:3.14" does.
+                    for _reg in ("docker.io/library/", "docker.io/", "registry-1.docker.io/library/"):
+                        if image_lc.startswith(_reg):
+                            image_lc = image_lc[len(_reg):]
+                            break
+                    # Infra image — no source language; continue to parse
+                    # EXPOSE/CMD/ENTRYPOINT from subsequent lines (needed for
+                    # nginx-based custom services like image-provider).
+                    if any(image_lc.startswith(p.lower()) for p in _INFRA_PREFIXES):
+                        continue
+                    for prefix, lang in _FROM_LANGUAGE.items():
+                        if image_lc.startswith(prefix.lower()):
+                            language = lang
+                            # Extract version from tag, ignore non-numeric suffixes
+                            if ":" in image_lc:
+                                tag = image_lc.split(":")[1].split("-")[0]
+                                if tag and tag[0].isdigit():
+                                    runtime_version = tag
+                            break
+
+                elif upper.startswith("EXPOSE ") and not pre_expose_ports:
+                    # Only parse from truncated Dockerfile text when the full-file
+                    # grep batch didn't already supply authoritative port data.
+                    for tok in line[7:].split():
+                        port_str = tok.split("/")[0]
+                        if port_str.isdigit():
+                            port_int = int(port_str)
+                            if port_int not in exposed_ports:
+                                exposed_ports.append(port_int)
+
+                elif upper.startswith("RUN ") and not build_command:
+                    cmd = line[4:].strip()
+                    # Skip OS-level package manager commands — not the app build
+                    _os_install = cmd.startswith((
+                        "apt-get", "apt ", "apk ", "yum ", "dnf ",
+                        "zypper ", "pacman ", "brew ", "choco ",
+                    ))
+                    _app_build = any(kw in cmd for kw in [
+                        "npm run", "npm install", "npm ci",
+                        "yarn install", "yarn build", "yarn ci",
+                        "pnpm install", "pnpm build",
+                        "pip install -r", "pip install --",
+                        "poetry install", "pipenv install",
+                        "go build", "go install",
+                        "cargo build", "cargo install",
+                        "mvn", "gradlew", "gradle ",
+                        "dotnet build", "dotnet publish", "dotnet restore",
+                        "mix deps", "mix compile", "mix release",
+                        "bundle install", "bundle exec",
+                        "composer install", "composer update",
+                        "cmake", "make ", "gcc ", "g++ ", "clang ",
+                    ])
+                    if not _os_install and _app_build:
+                        build_command = cmd[:250]
+
+                elif upper.startswith("ENTRYPOINT "):
+                    raw = line[11:].strip()
+                    try:
+                        parts = json.loads(raw)
+                        entry_point   = " ".join(str(p) for p in parts)
+                        start_command = entry_point
+                    except Exception:
+                        entry_point   = raw
+                        start_command = raw
+
+                elif upper.startswith("CMD ") and not start_command:
+                    raw = line[4:].strip()
+                    try:
+                        parts = json.loads(raw)
+                        start_command = " ".join(str(p) for p in parts)
+                        if not entry_point:
+                            entry_point = start_command
+                    except Exception:
+                        start_command = raw
+                        if not entry_point:
+                            entry_point = raw
+
+            # ── Detect framework from manifest ────────────────────────────────
+            if manifest and mf_file:
+                fw_map = _MANIFEST_FRAMEWORKS.get(mf_file, {})
+                for keyword, fw_name in fw_map.items():
+                    if keyword.lower() in manifest.lower():
+                        framework = fw_name
+                        break
+                # manifest file type pins language — also corrects FROM-line heuristics.
+                # build.gradle.kts is definitive proof of Kotlin even if FROM was gradle:*
+                # (which we map to Java by default since Gradle serves both JVM languages).
+                _MF_LANG: dict[str, str] = {
+                    "mix.exs":          "Elixir",
+                    "Gemfile":          "Ruby",
+                    "Cargo.toml":       "Rust",
+                    "go.mod":           "Go",
+                    "composer.json":    "PHP",
+                    "build.gradle":     "Java",
+                    "build.gradle.kts": "Kotlin",
+                }
+                if mf_file in _MF_LANG:
+                    _mf_lang = _MF_LANG[mf_file]
+                    if not language:
+                        language = _mf_lang
+                    elif mf_file == "build.gradle.kts" and language == "Java":
+                        # gradle:* FROM mapped to Java; .kts manifest overrides to Kotlin
+                        language = "Kotlin"
+                # .csproj files → C#
+                if not language and mf_file.endswith(".csproj"):
+                    language = "C#"
+
+            # ── Manifest file wins over ARG-variable heuristics ──────────────
+            # package.json is definitive proof of a JS/TS project.  When a
+            # multi-stage Dockerfile has e.g. `mix deps.get` in an early stage
+            # but ships a Node.js final image, the heuristic picks Elixir; the
+            # manifest overrides that.
+            if mf_file == "package.json" and language not in ("JavaScript", "TypeScript"):
+                language = "JavaScript"
+
+            # ── JavaScript → TypeScript upgrade ───────────────────────────────
+            # Node.js images are used for both JS and TS projects.  Detect TS by
+            # looking for tsconfig.json in the Dockerfile COPY lines, or
+            # "typescript" in package.json contents.
+            if language == "JavaScript":
+                df_lower = dockerfile.lower()
+                mf_lower = manifest.lower() if manifest else ""
+                if "tsconfig.json" in df_lower or "typescript" in mf_lower or ".ts " in df_lower:
+                    language = "TypeScript"
+
+            # ── ARG-variable FROM fallback ────────────────────────────────────
+            # Some Dockerfiles use `FROM ${BUILDER_IMAGE}` where the image name
+            # is defined via an ARG — we can't resolve it, so language stays "".
+            # Recover the language from build artifacts in the Dockerfile.
+            if not language and (build_command or entry_point):
+                _bc = build_command.lower()
+                _ep = entry_point.lower()
+                if "gradle" in _bc or ".jar" in _ep:
+                    language = "Kotlin" if "gradle" in _bc else "Java"
+                elif "mvn " in _bc or "mvnw" in _bc:
+                    language = "Java"
+                elif "go build" in _bc or "go run" in _bc:
+                    language = "Go"
+                elif "npm " in _bc or "yarn " in _bc or "node " in _ep:
+                    language = "JavaScript"
+                elif "pip install" in _bc or "python" in _ep:
+                    language = "Python"
+                elif "cargo build" in _bc:
+                    language = "Rust"
+                elif "mix " in _bc or "elixir" in _ep:
+                    language = "Elixir"
+                elif "dotnet build" in _bc or ".dll" in _ep:
+                    language = "C#"
+
+            build_output_dir = _BUILD_OUTPUT.get(language, "")
+            path = service_paths.get(name, name)
+
+            # ── Extract dependencies from manifest ────────────────────────────
+            deps: dict[str, str] = {}
+            if manifest and mf_file:
+                try:
+                    if mf_file == "requirements.txt":
+                        for _ln in manifest.splitlines():
+                            _ln = _ln.strip()
+                            if not _ln or _ln.startswith('#') or _ln.startswith('-'):
+                                continue
+                            if '==' in _ln:
+                                _n, _v = _ln.split('==', 1)
+                                deps[_n.strip()] = _v.strip().split()[0]
+                            else:
+                                _pkg = re.split(r'[>=<!;\[ ]', _ln)[0].strip()
+                                if _pkg and re.match(r'^[A-Za-z0-9._-]+$', _pkg):
+                                    deps[_pkg] = ""
+                    elif mf_file == "package.json":
+                        _pkg_data = json.loads(manifest)
+                        for _k, _v in _pkg_data.get("dependencies", {}).items():
+                            deps[str(_k)] = str(_v)
+                    elif mf_file == "go.mod":
+                        _in_require = False
+                        for _ln in manifest.splitlines():
+                            _ln = _ln.strip()
+                            if _ln == "require (":
+                                _in_require = True; continue
+                            if _ln == ")" and _in_require:
+                                _in_require = False; continue
+                            if _ln.startswith("require ") or _in_require:
+                                _parts = _ln.replace("require ", "").split()
+                                if len(_parts) >= 2 and '/' in _parts[0] and not _parts[0].startswith('//'):
+                                    deps[_parts[0]] = _parts[1]
+                    elif mf_file == "Cargo.toml":
+                        _in_deps = False
+                        for _ln in manifest.splitlines():
+                            _ln = _ln.strip()
+                            if _ln.startswith('[') and 'dependencies' in _ln.lower():
+                                _in_deps = True; continue
+                            if _ln.startswith('[') and _in_deps:
+                                _in_deps = False; continue
+                            if _in_deps and '=' in _ln and not _ln.startswith('#'):
+                                _n, _v_raw = _ln.split('=', 1)
+                                _n = _n.strip()
+                                _v_raw = _v_raw.strip()
+                                # Handle dict syntax: { version = "1.0", features = [...] }
+                                if _v_raw.startswith('{'):
+                                    _vm = re.search(r'version\s*=\s*"([^"]+)"', _v_raw)
+                                    _v = _vm.group(1) if _vm else ""
+                                else:
+                                    _v = _v_raw.strip('"').strip("'").split(' ')[0]
+                                if re.match(r'^[A-Za-z0-9_-]+$', _n):
+                                    deps[_n] = _v
+                    elif mf_file == "pom.xml":
+                        # Extract deps from within <dependency> blocks only —
+                        # pairing by index is wrong because <version> also appears
+                        # in <parent>, <project>, <plugin> elements.
+                        for _dep_block in re.finditer(
+                            r'<dependency>(.*?)</dependency>', manifest, re.DOTALL
+                        ):
+                            _blk = _dep_block.group(1)
+                            _art_m = re.search(r'<artifactId>([^<]+)</artifactId>', _blk)
+                            _ver_m = re.search(r'<version>([^<]+)</version>', _blk)
+                            if _art_m:
+                                deps[_art_m.group(1).strip()] = (
+                                    _ver_m.group(1).strip() if _ver_m else ""
+                                )
+                    elif mf_file in ("build.gradle", "build.gradle.kts"):
+                        # Groovy/Kotlin DSL: implementation("group:artifact:version") or
+                        # implementation 'group:artifact:version'
+                        for _m in re.finditer(
+                            r"""(?:implementation|api|compileOnly|runtimeOnly|testImplementation)\s*[\('"]([\w.\-]+:[\w.\-]+)(?::([\w.\-]+))?['"]\)?""",
+                            manifest,
+                        ):
+                            _coord = _m.group(1)
+                            _ver   = _m.group(2) or ""
+                            _art   = _coord.split(":")[-1]
+                            if _art and re.match(r'^[\w.\-]+$', _art):
+                                deps[_art] = _ver
+                    elif mf_file == "Gemfile":
+                        for _ln in manifest.splitlines():
+                            _ln = _ln.strip()
+                            if not _ln or _ln.startswith('#'): continue
+                            _gm = re.match(r"""gem\s+['"]([A-Za-z0-9._-]+)['"](?:\s*,\s*['"]([^'"]+)['"])?""", _ln)
+                            if _gm:
+                                deps[_gm.group(1)] = _gm.group(2) or ""
+                    elif mf_file.endswith(".csproj"):
+                        for _m in re.finditer(r'<PackageReference\s+Include="([^"]+)"(?:[^/]|\n)*?(?:Version="([^"]+)")?', manifest):
+                            _pkg = _m.group(1)
+                            _ver = _m.group(2) or ""
+                            if _pkg:
+                                deps[_pkg] = _ver
+                except Exception:
+                    pass
+
+            if language or exposed_ports or entry_point:
+                result[name] = {
+                    "language":         language,
+                    "framework":        framework,
+                    "path":             path,
+                    "entry_point":      entry_point,
+                    "start_command":    start_command,
+                    "build_command":    build_command,
+                    "build_output_dir": build_output_dir,
+                    "exposed_ports":    exposed_ports,
+                    "runtime_version":  runtime_version,
+                    "dependencies":     deps,
+                    "healthcheck_line": healthcheck_line,
+                }
+
+        return result
+
     async def _execute(self, state: PipelineState) -> dict[str, Any]:
         repo_url = state.repo_url
         vcs = GitHubAdapter(settings.GITHUB_TOKEN)
@@ -253,8 +938,42 @@ class CodeIntelligenceAgent(BaseAgent):
                     response_format=ArchitectureReport,
                 )
 
-                async with vcs.sandbox(repo_url, settings.GITHUB_TOKEN) as sandbox_vcs:
+                async with vcs.sandbox(repo_url, settings.GITHUB_TOKEN) as _sandbox_vcs:
                     prefetched_deterministic = await self._prefetch_deterministic_inputs(all_tools)
+
+                    # Split prefetched data into structural (ground truth) vs analysis (advisory)
+                    structural_skeleton = {
+                        k: v for k, v in prefetched_deterministic.items()
+                        if k in STRUCTURAL_PREFETCH_TOOLS
+                    }
+                    analysis_data = {
+                        k: v for k, v in prefetched_deterministic.items()
+                        if k not in STRUCTURAL_PREFETCH_TOOLS and k != "get_dependencies"
+                    }
+
+                    # Pre-read all service Dockerfiles + manifests so the LLM never has
+                    # to call read_file for them (eliminates the submit-before-read race).
+                    service_files = await self._prefetch_service_files(
+                        vcs, repo_url, structural_skeleton
+                    )
+
+                    # Deterministically extract per-service metadata (language, framework,
+                    # ports, entry_point, etc.) without relying on the LLM.
+                    _svc_paths_for_parser: dict[str, str] = {}
+                    for _raw_sk in structural_skeleton.values():
+                        try:
+                            _sk = json.loads(_raw_sk) if isinstance(_raw_sk, str) else _raw_sk
+                            if isinstance(_sk, dict):
+                                _svc_paths_for_parser.update(_sk.get("service_paths") or {})
+                        except Exception:
+                            pass
+                    parsed_service_data = self._parse_service_files(
+                        service_files, _svc_paths_for_parser
+                    )
+                    logger.info(
+                        "[code_intelligence] deterministic parse: %d/%d services have metadata",
+                        len(parsed_service_data), len(service_files),
+                    )
 
                     result = await asyncio.wait_for(
                         agent.ainvoke({"messages": [
@@ -262,12 +981,24 @@ class CodeIntelligenceAgent(BaseAgent):
                                 "role": "user",
                                 "content": (
                                     f"Analyze this repository: {repo_url}\n\n"
-                                    "Trusted pre-fetched repository metadata:\n"
+                                    "=== REPOSITORY METADATA (from GitHub API) ===\n"
                                     f"{json.dumps(prefetched_meta, ensure_ascii=False)}\n\n"
-                                    "Trusted deterministic analysis (already precomputed):\n"
-                                    f"{json.dumps(prefetched_deterministic, ensure_ascii=False)}\n\n"
-                                    "Use these precomputed results first and avoid rerunning the same deterministic tools unless strictly necessary.\n\n"
-                                    "Use repository tools to validate and complete all ArchitectureReport fields."
+                                    "=== STRUCTURAL SKELETON (ground truth from docker-compose / IaC) ===\n"
+                                    f"{json.dumps(structural_skeleton, ensure_ascii=False)}\n"
+                                    "IMPORTANT: The skeleton above is authoritative. "
+                                    "Do NOT add, rename, or remove services. "
+                                    "Do NOT call extract_service_definitions, extract_external_services, "
+                                    "or analyze_inter_service_communication — they already ran.\n\n"
+                                    "=== DETERMINISTIC ANALYSIS (advisory) ===\n"
+                                    f"{json.dumps(analysis_data, ensure_ascii=False)}\n\n"
+                                    "=== PER-SERVICE FILES (pre-read — use directly, do NOT call read_file for these) ===\n"
+                                    f"{json.dumps(service_files, ensure_ascii=False, indent=2)}\n\n"
+                                    "Your task: for EACH service in the skeleton, look it up in "
+                                    "PER-SERVICE FILES and extract language, framework, entry_point, "
+                                    "start_command, build_command, build_output_dir, exposed_ports, "
+                                    "and dependencies directly from its Dockerfile and manifest. "
+                                    "Do NOT call read_file — all files are already provided above. "
+                                    "Then call ArchitectureReport ALONE in a separate message."
                                 ),
                             }
                         ]}),
@@ -279,40 +1010,47 @@ class CodeIntelligenceAgent(BaseAgent):
                 # Hallucination guard
                 tool_call_count = self._count_tool_calls(result)
                 tool_call_names = self._extract_tool_call_names(result)
-                has_required_discovery = bool(
-                    {
-                        "search_files",
-                        "read_file",
-                        "list_files",
-                        "search_code",
-                    } & tool_call_names
-                )
+                has_architecture_report = "ArchitectureReport" in tool_call_names
                 if tool_call_count == 0:
                     hallucination_retries += 1
                     logger.warning(
                         "[code_intelligence] 0 tool calls made — possible hallucination "
                         "(attempt %d/%d)", hallucination_retries, MAX_HALLUCINATION_RETRIES
                     )
-                    if hallucination_retries <= MAX_HALLUCINATION_RETRIES:
+                    if hallucination_retries < MAX_HALLUCINATION_RETRIES:
                         continue
                     raise RuntimeError("Agent repeatedly skipped tool calls")
-                if not has_required_discovery:
+                if not has_architecture_report:
                     hallucination_retries += 1
                     logger.warning(
-                        "[code_intelligence] required analysis tools missing "
-                        "(discovery=%s, calls=%s) (attempt %d/%d)",
-                        has_required_discovery,
+                        "[code_intelligence] ArchitectureReport not called "
+                        "(calls=%s) (attempt %d/%d)",
                         sorted(tool_call_names),
                         hallucination_retries,
                         MAX_HALLUCINATION_RETRIES,
                     )
-                    if hallucination_retries <= MAX_HALLUCINATION_RETRIES:
+                    if hallucination_retries < MAX_HALLUCINATION_RETRIES:
                         continue
                     raise RuntimeError(
                         "Agent did not execute required analysis tools"
                     )
 
-                return {"architecture_report": self._parse_response(result)}
+                report = self._parse_response(result, prefetched_deterministic, parsed_service_data)
+                self._save_normalized_output(report, repo_url)
+
+                # GitHub API languages are authoritative — always apply them when the
+                # LLM returned an empty list (it frequently ignores the metadata section).
+                if not report.languages:
+                    api_langs = prefetched_meta.get("languages", {})
+                    if isinstance(api_langs, dict) and api_langs:
+                        langs = [l for l in api_langs.keys() if l.lower() != "dockerfile"]
+                        primary = prefetched_meta.get("primary_language", "") or (langs[0] if langs else "")
+                        report = report.model_copy(update={
+                            "languages": langs,
+                            "primary_language": primary,
+                        })
+
+                return {"architecture_report": report}
 
             except asyncio.TimeoutError:
                 # The outer wait_for(1200) fired — the whole run took too long.
@@ -377,20 +1115,24 @@ class CodeIntelligenceAgent(BaseAgent):
 
     def _normalize_architecture_type(self, raw_value: Any, service_count: int) -> ArchitectureType:
         raw_text = "" if raw_value is None else str(raw_value).strip().lower()
-        if service_count >= 2:
-            if not raw_text or raw_text == "unknown" or "unknown" in raw_text:
-                return ArchitectureType.MICROSERVICES
-            if "microservices" in raw_text:
-                return ArchitectureType.MICROSERVICES
 
+        # Explicit keyword matches take precedence regardless of service count
         if "monolith" in raw_text:
             return ArchitectureType.MONOLITH
         if "serverless" in raw_text:
             return ArchitectureType.SERVERLESS
         if "static" in raw_text:
             return ArchitectureType.STATIC
-        if "microservices" in raw_text:
+        if "microservices" in raw_text or "micro-services" in raw_text:
             return ArchitectureType.MICROSERVICES
+
+        # Any unrecognised or missing value with 2+ services is microservices.
+        # The LLM often returns "distributed", "multi-service", "unknown", or
+        # omits the field entirely — all of these mean microservices when we
+        # already detected multiple services.
+        if service_count >= 2:
+            return ArchitectureType.MICROSERVICES
+
         return ArchitectureType.UNKNOWN
 
     def _extract_architecture_report_args(self, result: dict) -> dict[str, Any] | None:
@@ -496,15 +1238,25 @@ class CodeIntelligenceAgent(BaseAgent):
 
         return None
 
-    def _extract_tool_json_artifacts(self, result: dict) -> dict[str, Any]:
-        """Collect JSON artifacts emitted by tools so we can merge missing report fields."""
+    def _extract_tool_json_artifacts(
+        self,
+        result: dict,
+        prefetched: "dict[str, str] | None" = None,
+    ) -> dict[str, Any]:
+        """Collect JSON artifacts emitted by tools so we can merge missing report fields.
+
+        Checks two sources (first-wins per key):
+        1. Structural prefetch results (extract_service_definitions, etc.) — these are the
+           authoritative skeleton produced before the LLM ran.
+        2. ToolMessages inside result["messages"] — produced by tools the LLM called.
+        """
         artifacts: dict[str, Any] = {}
 
         def _try_load_json(text: Any) -> dict[str, Any] | list[Any] | None:
             if not isinstance(text, str):
                 return None
             raw = text.strip()
-            if not raw:
+            if not raw or raw.startswith("unavailable:"):
                 return None
             for candidate in (raw, re.sub(r"```(?:json)?\s*|\s*```", "", raw).strip()):
                 for parser in (json.loads, yaml.safe_load):
@@ -516,21 +1268,69 @@ class CodeIntelligenceAgent(BaseAgent):
                         continue
             return None
 
+        _ARTIFACT_KEYS = (
+            "services_edges", "depends_on_edges", "external_services",
+            "service_count", "service_names", "service_paths", "dockerfile_map",
+        )
+
+        # 1. Pull from structural prefetch first (highest trust)
+        for tool_name in (STRUCTURAL_PREFETCH_TOOLS if prefetched else []):
+            raw = (prefetched or {}).get(tool_name, "")
+            parsed = _try_load_json(raw)
+            if isinstance(parsed, dict):
+                for key in _ARTIFACT_KEYS:
+                    if key in parsed and key not in artifacts:
+                        artifacts[key] = parsed[key]
+
+        # 2. Pull from LLM ToolMessages (may enrich or fill gaps)
         for msg in result.get("messages", []) or []:
             parsed = _try_load_json(getattr(msg, "content", ""))
             if isinstance(parsed, dict):
-                for key in ("services_edges", "depends_on_edges", "external_services", "service_count", "service_names"):
+                for key in _ARTIFACT_KEYS:
                     if key in parsed and key not in artifacts:
                         artifacts[key] = parsed[key]
-                # Keep the first useful artifact set; tool messages are ordered.
-                if "depends_on_edges" in artifacts or "external_services" in artifacts:
-                    break
+
+        # 3. Parse syft SBOM packages for deterministic dependency population.
+        #    get_dependencies returns [{name, version, type}, ...] as a JSON array.
+        raw_deps = (prefetched or {}).get("get_dependencies", "")
+        if raw_deps and not raw_deps.startswith("Syft not available"):
+            deps_parsed = _try_load_json(raw_deps)
+            if isinstance(deps_parsed, list) and deps_parsed:
+                artifacts["sbom_packages"] = deps_parsed
+                logger.info("[code_intelligence] sbom_packages: %d packages loaded", len(deps_parsed))
+            else:
+                logger.warning("[code_intelligence] sbom_packages: _try_load_json failed on get_dependencies (raw[:100]=%r)", raw_deps[:100])
+        elif raw_deps:
+            logger.info("[code_intelligence] sbom_packages: syft not available (clone_succeeded=False)")
+
+        logger.info(
+            "[code_intelligence] tool_artifacts: service_names=%d sbom=%d edges=%d ext_svcs=%d",
+            len(artifacts.get("service_names") or []),
+            len(artifacts.get("sbom_packages") or []),
+            len(artifacts.get("services_edges") or []) + len(artifacts.get("depends_on_edges") or []),
+            len(artifacts.get("external_services") or []),
+        )
 
         return artifacts
 
     # ------------------------------------------------------------------
     # Debug helpers
     # ------------------------------------------------------------------
+
+    def _save_normalized_output(self, report: "ArchitectureReport", repo_url: str) -> None:
+        """Save post-normalization ArchitectureReport for debugging."""
+        try:
+            project_root = Path(__file__).resolve().parents[4]
+            output_dir = project_root / "debug_output" / "code_intelligence"
+            output_dir.mkdir(parents=True, exist_ok=True)
+            repo_slug = re.sub(r"[^\w-]", "_", repo_url.rstrip("/").split("/")[-1] or "unknown_repo")
+            timestamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d_%H%M%S")
+            output_file = output_dir / f"{timestamp}_{repo_slug}_normalized.json"
+            with open(output_file, "w", encoding="utf-8") as fh:
+                json.dump(report.model_dump(), fh, indent=2, ensure_ascii=False)
+            logger.info("[code_intelligence] normalized report saved → %s", output_file)
+        except Exception as exc:
+            logger.warning("[code_intelligence] could not save normalized output: %s", exc)
 
     def _save_raw_output(self, result: dict, repo_url: str) -> None:
         """Persist the raw agent result to a local file for debugging.
@@ -589,11 +1389,16 @@ class CodeIntelligenceAgent(BaseAgent):
                 "[code_intelligence] could not save raw output: %s", save_exc
             )
     
-    def _parse_response(self, result: dict) -> ArchitectureReport:
+    def _parse_response(
+        self,
+        result: dict,
+        prefetched: "dict[str, str] | None" = None,
+        parsed_service_data: "dict[str, dict] | None" = None,
+    ) -> ArchitectureReport:
         """Parse agent response into ArchitectureReport."""
         architecture_report = None
         data = self._extract_architecture_report_args(result)
-        tool_artifacts = self._extract_tool_json_artifacts(result)
+        tool_artifacts = self._extract_tool_json_artifacts(result, prefetched)
 
         if "structured_response" in result and isinstance(
             result["structured_response"], ArchitectureReport
@@ -647,6 +1452,23 @@ class CodeIntelligenceAgent(BaseAgent):
                 data["services_edges"] = tool_artifacts.get("depends_on_edges", [])
             if not data.get("external_services") and tool_artifacts.get("external_services"):
                 data["external_services"] = tool_artifacts.get("external_services", [])
+            # Augment sparse LLM service list with names discovered by extract_service_definitions.
+            # The LLM TOOLCALL JSON is often truncated, leaving only 1-2 generic placeholder names.
+            # service_names is a flat list already collected from the tool message.
+            service_names_from_tools = tool_artifacts.get("service_names", [])
+            if isinstance(service_names_from_tools, list) and service_names_from_tools:
+                existing_lower = {
+                    str(s.get("name", "")).lower()
+                    for s in data.get("services", [])
+                    if isinstance(s, dict)
+                }
+                missing = [
+                    {"name": n}
+                    for n in service_names_from_tools
+                    if str(n).lower() not in existing_lower
+                ]
+                if missing:
+                    data["services"] = list(data.get("services", [])) + missing
 
         if data is not None and architecture_report is None:
             try:
@@ -969,42 +1791,6 @@ class CodeIntelligenceAgent(BaseAgent):
                                 port_set.add(p)
                     top_exposed_ports = sorted(port_set)
 
-                # Compute workload profiles from services and edges
-                services_workload_profiles = []
-                if (data.get("architecture_type") == "microservices" or len(services) >= 2) and services:
-                    # Calculate in-degree for each service
-                    in_degree = {svc["name"]: 0 for svc in services}
-                    for edge in services_edges:
-                        if edge.service_to in in_degree:
-                            in_degree[edge.service_to] += 1
-
-                    # Get workload profiles from LLM response if available
-                    llm_profiles = data.get("services_workload_profiles", [])
-                    llm_profile_map = {p.get("service_name"): p for p in llm_profiles}
-
-                    for svc in services:
-                        svc_name = svc["name"]
-                        llm_profile = llm_profile_map.get(svc_name, {})
-
-                        # Import the new classes
-                        from backend.shared.schemas.pipeline_state import ServiceWorkloadProfile, WorkloadType
-
-                        profile = ServiceWorkloadProfile(
-                            service_name=svc_name,
-                            workload_type=llm_profile.get("workload_type", WorkloadType.BALANCED),
-                            estimated_qps=float(llm_profile.get("estimated_qps", 100.0)),
-                            in_degree=in_degree.get(svc_name, 0),
-                            out_degree=sum(1 for e in services_edges if e.service_from == svc_name),
-                            criticality_score=float(llm_profile.get("criticality_score", 0.0)),
-                            is_bottleneck=llm_profile.get("is_bottleneck", False),
-                            is_hot_path=llm_profile.get("is_hot_path", False),
-                            recommended_replicas=int(llm_profile.get("recommended_replicas", 1)),
-                            recommended_cpu=llm_profile.get("recommended_cpu", "0.25"),
-                            recommended_memory=llm_profile.get("recommended_memory", "256Mi"),
-                            notes=llm_profile.get("notes", ""),
-                        )
-                        services_workload_profiles.append(profile)
-
                 architecture_report = ArchitectureReport(
                     languages         = data.get("languages", []),
                     primary_language  = data.get("primary_language", ""),
@@ -1016,7 +1802,7 @@ class CodeIntelligenceAgent(BaseAgent):
                     ),
                     services          = services,
                     services_edges    = services_edges,
-                    services_workload_profiles = services_workload_profiles,
+                    services_workload_profiles = [],
                     dependencies      = inferred_dependencies,
                     required_env_vars = data.get("required_env_vars", []),
                     Optional_env_vars = data.get("Optional_env_vars", []),
@@ -1052,8 +1838,7 @@ class CodeIntelligenceAgent(BaseAgent):
                     ingress_routes    = data.get("ingress_routes", []),
                     security_specs    = data.get("security_specs", {}),
                     node_affinity_specs = data.get("node_affinity_specs", []),
-                    container_registry = "nephelixacr.azurecr.io",  # Always Azure
-                    container_registry_secret = "acr-credentials",  # Always use this secret name
+                    container_registry = "nephelixacr.azurecr.io",
                     image_pull_policy = data.get("image_pull_policy", "IfNotPresent"),
                     api_gateway_enabled = data.get("api_gateway_enabled", False),
                     api_gateway_type = data.get("api_gateway_type", ""),
@@ -1076,8 +1861,771 @@ class CodeIntelligenceAgent(BaseAgent):
         if architecture_report is None:
             raise ValueError("Failed to extract ArchitectureReport from agent result")
 
+        # ── Final normalization (runs regardless of which parse path was taken) ─
+        # When create_agent's ToolStrategy parses ArchitectureReport as
+        # result["structured_response"], none of the data-path fixes are applied.
+        # This pass corrects the most common LLM omissions.
+        architecture_report = self._normalize_and_augment_report(
+            architecture_report, tool_artifacts, parsed_service_data
+        )
+
+        logger.info(
+            "[code_intelligence] normalized report: services=%d deps_ecosystems=%s ports=%s rv_langs=%s",
+            len(architecture_report.services),
+            sorted(architecture_report.dependencies.keys()) if architecture_report.dependencies else [],
+            architecture_report.exposed_ports or [],
+            sorted(architecture_report.runtime_versions.keys()) if architecture_report.runtime_versions else [],
+        )
 
         return architecture_report
+
+    # Framework → programming language mapping used by _normalize_and_augment_report
+    _FW_TO_LANG: dict[str, str] = {
+        "asp.net core": "C#", ".net": "C#", "dotnet": "C#",
+        "node.js": "JavaScript", "express": "JavaScript",
+        "next.js": "TypeScript", "react": "TypeScript",
+        "go": "Go", "gin": "Go", "fiber": "Go",
+        "python": "Python", "flask": "Python", "fastapi": "Python",
+        "django": "Python", "locust": "Python", "mkdocs": "Python",
+        "java": "Java", "spring": "Java", "spring boot": "Java",
+        "ruby on rails": "Ruby", "rails": "Ruby", "sinatra": "Ruby",
+        "rust": "Rust", "actix": "Rust",
+        "elixir": "Elixir", "phoenix": "Elixir",
+        "erlang": "Erlang",
+        "php": "PHP", "symfony": "PHP", "laravel": "PHP",
+        "kotlin": "Kotlin",
+    }
+
+    def _normalize_and_augment_report(
+        self,
+        report: "ArchitectureReport",
+        tool_artifacts: dict[str, Any],
+        parsed_service_data: "dict[str, dict] | None" = None,
+    ) -> "ArchitectureReport":
+        """
+        Post-processing pass applied to every ArchitectureReport before returning.
+
+        Fixes:
+        1. Build missing ServiceInfo entries from frameworks/package_managers dicts
+           (the LLM often truncates services[] while filling those dicts correctly).
+        2. Promote architecture_type to MICROSERVICES when 2+ services are present.
+        3. Infer has_compose / has_dockerfile / compose_path from service count.
+        4. Merge missing services_edges from tool_artifacts["depends_on_edges"].
+        5. Fill zero latencies with protocol-appropriate defaults.
+        6. Merge missing external_services from tool_artifacts["external_services"].
+        7. Remove "Dockerfile" from the languages list (it is a file format, not a language).
+        8. Detect ci_cd_platform from known fields.
+        """
+        from backend.shared.schemas.pipeline_state import (
+            ServiceInfo, ServiceEdge, ExternalService, ExternalServiceType,
+        )
+
+        # ── 1. Fill missing services from tool-sourced service_names only ───────
+        # NOTE: report.frameworks is keyed by *language* (e.g. "TypeScript": "Express"),
+        # NOT by service name — so we must NOT generate services from framework keys.
+        # Only service_names from extract_service_definitions are reliable service identifiers.
+        existing_lower = {s.name.lower() for s in report.services}
+
+        # service_paths / dockerfile_map from extract_service_definitions
+        svc_paths: dict[str, str] = tool_artifacts.get("service_paths") or {}
+
+        # Sanitize existing services: replace LLM "Unknown" sentinels with empty strings
+        # and fill empty path from the skeleton's service_paths map.
+        def _clean_svc(svc: "ServiceInfo") -> "ServiceInfo":
+            updates = {}
+            if svc.language in ("Unknown", "unknown"):
+                updates["language"] = ""
+            if svc.framework in ("Unknown", "unknown"):
+                updates["framework"] = ""
+            if not svc.path:
+                updates["path"] = svc_paths.get(svc.name, svc.name)
+            return svc.model_copy(update=updates) if updates else svc
+
+        new_services: list[ServiceInfo] = [_clean_svc(s) for s in report.services]
+        for n in tool_artifacts.get("service_names") or []:
+            svc_name = str(n)
+            if svc_name.lower() in existing_lower:
+                continue
+            path_hint = svc_paths.get(svc_name, svc_name)
+            new_services.append(ServiceInfo(
+                name=svc_name,
+                path=path_hint,
+                language="",
+                framework="",
+                entry_point="",
+                start_command="",
+                build_command="",
+                build_output_dir="",
+                exposed_ports=[],
+                dependencies={},
+            ))
+            existing_lower.add(svc_name.lower())
+
+        logger.info(
+            "[code_intelligence] augment: %d services from LLM + %d added from service_names = %d total",
+            len(report.services),
+            len(new_services) - len(report.services),
+            len(new_services),
+        )
+
+        # ── 1b. Backfill empty service fields from deterministic parse ─────────
+        # _parse_service_files extracts language/framework/ports/entry_point from
+        # Dockerfiles/manifests — treat as ground truth over LLM guesses.
+        if parsed_service_data:
+            _updated: list[ServiceInfo] = []
+            for svc in new_services:
+                det = parsed_service_data.get(svc.name, {})
+                if not det:
+                    _updated.append(svc)
+                    continue
+                patch: dict = {}
+                if not svc.language and det.get("language"):
+                    patch["language"] = det["language"]
+                if not svc.framework and det.get("framework"):
+                    patch["framework"] = det["framework"]
+                if not svc.path and det.get("path"):
+                    patch["path"] = det["path"]
+                if not svc.entry_point and det.get("entry_point"):
+                    patch["entry_point"] = det["entry_point"]
+                if not svc.start_command and det.get("start_command"):
+                    patch["start_command"] = det["start_command"]
+                if not svc.build_command and det.get("build_command"):
+                    patch["build_command"] = det["build_command"]
+                if not svc.build_output_dir and det.get("build_output_dir"):
+                    patch["build_output_dir"] = det["build_output_dir"]
+                if not svc.exposed_ports and det.get("exposed_ports"):
+                    patch["exposed_ports"] = det["exposed_ports"]
+                # Backfill dependencies from manifest parse when LLM left them empty
+                if not svc.dependencies and det.get("dependencies"):
+                    patch["dependencies"] = det["dependencies"]
+                _updated.append(svc.model_copy(update=patch) if patch else svc)
+            new_services = _updated
+
+        # ── 2. Fix architecture_type ──────────────────────────────────────────
+        arch_type = report.architecture_type
+        if arch_type == ArchitectureType.UNKNOWN and len(new_services) >= 2:
+            arch_type = ArchitectureType.MICROSERVICES
+
+        # ── 3. has_compose / has_dockerfile ───────────────────────────────────
+        has_compose = report.has_compose or len(new_services) >= 2
+        has_dockerfile = report.has_dockerfile or has_compose or report.build_tool == "docker"
+        compose_path = report.compose_path or ("docker-compose.yml" if has_compose else "")
+        build_tool = report.build_tool or ("docker" if has_dockerfile else "")
+
+        # ── 4 & 5. services_edges — prefer structural edges, merge metrics ───────
+        # Build a lookup from the richer structural edges produced by
+        # analyze_inter_service_communication (has protocol, pattern, latency, criticality).
+        # depends_on_edges (from extract_service_definitions) only has service names.
+        structural_edge_map: dict[tuple[str, str], dict] = {}
+        for e in (tool_artifacts.get("services_edges") or []):
+            if isinstance(e, dict):
+                key = (e.get("service_from", ""), e.get("service_to", ""))
+                structural_edge_map[key] = e
+
+        edges: list[ServiceEdge] = list(report.services_edges)
+
+        if edges:
+            # LLM produced edges — fill any zero-valued metrics from structural data
+            merged: list[ServiceEdge] = []
+            for edge in edges:
+                key = (edge.service_from, edge.service_to)
+                s = structural_edge_map.get(key, {})
+                update: dict = {}
+                if not edge.protocol and s.get("protocol"):
+                    update["protocol"] = s["protocol"]
+                if edge.communication_pattern in ("sync_http", "") and s.get("communication_pattern"):
+                    update["communication_pattern"] = s["communication_pattern"]
+                if edge.avg_latency_ms == 0.0 and s.get("avg_latency_ms"):
+                    update["avg_latency_ms"] = float(s["avg_latency_ms"])
+                if edge.p99_latency_ms == 0.0 and s.get("p99_latency_ms"):
+                    update["p99_latency_ms"] = float(s["p99_latency_ms"])
+                if edge.frequency_per_sec == 0.0 and s.get("frequency_per_sec"):
+                    update["frequency_per_sec"] = float(s["frequency_per_sec"])
+                if edge.data_size_kb == 0.0 and s.get("data_size_kb"):
+                    update["data_size_kb"] = float(s["data_size_kb"])
+                if not edge.is_critical and s.get("is_critical"):
+                    update["is_critical"] = bool(s["is_critical"])
+                if edge.request_size_kb == 0.0 and s.get("request_size_kb"):
+                    update["request_size_kb"] = float(s["request_size_kb"])
+                if edge.response_size_kb == 0.0 and s.get("response_size_kb"):
+                    update["response_size_kb"] = float(s["response_size_kb"])
+                merged.append(edge.model_copy(update=update) if update else edge)
+            edges = merged
+        else:
+            # No LLM edges — use structural edges directly (best available data)
+            for e in (structural_edge_map.values() or tool_artifacts.get("depends_on_edges") or []):
+                if not isinstance(e, dict):
+                    continue
+                try:
+                    proto = e.get("protocol", "http")
+                    proto_lc = proto.lower()
+                    avg_ms = float(e.get("avg_latency_ms") or (
+                        5.0 if ("grpc" in proto_lc or "rpc" in proto_lc) else
+                        2.0 if ("redis" in proto_lc or "cache" in proto_lc) else
+                        100.0 if ("kafka" in proto_lc or "queue" in proto_lc or "amqp" in proto_lc) else
+                        50.0
+                    ))
+                    edges.append(ServiceEdge(
+                        service_from=e.get("service_from", ""),
+                        service_to=e.get("service_to", ""),
+                        protocol=proto,
+                        frequency_per_sec=float(e.get("frequency_per_sec") or 1.0),
+                        data_size_kb=float(e.get("data_size_kb") or 5.0),
+                        is_critical=bool(e.get("is_critical", False)),
+                        communication_pattern=e.get("communication_pattern", "sync_http"),
+                        avg_latency_ms=avg_ms,
+                        p99_latency_ms=float(e.get("p99_latency_ms") or avg_ms * 4),
+                        request_size_kb=float(e.get("request_size_kb") or 2.0),
+                        response_size_kb=float(e.get("response_size_kb") or 3.0),
+                    ))
+                except Exception:
+                    pass
+
+        # Fill any remaining zero latencies with protocol-appropriate defaults
+        fixed_edges: list[ServiceEdge] = []
+        for edge in edges:
+            if edge.avg_latency_ms == 0.0 and edge.p99_latency_ms == 0.0:
+                proto_lc = (edge.protocol or "").lower()
+                avg = (
+                    5.0 if ("grpc" in proto_lc or "rpc" in proto_lc) else
+                    2.0 if ("redis" in proto_lc or "cache" in proto_lc) else
+                    100.0 if ("kafka" in proto_lc or "queue" in proto_lc) else
+                    50.0
+                )
+                edge = edge.model_copy(update={"avg_latency_ms": avg, "p99_latency_ms": avg * 4})
+            fixed_edges.append(edge)
+
+        # ── 4b. Filter garbage edges ──────────────────────────────────────────
+        # analyze_inter_service_communication sometimes emits env-var names, file
+        # paths, or shell assignments as service_to values.  Only keep edges where
+        # both endpoints are known service names.
+        _known_names = {s.name.lower() for s in new_services}
+        fixed_edges = [
+            e for e in fixed_edges
+            if e.service_from.lower() in _known_names
+            and e.service_to.lower() in _known_names
+            and e.service_from.lower() != e.service_to.lower()
+        ]
+
+        # ── 6. external_services — merge from tool artifacts ──────────────────
+        ext_svcs: list[ExternalService] = list(report.external_services)
+        existing_ext = {s.name.lower() for s in ext_svcs}
+        _EXT_TYPE_MAP: dict[str, ExternalServiceType] = {
+            "queue": ExternalServiceType.QUEUE,
+            "cache": ExternalServiceType.CACHE,
+            "database": ExternalServiceType.DATABASE,
+            "monitoring": ExternalServiceType.MONITORING,
+            "tracing": ExternalServiceType.TRACING,
+            "storage": ExternalServiceType.STORAGE,
+            "search": ExternalServiceType.SEARCH,
+        }
+        for item in tool_artifacts.get("external_services") or []:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name", "")
+            if not name or name.lower() in existing_ext:
+                continue
+            svc_type = _EXT_TYPE_MAP.get(
+                (item.get("type") or "").lower(), ExternalServiceType.MONITORING
+            )
+            ext_svcs.append(ExternalService(
+                type=svc_type, name=name, version=item.get("version", "")
+            ))
+            existing_ext.add(name.lower())
+
+        # ── 7. Strip non-programming languages ────────────────────────────────
+        # GitHub reports file formats and build tools as "languages" (Makefile,
+        # Jinja, CMake, etc.).  Only keep actual programming languages.
+        _NON_LANGUAGES = {
+            "dockerfile", "makefile", "jinja", "cmake", "shell", "batchfile",
+            "css", "scss", "less", "html", "svg", "yaml", "json", "toml",
+            "markdown", "text", "nix", "hcl", "terraform",
+        }
+        languages = [l for l in report.languages if l.lower() not in _NON_LANGUAGES]
+
+        # Also strip non-language keys from frameworks / package_managers maps
+        # (the LLM sometimes copies every GitHub language including Jinja, Makefile…)
+        frameworks = {
+            k: v for k, v in report.frameworks.items()
+            if k.lower() not in _NON_LANGUAGES and v and v.lower() not in ("none", "unknown", "")
+        }
+        package_managers = {
+            k: v for k, v in report.package_managers.items()
+            if k.lower() not in _NON_LANGUAGES and v and v.lower() not in ("none", "unknown", "")
+        }
+        # runtime_versions: only keep keys that are actual programming language names.
+        # The LLM sometimes puts package names (e.g. "python-package") or ecosystem
+        # names as keys when it can't find a clean version tag.
+        _VALID_LANG_RV = {
+            "python", "typescript", "javascript", "go", "java", "kotlin",
+            "c#", "ruby", "php", "rust", "elixir", "erlang", "swift",
+            "c++", "scala", "haskell", "perl", "r", "dart", "lua",
+        }
+        # Languages whose versions must contain a '.' (e.g. Kotlin 2.1, not JVM target '8' or '11').
+        # Node-style single-number versions (22, 24) are valid for JS/TS, so those are exempted.
+        _DOTTED_VERSION_LANGS = {"kotlin", "elixir", "erlang", "rust", "php", "ruby", "swift",
+                                 "haskell", "scala", "perl", "dart", "lua", "c++", "c#"}
+        runtime_versions = {
+            k: v for k, v in report.runtime_versions.items()
+            if k.lower() in _VALID_LANG_RV
+            and v and str(v).lower() not in ("none", "unknown", "")
+            and str(v)[0].isdigit()  # version tags always start with a digit
+            and (k.lower() not in _DOTTED_VERSION_LANGS or "." in str(v))
+        }
+
+        # ── 7b. Deduplicate languages (preserve order, case-insensitive) ───────
+        _seen_langs: set[str] = set()
+        _deduped: list[str] = []
+        for _lang in languages:
+            if _lang.lower() not in _seen_langs:
+                _seen_langs.add(_lang.lower())
+                _deduped.append(_lang)
+        languages = _deduped
+
+        # ── 7c. Override runtime_versions with deterministic Dockerfile FROM tags ─
+        # Dockerfile-derived versions are ground truth; always prefer them over
+        # LLM guesses (which tend to be hallucinated future versions).
+        if parsed_service_data:
+            _merged_rv = dict(runtime_versions)
+            for _det in parsed_service_data.values():
+                _lang = _det.get("language", "")
+                _ver  = _det.get("runtime_version", "")
+                if _lang and _ver:
+                    _merged_rv[_lang] = _ver  # override LLM version
+            runtime_versions = _merged_rv
+
+        # ── 7d. Rebuild frameworks/package_managers from deterministic service data ─
+        # new_services now has language+framework set from Dockerfiles (step 1b).
+        # Overwrite LLM-hallucinated entries with ground-truth values; fill gaps.
+        _default_pm_map: dict[str, str] = {
+            "Go": "go mod", "Python": "pip", "JavaScript": "npm",
+            "TypeScript": "npm", "Java": "maven", "Kotlin": "gradle",
+            "C#": "nuget", "PHP": "composer", "Ruby": "bundler",
+            "Rust": "cargo", "Elixir": "mix",
+        }
+        for svc in new_services:
+            _l = svc.language
+            if not _l or _l.lower() in _NON_LANGUAGES:
+                continue
+            _f = svc.framework
+            if _f and _l not in frameworks:
+                frameworks[_l] = _f
+            if _l not in package_managers and _l in _default_pm_map:
+                package_managers[_l] = _default_pm_map[_l]
+
+        # ── 8. Detect ci_cd_platform ──────────────────────────────────────────
+        ci_cd = report.ci_cd_platform
+        if not ci_cd:
+            # Infer from repo structure hints in tool_artifacts or service_names
+            if any("github" in str(v).lower() for v in tool_artifacts.values()):
+                ci_cd = "github_actions"
+
+        # ── 8a. Build dependencies dict from syft SBOM packages ──────────────────
+        # Syft is the authoritative source — always prefer it when available.
+        # The LLM's dependencies field is unreliable: it may contain shell error
+        # messages from the fallback manifest parser or hallucinated package names.
+        _SBOM_TYPE_TO_ECOSYSTEM: dict[str, str] = {
+            "python":        "python",
+            "pip":           "python",
+            "wheel":         "python",
+            "egg":           "python",
+            "npm":           "node",
+            "yarn":          "node",
+            "go-module":     "go",
+            "gem":           "ruby",
+            "cargo":         "rust",
+            "rust-crate":    "rust",
+            "java-archive":  "java",
+            "maven-jar":     "java",
+            "jar":           "java",
+            "php-composer":  "php",
+            "dotnet":        "dotnet",
+        }
+        sbom_packages = tool_artifacts.get("sbom_packages") or []
+        if sbom_packages:
+            # Always prefer syft SBOM over LLM output
+            _deps_by_ecosystem: dict[str, dict[str, str]] = {}
+            for _pkg in sbom_packages:
+                _pname = _pkg.get("name", "")
+                _pver  = _pkg.get("version", "")
+                _ptype = (_pkg.get("type", "") or "").lower()
+                if not _pname:
+                    continue
+                _eco = _SBOM_TYPE_TO_ECOSYSTEM.get(_ptype, _ptype) or "other"
+                _deps_by_ecosystem.setdefault(_eco, {})[_pname] = _pver
+            if _deps_by_ecosystem:
+                logger.info(
+                    "[code_intelligence] dependencies: using syft SBOM (%d packages, %d ecosystems)",
+                    len(sbom_packages), len(_deps_by_ecosystem),
+                )
+                dependencies = dict(_deps_by_ecosystem)
+            else:
+                dependencies = {}
+        else:
+            # No syft data — keep LLM output only if it looks valid (no shell errors)
+            _raw_llm_deps = dict(report.dependencies)
+            _ERROR_TOKENS = ("cat:", "command terminated", "no such file", "permission denied")
+            _has_garbage = any(
+                any(t in str(k).lower() or t in str(v).lower() for t in _ERROR_TOKENS)
+                for k, v in _raw_llm_deps.items()
+            )
+            dependencies = {} if _has_garbage else _raw_llm_deps
+            if _has_garbage:
+                logger.warning(
+                    "[code_intelligence] dependencies: LLM output contained shell errors — cleared"
+                )
+
+        # ── 8b. Aggregate exposed_ports across all services ────────────────────
+        # Top-level exposed_ports is the union of per-service EXPOSE directives.
+        # Use LLM's list only when no service-level data is available.
+        _seen_ports: set[int] = set()
+        _all_ports: list[int] = []
+        for _svc in new_services:
+            for _p in (_svc.exposed_ports or []):
+                if _p not in _seen_ports:
+                    _seen_ports.add(_p)
+                    _all_ports.append(_p)
+        exposed_ports = sorted(_all_ports) if _all_ports else list(report.exposed_ports)
+
+        # ── 9. Compute workload profiles from finalized topology ───────────────
+        # Always run here (after edges are fixed) so we get consistent profiles
+        # regardless of which parse path was taken (structured_response vs data dict).
+        from backend.shared.schemas.pipeline_state import ServiceWorkloadProfile, WorkloadType
+
+        _in_deg:   dict[str, int]   = {s.name: 0   for s in new_services}
+        _out_deg:  dict[str, int]   = {s.name: 0   for s in new_services}
+        _crit_in:  dict[str, int]   = {s.name: 0   for s in new_services}
+        _qps_in:   dict[str, float] = {s.name: 0.0 for s in new_services}
+        for _e in fixed_edges:
+            if _e.service_to in _in_deg:
+                _in_deg[_e.service_to]  += 1
+                _qps_in[_e.service_to]  += _e.frequency_per_sec
+                if _e.is_critical:
+                    _crit_in[_e.service_to] += 1
+            if _e.service_from in _out_deg:
+                _out_deg[_e.service_from] += 1
+
+        _MEM_KW  = {"redis", "valkey", "memcach", "cache", "session", "store", "-db",
+                    "database", "postgres", "mysql", "mongo", "sqlite"}
+        _IO_KW   = {"kafka", "queue", "broker", "stream", "collect", "export",
+                    "monitor", "trace", "search", "elastic", "metric", "log",
+                    "sink", "forwarder", "relay", "proxy", "gateway"}
+        # Generic compute-heavy patterns — avoids repo-specific names like "locust","fraud"
+        _CPU_KW  = {"worker", "processor", "compute", "inference", "llm", "ml",
+                    "ai", "crunch", "compress", "encrypt", "render", "transform",
+                    "batch", "job", "task", "pipeline"}
+        _LANG_IO = {"Python", "JavaScript", "TypeScript", "Ruby", "PHP", "Elixir"}
+        _LANG_CPU = {"Go", "Rust", "C++", "Java", "Kotlin", "C#"}
+
+        workload_profiles: list[ServiceWorkloadProfile] = []
+        for _svc in new_services:
+            _n  = _svc.name
+            _nl = _n.lower()
+            _lang = _svc.language or ""
+
+            if any(_w in _nl for _w in _MEM_KW):
+                _wtype = WorkloadType.MEMORY_BOUND
+            elif any(_w in _nl for _w in _IO_KW):
+                _wtype = WorkloadType.IO_BOUND
+            elif any(_w in _nl for _w in _CPU_KW):
+                _wtype = WorkloadType.CPU_BOUND
+            elif _lang in _LANG_CPU:
+                _wtype = WorkloadType.CPU_BOUND
+            elif _lang in _LANG_IO:
+                _wtype = WorkloadType.IO_BOUND
+            else:
+                _wtype = WorkloadType.BALANCED
+
+            _ind  = _in_deg.get(_n, 0)
+            _outd = _out_deg.get(_n, 0)
+            _crit = _crit_in.get(_n, 0)
+            _qps  = _qps_in.get(_n, 0.0)
+            _crit_score = round(_crit / max(_ind, 1), 2)
+            _is_bn      = _ind >= 5
+            _is_hp      = _crit_score >= 0.5
+
+            # Scale replicas with incoming QPS
+            _replicas = 3 if _qps >= 50 else 2 if _qps >= 15 else 1
+
+            # CPU / memory by workload and language
+            if _wtype == WorkloadType.MEMORY_BOUND:
+                _cpu, _mem = "0.25", "512Mi"
+            elif _wtype == WorkloadType.CPU_BOUND or _lang in ("Java", "Kotlin", "C#"):
+                _cpu, _mem = "0.5", "512Mi"
+            else:
+                _cpu, _mem = "0.25", "256Mi"
+
+            # Bump resources for high-traffic services
+            if _replicas >= 3:
+                _cpu = "0.5"
+                _mem = "512Mi"
+
+            workload_profiles.append(ServiceWorkloadProfile(
+                service_name      = _n,
+                workload_type     = _wtype,
+                estimated_qps     = max(_qps, 5.0),
+                in_degree         = _ind,
+                out_degree        = _outd,
+                criticality_score = _crit_score,
+                is_bottleneck     = _is_bn,
+                is_hot_path       = _is_hp,
+                recommended_replicas = _replicas,
+                recommended_cpu      = _cpu,
+                recommended_memory   = _mem,
+                notes = "",
+            ))
+
+        # ── 10. Backfill exposed_ports with language defaults ────────────────────
+        # When the grep batch found no EXPOSE and Dockerfile parse missed it,
+        # fall back to canonical port conventions so K8s Services have valid ports.
+        _DEFAULT_PORT: dict[str, int] = {
+            "Go": 8080, "Python": 8080, "TypeScript": 3000, "JavaScript": 3000,
+            "Java": 8080, "Kotlin": 8080, "C#": 8080, "Rust": 8080,
+            "PHP": 80, "Ruby": 3000, "Elixir": 4000,
+        }
+        _backfilled_svcs: list[ServiceInfo] = []
+        for _svc in new_services:
+            if not _svc.exposed_ports and _svc.language in _DEFAULT_PORT:
+                _svc = _svc.model_copy(
+                    update={"exposed_ports": [_DEFAULT_PORT[_svc.language]]}
+                )
+            _backfilled_svcs.append(_svc)
+        new_services = _backfilled_svcs
+
+        # Re-aggregate top-level exposed_ports after port backfill
+        _seen_p2: set[int] = set()
+        _all_p2: list[int] = []
+        for _svc in new_services:
+            for _p in (_svc.exposed_ports or []):
+                if _p not in _seen_p2:
+                    _seen_p2.add(_p)
+                    _all_p2.append(_p)
+        if _all_p2:
+            exposed_ports = sorted(_all_p2)
+
+        # ── 11. Generate storage_specs from external services ─────────────────────
+        # Stateful services (DB, cache, queue, search) need PVCs.  Derive specs
+        # from the external_services list rather than relying on LLM output.
+        from backend.shared.schemas.pipeline_state import StorageSpec, IngressRoute, NodeAffinitySpec
+
+        existing_storage_names = {s.service_name for s in report.storage_specs}
+        storage_specs: list[StorageSpec] = list(report.storage_specs)
+
+        _EXT_STORAGE: dict = {
+            # type → (mount_path, size, storage_class, access_mode)
+            "database":  ("/var/lib/data",                  "20Gi", "premium",  "ReadWriteOnce"),
+            "cache":     ("/data",                           "5Gi",  "standard", "ReadWriteOnce"),
+            "queue":     ("/var/lib/data",                   "20Gi", "standard", "ReadWriteOnce"),
+            "search":    ("/usr/share/data",                 "30Gi", "standard", "ReadWriteOnce"),
+            "monitoring":("/prometheus",                     "10Gi", "standard", "ReadWriteOnce"),
+            "tracing":   ("/badger",                         "10Gi", "standard", "ReadWriteOnce"),
+            "storage":   ("/data",                           "50Gi", "standard", "ReadWriteMany"),
+        }
+        for _ext in ext_svcs:
+            if _ext.name in existing_storage_names:
+                continue
+            _stype = str(_ext.type.value if hasattr(_ext.type, "value") else _ext.type).lower()
+            if _stype in _EXT_STORAGE:
+                _mp, _sz, _sc, _am = _EXT_STORAGE[_stype]
+                storage_specs.append(StorageSpec(
+                    service_name=_ext.name,
+                    mount_path=_mp,
+                    size=_sz,
+                    storage_class=_sc,
+                    access_mode=_am,
+                    retention_on_delete=(_stype == "database"),
+                ))
+                existing_storage_names.add(_ext.name)
+
+        logger.info(
+            "[code_intelligence] storage_specs: %d entries (%d from external services)",
+            len(storage_specs),
+            len(storage_specs) - len(report.storage_specs),
+        )
+
+        # ── 12. Generate ingress_routes from gateway edges ────────────────────────
+        # Any service directly reachable from the proxy/gateway becomes a route.
+        ingress_routes: list[IngressRoute] = list(report.ingress_routes)
+        existing_route_svcs = {r.service_name for r in ingress_routes}
+
+        _proxy_names = {
+            _s.name for _s in new_services
+            if any(_h in _s.name.lower() for _h in {"proxy", "gateway", "router", "ingress", "lb", "edge"})
+        }
+
+        # Build a port lookup from finalized services
+        _svc_port_map: dict[str, int] = {
+            _s.name: (_s.exposed_ports[0] if _s.exposed_ports else 8080)
+            for _s in new_services
+        }
+
+        # Identify the primary frontend: the web-language service that receives
+        # the most traffic from the proxy.  It gets path "/"; all others get "/{name}".
+        # This generalizes across repos regardless of what the service is named.
+        _web_langs = {"TypeScript", "JavaScript", "PHP", "Ruby", "Python", "Elixir"}
+        _proxy_targets_from_edges = [
+            e.service_to for e in fixed_edges if e.service_from in _proxy_names
+        ]
+        _web_targets = [
+            t for t in _proxy_targets_from_edges
+            if any(s.name == t and s.language in _web_langs for s in new_services)
+        ]
+        # The web-language service with the most outbound edges is the main frontend
+        _main_frontend: str | None = None
+        if _web_targets:
+            _out_counts = {n: _out_deg.get(n, 0) for n in set(_web_targets)}
+            _main_frontend = max(_out_counts, key=lambda k: _out_counts[k])
+
+        for _edge in fixed_edges:
+            if _edge.service_from not in _proxy_names:
+                continue
+            _target = _edge.service_to
+            if _target in existing_route_svcs:
+                continue
+            _port = _svc_port_map.get(_target, 8080)
+            _proto = ["grpc"] if _edge.protocol in ("grpc", "rpc") else ["http", "https"]
+            _path = "/" if _target == _main_frontend else f"/{_target}"
+            ingress_routes.append(IngressRoute(
+                path=_path,
+                service_name=_target,
+                service_port=_port,
+                protocols=_proto,
+                tls_enabled=False,
+                auth_required=False,
+            ))
+            existing_route_svcs.add(_target)
+
+        logger.info("[code_intelligence] ingress_routes: %d routes", len(ingress_routes))
+
+        # ── 13. Generate node_affinity_specs from workload profiles ───────────────
+        node_affinity_specs: list[NodeAffinitySpec] = list(report.node_affinity_specs)
+        existing_affinity_svcs = {n.service_name for n in node_affinity_specs}
+
+        _POOL_BY_WORKLOAD: dict[str, str] = {
+            "cpu_bound":    "compute-optimized",
+            "memory_bound": "memory-optimized",
+            "io_bound":     "general",
+            "balanced":     "general",
+        }
+        for _prof in workload_profiles:
+            if _prof.service_name in existing_affinity_svcs:
+                continue
+            _wtype_str = str(
+                _prof.workload_type.value if hasattr(_prof.workload_type, "value")
+                else _prof.workload_type
+            ).lower()
+            node_affinity_specs.append(NodeAffinitySpec(
+                service_name=_prof.service_name,
+                node_pool=_POOL_BY_WORKLOAD.get(_wtype_str, "general"),
+                zone_spread=_prof.recommended_replicas >= 2,
+                data_locality=_wtype_str == "memory_bound",
+                gpu_required="llm" in _prof.service_name.lower(),
+            ))
+            existing_affinity_svcs.add(_prof.service_name)
+
+        # ── 14. Set report-level health_endpoint ─────────────────────────────────
+        # Use HEALTHCHECK CMD from Dockerfile when available; otherwise default
+        # to the most common health path observed across all services.
+        health_endpoint = report.health_endpoint
+        if not health_endpoint and parsed_service_data:
+            _hc_paths: list[str] = []
+            for _det in parsed_service_data.values():
+                _hc_line = _det.get("healthcheck_line", "")
+                if not _hc_line:
+                    continue
+                # Extract URL path from: HEALTHCHECK --interval=5s CMD curl http://localhost:8080/health
+                _hc_m = re.search(r'https?://[^/\s]+(/[^\s"\']*)', _hc_line)
+                if _hc_m:
+                    _hc_paths.append(_hc_m.group(1))
+            if _hc_paths:
+                # Use the most common path
+                health_endpoint = max(set(_hc_paths), key=_hc_paths.count)
+
+        if not health_endpoint:
+            # Universal default — works for Go, Python, Java, Node, .NET
+            health_endpoint = "/health"
+
+        # ── 15. Detect API gateway type and enable HPA deterministically ─────────
+        # Always scan services — never use the LLM's value directly, since the LLM
+        # alternates between 'nginx'/'Envoy'/'kong'/'' across runs.
+        # Match proxy/gateway services by name first (high confidence), then
+        # fall back to entry_point scanning only for services whose name already
+        # suggests a routing role — avoids false positives from static-file nginx
+        # servers (e.g. image-provider) being labelled as the API gateway.
+        _PROXY_NAME_HINTS = {"proxy", "gateway", "router", "ingress", "edge", "lb"}
+        _GW_KEYWORDS: list[tuple[str, str]] = [
+            ("envoy",   "envoy"),
+            ("traefik", "traefik"),
+            ("kong",    "kong"),
+            ("istio",   "istio"),
+            ("nginx",   "nginx"),
+        ]
+        api_gateway_enabled = False
+        api_gateway_type    = ""
+        for _svc in new_services:
+            _name_lc = _svc.name.lower()
+            _is_proxy_name = any(_h in _name_lc for _h in _PROXY_NAME_HINTS)
+            _haystack = f"{_name_lc} {_svc.entry_point} {_svc.start_command}".lower()
+            # Also include raw Dockerfile content for proxy-named services
+            if _is_proxy_name and parsed_service_data and _svc.name in parsed_service_data:
+                _haystack += " " + parsed_service_data[_svc.name].get("dockerfile", "").lower()
+            for _kw, _gw in _GW_KEYWORDS:
+                # For non-proxy-named services only match on the service name itself
+                if _kw in _name_lc or (_is_proxy_name and _kw in _haystack):
+                    api_gateway_enabled = True
+                    api_gateway_type    = _gw
+                    logger.info(
+                        "[code_intelligence] api_gateway: matched %r via service %r (name_match=%s, proxy_haystack_match=%s)",
+                        _gw, _svc.name, _kw in _name_lc, _is_proxy_name and _kw in _haystack,
+                    )
+                    break
+            if api_gateway_enabled:
+                break
+        # Fall back to LLM assessment only if deterministic scan found nothing
+        if not api_gateway_enabled:
+            logger.info(
+                "[code_intelligence] api_gateway: deterministic scan found nothing; "
+                "falling back to LLM (enabled=%s type=%r)",
+                report.api_gateway_enabled, report.api_gateway_type,
+            )
+            api_gateway_enabled = report.api_gateway_enabled
+            api_gateway_type    = report.api_gateway_type or ""
+        logger.info(
+            "[code_intelligence] api_gateway final: enabled=%s type=%r",
+            api_gateway_enabled, api_gateway_type,
+        )
+
+        # HPA: enable whenever any service needs 2+ replicas based on topology.
+        enable_hpa = report.enable_hpa or any(
+            p.recommended_replicas >= 2 for p in workload_profiles
+        )
+
+        return report.model_copy(update={
+            "services":                    new_services,
+            "architecture_type":           arch_type,
+            "has_compose":                 has_compose,
+            "has_dockerfile":              has_dockerfile,
+            "compose_path":               compose_path,
+            "build_tool":                  build_tool,
+            "services_edges":              fixed_edges,
+            "services_workload_profiles":  workload_profiles,
+            "external_services":           ext_svcs,
+            "languages":                   languages,
+            "frameworks":                  frameworks,
+            "package_managers":            package_managers,
+            "runtime_versions":            runtime_versions,
+            "dependencies":                dependencies,
+            "exposed_ports":               exposed_ports,
+            "ci_cd_platform":              ci_cd,
+            "api_gateway_enabled":         api_gateway_enabled,
+            "api_gateway_type":            api_gateway_type,
+            "enable_hpa":                  enable_hpa,
+            "container_registry":          "nephelixacr.azurecr.io",
+            "storage_specs":               storage_specs,
+            "ingress_routes":              ingress_routes,
+            "node_affinity_specs":         node_affinity_specs,
+            "health_endpoint":             health_endpoint,
+        })
     
 if __name__ == "__main__":
     async def main():

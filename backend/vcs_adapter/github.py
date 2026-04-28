@@ -1,4 +1,5 @@
 from __future__ import annotations
+import base64
 import logging
 import os
 import time
@@ -347,26 +348,19 @@ class GitHubAdapter(BaseVCSAdapter):
         This is the single source of truth for in-container grep —
         the async search_code() wrapper delegates here.
         """
+        # BusyBox grep (used in the sandbox image) does not support --include or
+        # --exclude-dir; omit those flags and filter results in Python instead.
         result = self.exec(
-            [
-                "grep", "-rn", "-E",
-                "--include=*.py",   "--include=*.js",   "--include=*.ts",
-                "--include=*.go",   "--include=*.rs",   "--include=*.java",
-                "--include=*.php",  "--include=*.rb",   "--include=*.yml",
-                "--include=*.yaml", "--include=*.toml", "--include=*.env",
-                pattern, "/repo",
-            ],
+            ["grep", "-rn", "-E", pattern, "/repo"],
             timeout=30,
         )
-
-        if result.exit_code != 0 and result.stderr:
-            logger.warning("[github_adapter] grep error: %s", result.stderr)
-            return []
 
         return [
             line.replace("/repo/", "", 1)
             for line in result.stdout.splitlines()
-            if line.strip()
+            if ":" in line                    # skip "Binary file X matches" messages
+            and "/.git/" not in line
+            and "/node_modules/" not in line
         ][:200]
 
     # ── Syft SBOM helpers ─────────────────────────────────────────────────────
@@ -421,162 +415,148 @@ class GitHubAdapter(BaseVCSAdapter):
             tail += closers[opener]
         return tail
 
+    # Package types we care about — used both in the in-container filter script
+    # and in the fallback parser.
+    _PKG_TYPES = frozenset({
+        "npm", "gem", "python", "go-module", "cargo", "jar", "maven-jar",
+        "apk", "deb", "rpm", "wheel", "egg", "java-archive", "php-composer",
+        "rust-crate", "dotnet", "haskell", "perl", "r-package", "swift",
+    })
+    _PER_TYPE_CAP = 10  # 10 × ~10 types × ~75 bytes ≈ 7 KB — safely under PTY buffer
+
     def run_syft(self) -> dict:
         """
-        Run syft against the cloned /repo and return a parsed SBOM dict.
+        Run syft against the cloned /repo and return a filtered package list.
 
-        Strategy (avoids ANSI pollution and WebSocket truncation):
-          1. Run syft with --quiet and redirect JSON output to /tmp/syft_out.json
-             inside the container.  --quiet suppresses the progress spinner so
-             stdout stays clean.  Writing to a file sidesteps the WebSocket
-             120-second read timeout that previously caused truncation.
-          2. cat the file back via a second exec call.
-          3. Strip any residual ANSI codes before JSON extraction.
-          4. If the JSON is still malformed (e.g. partially written), attempt
-             structural repair before falling back to manifest parsing.
+        Strategy (avoids shell metacharacters entirely):
+          1. Run syft with its native file-output flag → writes SBOM to /tmp.
+             No shell piping needed; the multi-MB file stays in the container.
+          2. Write a Python filter script to /tmp using a space-free python3 -c
+             one-liner that decodes a base64 blob (base64 chars = A-Za-z0-9+/=,
+             no spaces, no shell-special chars → safe as a single tokenised arg).
+          3. Run the filter script: reads /tmp SBOM, prints slim JSON array to
+             stdout.  Only ≤ _PER_TYPE_CAP × type-count entries cross the
+             WebSocket — avoiding the truncation caused by multi-MB output.
 
         Returns {"packages": [{"name": "flask", "version": "3.1.0", "type": "python"}]}
         """
-        import os
+        from pathlib import Path as _Path
 
-        # ── Step 1: Run syft quietly into a temp file ─────────────────────────
-        # Use sh -c so we can chain commands and capture the exit code cleanly.
-        # --quiet suppresses the ANSI spinner; -o json=... writes to a file.
-        run_result = self.exec(
-            [
-                "/bin/sh", "-c",
-                "syft /repo --quiet -o json=/tmp/syft_out.json && echo SYFT_OK || echo SYFT_FAIL",
-            ],
-            timeout=180,  # give syft plenty of time to finish
+        # ── Step 1: run syft with native file output ──────────────────────────
+        # Use syft's -o flag to write the SBOM directly to /tmp inside the
+        # container.  This avoids the WebSocket size limit entirely; the full
+        # JSON never crosses the wire.
+        self.exec(
+            ["syft", "/repo", "--quiet", "-o", "json=/tmp/syft_sbom.json"],
+            timeout=300,
         )
 
-        if "SYFT_FAIL" in run_result.stdout or run_result.exit_code != 0:
-            logger.warning(
-                "[github_adapter] syft command failed (exit %d): %s",
-                run_result.exit_code, run_result.stderr or run_result.stdout,
+        # ── Step 2: write the filter script ───────────────────────────────────
+        # The filter script reads /tmp/syft_sbom.json, keeps at most _PER_TYPE_CAP
+        # entries per allowed ecosystem type, and prints a slim JSON array.
+        #
+        # We base64-encode the script so it becomes a SINGLE TOKEN with no
+        # spaces or shell-special characters.  The python3 -c argument is then
+        # also space-free, so ACI exec tokenisation (space-split) delivers the
+        # whole expression to python3 -c intact:
+        #   cmd → ["python3", "-c", "open(...).write(b64decode(b'...'))"]
+        _filter_lines = [
+            "import json",
+            f"types=set({json.dumps(sorted(self._PKG_TYPES))})",
+            f"cap={self._PER_TYPE_CAP}",
+            "d=json.load(open('/tmp/syft_sbom.json'))",
+            "by_t={}",
+            "seen=set()",
+            "for a in d.get('artifacts',[]):",
+            "    t=a.get('type','')",
+            "    if t not in types: continue",
+            "    k=(a.get('name',''),a.get('version',''))",
+            "    if k in seen or len(by_t.get(t,[]))>=cap: continue",
+            "    seen.add(k)",
+            "    by_t.setdefault(t,[]).append({'name':k[0],'version':k[1],'type':t})",
+            "out=[]",
+            "[out.extend(v) for v in by_t.values()]",
+            "print(json.dumps(out))",
+        ]
+        _script = "\n".join(_filter_lines)
+        _b64    = base64.b64encode(_script.encode()).decode()  # single token, no spaces
+
+        # The python3 -c expression itself has NO spaces:
+        #   open('/tmp/syft_filter.py','wb').write(__import__('base64').b64decode(b'...'))
+        # so ACI space-tokenisation delivers it to python3 as one argument.
+        _write_expr = (
+            f"open('/tmp/syft_filter.py','wb')"
+            f".write(__import__('base64').b64decode(b'{_b64}'))"
+        )
+        self.exec(["python3", "-c", _write_expr], timeout=15)
+
+        # ── Step 3: run the filter script ─────────────────────────────────────
+        run_result = self.exec(["python3", "/tmp/syft_filter.py"], timeout=60)
+        raw_stdout = run_result.stdout or ""
+
+        # ── Save output for debugging ─────────────────────────────────────────
+        try:
+            _dbg_dir = _Path(__file__).resolve().parents[2] / "debug_output" / "syft"
+            _dbg_dir.mkdir(parents=True, exist_ok=True)
+            _dbg_file = _dbg_dir / f"syft_filtered_{int(time.time())}.txt"
+            _dbg_file.write_text(raw_stdout, encoding="utf-8", errors="replace")
+            logger.info(
+                "[github_adapter] syft filter output saved → %s (%d chars)",
+                _dbg_file, len(raw_stdout),
             )
-            return self._parse_manifest_files()
-
-        # ── Step 2: Read the JSON file back from the container ─────────────────
-        cat_result = self.exec(
-            ["/bin/sh", "-c", "cat /tmp/syft_out.json"],
-            timeout=60,
-        )
-
-        raw_stdout = cat_result.stdout or ""
-
-        # Save raw output for debugging
-        output_dir = os.path.expanduser("~/.claude/projects/c--Users-hedil-Downloads-Helexia/debug")
-        os.makedirs(output_dir, exist_ok=True)
-        output_file = os.path.join(output_dir, "syft_raw_output.json")
-        if raw_stdout:
-            try:
-                with open(output_file, 'w', encoding='utf-8', errors='replace') as f:
-                    f.write(raw_stdout)
-                logger.info("[github_adapter] Saved syft raw output (%d chars) to %s",
-                            len(raw_stdout), output_file)
-            except OSError as exc:
-                logger.warning("[github_adapter] Could not save debug file: %s", exc)
+        except Exception as _e:
+            logger.warning("[github_adapter] could not save syft debug output: %s", _e)
 
         if not raw_stdout.strip():
-            logger.warning("[github_adapter] syft output file was empty, falling back to manifest parsing")
+            logger.warning("[github_adapter] syft filter returned empty output, falling back")
             return self._parse_manifest_files()
 
-        # ── Step 3: Strip ANSI escape codes (defensive — shouldn't be present) ─
-        stdout = self._strip_ansi(raw_stdout).strip()
+        # ── Strip PTY artifacts ───────────────────────────────────────────────
+        stdout = self._strip_ansi(raw_stdout)
+        stdout = re.sub(r'[\x00-\x1f\x7f]', '', stdout).strip()
 
-        logger.debug("[github_adapter] syft output (first 500 chars): %s", stdout[:500])
+        # ── Locate the JSON array ─────────────────────────────────────────────
+        # The PTY echoes the command before output; skip to the first '[' which
+        # is the JSON array printed by the filter script.
+        # "python3 /tmp/syft_filter.py" contains no '[', so find() is unambiguous.
+        json_start = stdout.find('[')
+        json_end   = stdout.rfind(']')
 
-        # ── Step 4: Locate the JSON object boundaries ──────────────────────────
-        json_start = stdout.find('{')
-        json_end   = stdout.rfind('}')
-
-        if json_start == -1 or json_end == -1 or json_end < json_start:
+        if json_start == -1 or json_end <= json_start:
             logger.warning(
-                "[github_adapter] no valid JSON found in syft output, falling back to manifest parsing"
+                "[github_adapter] syft filter: no JSON array found, falling back. "
+                "prefix: %r", raw_stdout[:300],
             )
-            logger.debug("[github_adapter] full syft output: %s", stdout[:1000])
             return self._parse_manifest_files()
 
         json_str = stdout[json_start:json_end + 1]
 
-        # ── Step 5: Parse — with progressive repair on failure ─────────────────
-        sbom: dict | None = None
-
-        # Attempt 1: raw parse (fast path)
+        packages: list[dict] | None = None
         try:
-            sbom = json.loads(json_str)
+            packages = json.loads(json_str)
         except json.JSONDecodeError:
-            pass
-
-        if sbom is None:
-            # Attempt 2: common fix-ups for malformed escape sequences
-            # Step 2a: Fix invalid escape sequences (e.g., \@, \+, \:)
-            json_fixed = re.sub(r'\\([^"\\/bfnrtu])', r'\1', json_str)
-            # Step 2b: Remove control characters not valid in JSON
-            json_fixed = re.sub(r'[\x00-\x1f]', '', json_fixed)
-            # Step 2c: Remove trailing commas before ] or }
-            json_fixed = re.sub(r',(\s*[}\]])', r'\1', json_fixed)
-            # Step 2d: Remove leading commas in arrays
-            json_fixed = re.sub(r'\[(\s*),', r'[\1', json_fixed)
-            # Step 2e: Fix incomplete unicode escapes
-            json_fixed = re.sub(r'\\u(?![0-9a-fA-F]{4})', '', json_fixed)
-            # Step 2f: Remove remaining lone backslashes
-            json_fixed = re.sub(r'\\(?!["\/bfnrtu])', '', json_fixed)
-
+            repaired = self._repair_truncated_json(json_str)
             try:
-                sbom = json.loads(json_fixed)
+                packages = json.loads(repaired)
             except json.JSONDecodeError:
-                pass
-
-        if sbom is None:
-            # Attempt 3: the JSON may be truncated (WebSocket cut off mid-stream).
-            # Repair by closing any open brackets/braces, then try again.
-            logger.warning(
-                "[github_adapter] syft JSON malformed — attempting truncation repair"
-            )
-            repaired = self._repair_truncated_json(json_fixed)
-            try:
-                sbom = json.loads(repaired)
-                logger.info("[github_adapter] syft JSON recovered after truncation repair")
-            except json.JSONDecodeError as e:
                 logger.warning(
-                    "[github_adapter] syft JSON still invalid after repair: %s at char %d",
-                    e.msg, e.pos,
+                    "[github_adapter] syft filter output unparseable after repair, "
+                    "falling back. prefix: %r", json_str[:300],
                 )
-                # Save for post-mortem
-                try:
-                    debug_file = os.path.join(output_dir, "syft_problematic_fixed.json")
-                    with open(debug_file, 'w', encoding='utf-8', errors='replace') as f:
-                        snippet = repaired[:e.pos + 500] if e.pos else repaired[:2000]
-                        f.write(snippet)
-                    logger.info("[github_adapter] Saved problematic JSON to %s", debug_file)
-                except OSError:
-                    pass
-                logger.warning("[github_adapter] Syft JSON parsing failed completely, using manifest parsing instead")
                 return self._parse_manifest_files()
 
-        # Filter to only actual packages, exclude workflow files and other non-package artifacts
-        package_types = {
-            "npm", "gem", "python", "go-module", "cargo", "jar",
-            "maven-jar", "apk", "deb", "rpm", "wheel", "egg",
-            "java-archive", "php-composer", "rust-crate",
-            "dotnet", "haskell", "perl", "r-package", "swift"
-        }
+        if not isinstance(packages, list):
+            return self._parse_manifest_files()
 
-        packages = []
-        for artifact in sbom.get("artifacts", []):
-            artifact_type = artifact.get("type", "")
+        by_type: dict[str, int] = {}
+        for p in packages:
+            by_type[p.get("type", "?")] = by_type.get(p.get("type", "?"), 0) + 1
 
-            # Only include recognized package types (skip workflows, directories, etc.)
-            if artifact_type in package_types:
-                packages.append({
-                    "name":    artifact.get("name", ""),
-                    "version": artifact.get("version", ""),
-                    "type":    artifact_type,
-                })
-
-        logger.info("[github_adapter] syft found %d packages", len(packages))
+        logger.info(
+            "[github_adapter] syft found %d packages (%d types): %s",
+            len(packages), len(by_type),
+            ", ".join(f"{t}={n}" for t, n in sorted(by_type.items())),
+        )
         return {"packages": packages}
 
     def _parse_manifest_files(self) -> dict:
@@ -586,34 +566,49 @@ class GitHubAdapter(BaseVCSAdapter):
         """
         packages = []
 
-        # Check for Python dependencies
+        # Lines that look like shell error messages — never valid dependency names
+        _ERROR_PREFIXES = (
+            "cat:", "command terminated", "error:", "failed:", "no such file",
+            "permission denied", "sh:", "bash:",
+        )
+
+        def _looks_like_error(line: str) -> bool:
+            ll = line.lower()
+            return any(ll.startswith(p) for p in _ERROR_PREFIXES)
+
+        # Check for Python dependencies (root-level requirements.txt only)
         try:
             reqs = self.exec(["cat", "/repo/requirements.txt"], timeout=10)
-            if reqs.exit_code == 0 and reqs.stdout:
-                for line in reqs.stdout.split('\n'):
+            stdout = reqs.stdout or ""
+            # ACI exec doesn't reliably return exit_code; guard by checking content
+            if stdout and not _looks_like_error(stdout.strip().splitlines()[0] if stdout.strip() else ""):
+                for line in stdout.split('\n'):
                     line = line.strip()
-                    if not line or line.startswith('#'):
+                    if not line or line.startswith('#') or _looks_like_error(line):
                         continue
-                    # Parse "package==version" format
                     if '==' in line:
                         name, version = line.split('==', 1)
-                        packages.append({"name": name.strip(), "version": version.strip(), "type": "python-package"})
-                    elif line:
-                        packages.append({"name": line, "version": "", "type": "python-package"})
-        except:
+                        packages.append({"name": name.strip(), "version": version.strip(), "type": "python"})
+                    else:
+                        # Only accept lines that look like valid package names
+                        pkg = line.split(';')[0].split('[')[0].strip()
+                        if pkg and re.match(r'^[A-Za-z0-9._-]+$', pkg):
+                            packages.append({"name": pkg, "version": "", "type": "python"})
+        except Exception:
             pass
 
-        # Check for Node dependencies
+        # Check for Node dependencies (root-level package.json only)
         try:
             pkg_json = self.exec(["cat", "/repo/package.json"], timeout=10)
-            if pkg_json.exit_code == 0 and pkg_json.stdout:
+            stdout = pkg_json.stdout or ""
+            if stdout and not _looks_like_error(stdout.strip().splitlines()[0] if stdout.strip() else ""):
                 try:
-                    pkg_data = json.loads(pkg_json.stdout)
+                    pkg_data = json.loads(stdout)
                     for name, version in pkg_data.get("dependencies", {}).items():
-                        packages.append({"name": name, "version": version, "type": "npm-package"})
-                except:
+                        packages.append({"name": name, "version": version, "type": "npm"})
+                except Exception:
                     pass
-        except:
+        except Exception:
             pass
 
         logger.info("[github_adapter] manifest parsing found %d packages", len(packages))
@@ -647,6 +642,10 @@ class GitHubAdapter(BaseVCSAdapter):
             done.set()
 
         def on_error(ws, error):
+            # websocket-client dispatches incoming close frames as errors;
+            # opcode=8 is a normal close — on_close will set done.
+            if "opcode=8" in str(error):
+                return
             logger.warning("[github_adapter] websocket error: %s", error)
             done.set()
 
@@ -736,6 +735,11 @@ class GitHubAdapter(BaseVCSAdapter):
 
     async def find_files(self, repo_url: str, pattern: str) -> list[RepoFile]:
         all_files = await self.list_files(repo_url)
+        # A bare filename pattern (no "/" or "**") must match anywhere in the tree,
+        # not just at the root.  fnmatch("src/foo/Dockerfile", "Dockerfile") is False,
+        # so fall back to basename matching when the pattern has no path component.
+        if "/" not in pattern and "**" not in pattern:
+            return [f for f in all_files if fnmatch.fnmatch(os.path.basename(f.path), pattern)]
         return [f for f in all_files if fnmatch.fnmatch(f.path, pattern)]
 
     async def search_code_api(self, repo_url: str, pattern: str) -> list[str]:

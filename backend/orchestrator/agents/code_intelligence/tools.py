@@ -1,10 +1,11 @@
+import os
 import re
 import json
 import asyncio
 import logging
 from langchain_core.tools import tool
 from backend.vcs_adapter.base import BaseVCSAdapter
-from typing import Any 
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -82,9 +83,18 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
                   "Dockerfile", ".github/workflows/ci.yml"
         """
         content = await vcs.read_file(repo_url, path)
-        if not content:
-            return f"File not found: {path}"
-        return content[:4000]
+        if content:
+            return content[:4000]
+
+        # Many repos nest sources under src/; retry with that prefix before giving up.
+        if not path.startswith("src/"):
+            alt_path = f"src/{path}"
+            content = await vcs.read_file(repo_url, alt_path)
+            if content:
+                logger.debug("[read_file] resolved %s → %s", path, alt_path)
+                return content[:4000]
+
+        return f"File not found: {path}"
 
 
     @tool
@@ -221,10 +231,10 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
                 "pyproject.toml, package.json, go.mod, Cargo.toml, etc.)"
             )
 
-        if len(packages) > 100:
-            logger.info(f"[get_dependencies] Truncating {len(packages)} packages to 100 to prevent output truncation")
-            packages = packages[:100]
-
+        # run_syft() already caps at _PER_TYPE_CAP=10 per ecosystem before returning,
+        # so packages here has at most 10 entries per ecosystem type.
+        n_types = len({p.get("type", "") for p in packages})
+        logger.info("[get_dependencies] returning %d packages (%d types)", len(packages), n_types)
         return json.dumps(packages)
 
     @tool
@@ -455,9 +465,6 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
 
         Returns: JSON with service names, ports, environments, volumes, and build contexts.
         """
-        if not getattr(vcs, "clone_succeeded", False):
-            return "Service extraction unavailable: repository not cloned"
-
         try:
             compose_content = await vcs.read_file(repo_url, "docker-compose.yml")
             if not compose_content:
@@ -556,11 +563,55 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
                 if dst in services:
                     edges.append({"service_from": src, "service_to": dst})
 
+        # Resolve the true filesystem path for each service.
+        # Priority: (1) explicit build: context in compose, (2) matched Dockerfile path,
+        # (3) service name as a last-resort fallback.
+        dockerfile_paths: list[str] = []
+        try:
+            dockerfile_files = await vcs.find_files(repo_url, "Dockerfile")
+            dockerfile_paths = [f.path for f in dockerfile_files]
+        except Exception:
+            pass
+
+        def _resolve_path(name: str, build: str) -> str:
+            if build:
+                return build
+            if not dockerfile_paths:
+                return name
+            # Match the Dockerfile whose directory path contains this service
+            # name as a path component (e.g. "src/accounting/Dockerfile" → "accounting").
+            # Prefer shorter paths (the direct service directory over nested ones).
+            name_lower = name.lower()
+            candidates = []
+            for df in sorted(dockerfile_paths, key=len):
+                parts = df.replace("\\", "/").lower().split("/")
+                dir_parts = parts[:-1]  # strip "Dockerfile"
+                if name_lower in dir_parts:
+                    candidates.append(os.path.dirname(df).replace("\\", "/"))
+            if candidates:
+                return candidates[0]
+            return name
+
+        service_paths: dict[str, str] = {}
+        for name, payload in services.items():
+            build = payload.get("config", {}).get("build", "")
+            service_paths[name] = _resolve_path(name, build)
+
+        # Emit dockerfile_paths so the LLM can read them directly without searching again
+        dockerfile_map: dict[str, str] = {}
+        for name, svc_path in service_paths.items():
+            for df in dockerfile_paths:
+                if df.startswith(svc_path + "/") or df == svc_path + "/Dockerfile":
+                    dockerfile_map[name] = df
+                    break
+
         return json.dumps(
             {
                 "services": services,
                 "service_count": len(services),
                 "service_names": sorted(list(services.keys())),
+                "service_paths": service_paths,
+                "dockerfile_map": dockerfile_map,
                 "depends_on_edges": edges,
             },
             indent=2,
@@ -572,8 +623,6 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
         Detect communication patterns between services: HTTP calls, gRPC, queues, events.
         Identifies which service calls which, protocol type, and data flow direction.
         """
-        if not getattr(vcs, "clone_succeeded", False):
-            return "Communication analysis unavailable"
         compose_content = await vcs.read_file(repo_url, "docker-compose.yml")
         if not compose_content:
             compose_content = await vcs.read_file(repo_url, "docker-compose.yaml")

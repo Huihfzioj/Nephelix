@@ -5,6 +5,7 @@ from backend.api.core.vault import VaultManager
 from backend.api.db.session import get_db
 from backend.api.services.organizations import OrgService
 from backend.api.services.credentials import CredentialService
+from backend.api.services.cloud_accounts import CloudAccountService
 
 
 def get_vault_manager() -> VaultManager:
@@ -31,4 +32,11 @@ def get_credential_service(
     vault: VaultManager = Depends(get_vault_manager),
 ) -> CredentialService:
     return CredentialService(vault_manager=vault, db=db)
+
+
+def get_cloud_account_service(
+    db: Session = Depends(get_db),
+    vault: VaultManager = Depends(get_vault_manager),
+) -> CloudAccountService:
+    return CloudAccountService(vault=vault, db=db)
 
