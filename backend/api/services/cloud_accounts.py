@@ -47,14 +47,26 @@ class CloudAccountService:
 
     def _org_vault(self, org_id: uuid.UUID) -> str:
         org = self.db.query(Organization).filter_by(id=org_id).first()
-        if not org or not org.vault_name:
-            raise ValueError(f"Organization {org_id} has no vault provisioned")
+        if not org:
+            raise ValueError(f"Organization {org_id} not found")
+        if not org.vault_name:
+            vault_name = self.vault.vault_name_for_org(str(org_id))
+            self.vault.provision_vault(vault_name, self.vault._own_tenant_id())
+            org.vault_name = vault_name
+            self.db.commit()
+            logger.info("[cloud_accounts] auto-provisioned org vault %s for org %s", vault_name, org_id)
         return org.vault_name
 
     def _user_vault(self, user_id: uuid.UUID) -> str:
         user = self.db.query(User).filter_by(id=user_id).first()
-        if not user or not user.personal_vault_name:
-            raise ValueError(f"User {user_id} has no personal vault provisioned")
+        if not user:
+            raise ValueError(f"User {user_id} not found")
+        if not user.personal_vault_name:
+            vault_name = self.vault.vault_name_for_user(str(user_id))
+            self.vault.provision_vault(vault_name, self.vault._own_tenant_id())
+            user.personal_vault_name = vault_name
+            self.db.commit()
+            logger.info("[cloud_accounts] auto-provisioned personal vault %s for user %s", vault_name, user_id)
         return user.personal_vault_name
 
     # ------------------------------------------------------------------

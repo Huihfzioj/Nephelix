@@ -1,11 +1,14 @@
+import logging
 from dataclasses import dataclass
 from typing import Literal, Optional
 import uuid
- 
+
 from sqlalchemy.orm import Session as DBSession
 
 from backend.api.core.vault import VaultManager
 from backend.api.models.user import OrgMembership, OrgRole, Organization, User
+
+logger = logging.getLogger(__name__)
  
  
 @dataclass
@@ -54,8 +57,14 @@ class CredentialService:
  
     def _get_org_vault(self, org_id: uuid.UUID) -> str:
         org = self.db.query(Organization).filter_by(id=org_id).first()
-        if not org or not org.vault_name:
-            raise ValueError(f"Organization {org_id} has no provisioned vault")
+        if not org:
+            raise ValueError(f"Organization {org_id} not found")
+        if not org.vault_name:
+            vault_name = self.vault.vault_name_for_org(str(org_id))
+            self.vault.provision_vault(vault_name, self.vault._own_tenant_id())
+            org.vault_name = vault_name
+            self.db.commit()
+            logger.info("[credentials] auto-provisioned org vault %s for org %s", vault_name, org_id)
         return org.vault_name
  
     def set_org_credential(
@@ -119,8 +128,14 @@ class CredentialService:
  
     def _get_user_vault(self, user_id: uuid.UUID) -> str:
         user = self.db.query(User).filter_by(id=user_id).first()
-        if not user or not user.personal_vault_name:
-            raise ValueError(f"User {user_id} has no provisioned personal vault")
+        if not user:
+            raise ValueError(f"User {user_id} not found")
+        if not user.personal_vault_name:
+            vault_name = self.vault.vault_name_for_user(str(user_id))
+            self.vault.provision_vault(vault_name, self.vault._own_tenant_id())
+            user.personal_vault_name = vault_name
+            self.db.commit()
+            logger.info("[credentials] auto-provisioned personal vault %s for user %s", vault_name, user_id)
         return user.personal_vault_name
  
     def set_personal_credential(

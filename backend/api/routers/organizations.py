@@ -15,7 +15,7 @@ from backend.api.services.organizations import OrgService
 
 logger = logging.getLogger(__name__)
  
-org_router = OrgRouter(prefix="/organizations", tags=["organizations"])
+org_router = OrgRouter(prefix="/api/v1/organizations", tags=["organizations"])
 
 from backend.api.deps import get_org_service  # noqa: E402
  
@@ -45,6 +45,47 @@ class MemberResponse(BaseModel):
     joined_at: datetime
  
  
+@org_router.get("/", response_model=list[OrgResponse])
+async def list_my_organizations(
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    svc:     OrgService = Depends(get_org_service),
+):
+    """List all organizations the current user belongs to."""
+    orgs = svc.list_orgs_for_user(user_id)
+    return [
+        OrgResponse(id=o.id, name=o.name, slug=o.slug, vault_name=o.vault_name, created_at=o.created_at)
+        for o in orgs
+    ]
+
+
+@org_router.get("/{org_id}", response_model=OrgResponse)
+async def get_organization(
+    org_id:  uuid.UUID = Path(...),
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    svc:     OrgService = Depends(get_org_service),
+):
+    try:
+        org = svc.get_org(user_id, org_id)
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    return OrgResponse(id=org.id, name=org.name, slug=org.slug, vault_name=org.vault_name, created_at=org.created_at)
+
+
+@org_router.get("/{org_id}/members", response_model=list[MemberResponse])
+async def list_members(
+    org_id:  uuid.UUID = Path(...),
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    svc:     OrgService = Depends(get_org_service),
+):
+    try:
+        members = svc.list_members(user_id, org_id)
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    return [MemberResponse(**m) for m in members]
+
+
 @org_router.post("/", response_model=OrgResponse, status_code=status.HTTP_201_CREATED)
 async def create_organization(
     body:    OrgCreateRequest = ...,

@@ -1,7 +1,31 @@
 import { useState, useEffect } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { login, register, DEMO_CREDENTIALS } from '../store/authStore';
+import { login, register, saveToken, saveUser, DEMO_CREDENTIALS } from '../store/authStore';
 import '../styles/AuthPage.css';
+
+// VITE_API_URL is already the full base (e.g. http://localhost:8000/api/v1)
+const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000/api/v1';
+
+async function backendAuth(
+  path: string,
+  body: object,
+): Promise<{ access_token: string; user: { email: string; name: string; role: 'user' | 'admin' } } | null> {
+  try {
+    const res = await fetch(`${API_BASE}/auth/${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail ?? `HTTP ${res.status}`);
+    }
+    return res.json();
+  } catch (e) {
+    if (e instanceof TypeError) return null; // network / CORS — backend unavailable
+    throw e;
+  }
+}
 
 type AuthTabType = 'login' | 'register';
 
@@ -51,7 +75,14 @@ export default function AuthPage() {
     setLoading(true);
     setError('');
     try {
-      login(loginData.email, loginData.password);
+      const result = await backendAuth('login', loginData);
+      if (result) {
+        saveToken(result.access_token);
+        saveUser(result.user);
+      } else {
+        // Backend unavailable — fall back to demo accounts
+        login(loginData.email, loginData.password);
+      }
       navigate('/dashboard');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Login failed');
@@ -74,7 +105,18 @@ export default function AuthPage() {
 
     setLoading(true);
     try {
-      register(registerData.name, registerData.email);
+      const result = await backendAuth('register', {
+        email: registerData.email,
+        password: registerData.password,
+        name: registerData.name,
+      });
+      if (result) {
+        saveToken(result.access_token);
+        saveUser(result.user);
+      } else {
+        // Backend unavailable — fall back to demo registration
+        register(registerData.name, registerData.email);
+      }
       navigate('/dashboard');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Registration failed');

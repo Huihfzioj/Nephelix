@@ -3,12 +3,11 @@ import re
 from typing import Optional
 import uuid
  
-from azure.core.exceptions import ResourceNotFoundError, HttpResponseError
-from azure.identity import DefaultAzureCredential, ManagedIdentityCredential
+from azure.core.exceptions import ResourceNotFoundError
+from azure.identity import DefaultAzureCredential
 from azure.keyvault.secrets import SecretClient
 from azure.mgmt.keyvault import KeyVaultManagementClient
 from azure.mgmt.keyvault.models import (
-    AccessPolicyEntry, Permissions, SecretPermissions,
     Sku, SkuName, VaultCreateOrUpdateParameters, VaultProperties,
 )
 from azure.mgmt.authorization import AuthorizationManagementClient
@@ -88,8 +87,10 @@ class VaultManager:
                 sku=Sku(name=SkuName.STANDARD, family="A"),
                 enable_rbac_authorization=True,
                 enable_soft_delete=True,
-                soft_delete_retention_in_days=7,   # minimum; allows purge after 7 days, increase in prod
-                enable_purge_protection=False,     # allows immediate purge for cleanup, acceptable in dev but not prod
+                soft_delete_retention_in_days=7,
+                # enable_purge_protection intentionally omitted — once enabled it
+                # is irreversible, and the ARM API rejects an explicit False on vaults
+                # that already have it turned on.
             ),
         )
  
@@ -114,6 +115,13 @@ class VaultManager:
         token = self.credential.get_token("https://management.azure.com/.default")
         claims = pyjwt.decode(token.token, options={"verify_signature": False})
         return claims["oid"]
+
+    def _own_tenant_id(self) -> str:
+        """Return the tenant ID from the active credential's token."""
+        import jwt as pyjwt
+        token = self.credential.get_token("https://management.azure.com/.default")
+        claims = pyjwt.decode(token.token, options={"verify_signature": False})
+        return claims["tid"]
 
     def assign_role(
         self,

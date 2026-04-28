@@ -60,6 +60,7 @@ export const Layout: React.FC = () => {
             <button
               id="header-settings"
               aria-label="Settings"
+              onClick={() => navigate('/settings')}
               className="p-2 rounded-lg text-gray-400 hover:bg-gray-100 hover:text-gray-700
                 transition-colors focus:outline-none focus:ring-2 focus:ring-primary-400"
             >

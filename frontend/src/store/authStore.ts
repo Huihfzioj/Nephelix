@@ -16,6 +16,7 @@ export interface AuthUser {
 }
 
 const STORAGE_KEY = 'nephelix_auth_user';
+const TOKEN_KEY   = 'nephelix_auth_token';
 
 /** All recognised demo accounts (email → {name, role, password}) */
 const DEMO_ACCOUNTS: Record<string, { name: string; role: UserRole; password: string }> = {
@@ -34,12 +35,21 @@ function loadUser(): AuthUser | null {
   }
 }
 
-function saveUser(user: AuthUser): void {
+export function saveUser(user: AuthUser): void {
   sessionStorage.setItem(STORAGE_KEY, JSON.stringify(user));
 }
 
 function clearUser(): void {
   sessionStorage.removeItem(STORAGE_KEY);
+  sessionStorage.removeItem(TOKEN_KEY);
+}
+
+export function saveToken(token: string): void {
+  sessionStorage.setItem(TOKEN_KEY, token);
+}
+
+export function getToken(): string | null {
+  return sessionStorage.getItem(TOKEN_KEY);
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────

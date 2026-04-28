@@ -8,7 +8,7 @@ from backend.api.auth.jwt import get_current_user_id
 from backend.api.deps import get_credential_service
 from backend.api.services.credentials import CredentialRequest, CredentialService
  
-router = APIRouter(prefix="/credentials", tags=["credentials"])
+router = APIRouter(prefix="/api/v1/credentials", tags=["credentials"])
  
  
 class CredentialCreateRequest(BaseModel):

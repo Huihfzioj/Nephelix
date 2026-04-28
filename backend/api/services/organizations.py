@@ -121,6 +121,38 @@ class OrgService:
         if org and org.vault_name and user and user.entra_oid:
             self.vault.revoke_all_roles(org.vault_name, user.entra_oid)
 
+    def get_org(self, actor_id: uuid.UUID, org_id: uuid.UUID) -> Organization:
+        mem = self.db.query(OrgMembership).filter_by(user_id=actor_id, org_id=org_id).first()
+        if not mem:
+            raise PermissionError("Not a member of this organization")
+        org = self.db.query(Organization).filter_by(id=org_id).first()
+        if not org:
+            raise ValueError("Organization not found")
+        return org
+
+    def list_orgs_for_user(self, user_id: uuid.UUID) -> list[Organization]:
+        memberships = self.db.query(OrgMembership).filter_by(user_id=user_id).all()
+        org_ids = [m.org_id for m in memberships]
+        if not org_ids:
+            return []
+        return self.db.query(Organization).filter(Organization.id.in_(org_ids)).all()
+
+    def list_members(self, actor_id: uuid.UUID, org_id: uuid.UUID) -> list[dict]:
+        from backend.api.models.user import User
+        mem = self.db.query(OrgMembership).filter_by(user_id=actor_id, org_id=org_id).first()
+        if not mem:
+            raise PermissionError("Not a member of this organization")
+        rows = (
+            self.db.query(OrgMembership, User)
+            .join(User, User.id == OrgMembership.user_id)
+            .filter(OrgMembership.org_id == org_id)
+            .all()
+        )
+        return [
+            {"user_id": m.user_id, "email": u.email, "role": m.role, "joined_at": m.joined_at}
+            for m, u in rows
+        ]
+
     def change_member_role(
         self,
         actor_id: uuid.UUID,

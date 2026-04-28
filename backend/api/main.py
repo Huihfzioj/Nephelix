@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
  
 from backend.api.db.session import init_db
+from backend.api.routers.auth import router as auth_router
 from backend.api.routers.pipeline import router as pipeline_router
 from backend.api.routers.policies import router as policies_router
 from backend.api.routers.credentials import router as credentials_router
@@ -81,6 +82,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
  
+app.include_router(auth_router)
 app.include_router(pipeline_router)
 app.include_router(policies_router)
 app.include_router(credentials_router)

@@ -13,7 +13,7 @@ from backend.api.models.cloud import CloudAccountStatus, CloudType
 from backend.api.services.cloud_accounts import CloudAccountService
 from backend.finops.cloud_validators import CredentialValidationError
 
-router = APIRouter(prefix="/costs", tags=["costs"])
+router = APIRouter(prefix="/api/v1/costs", tags=["costs"])
 
 
 # ── Credential payloads ────────────────────────────────────────────────

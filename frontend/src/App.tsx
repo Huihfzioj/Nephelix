@@ -11,6 +11,7 @@ import AuditReportPage from './pages/AuditReportPage';
 import IaCViewerPage from './pages/IaCViewerPage';
 import CostDashboardPage from './pages/CostDashboardPage';
 import ObservabilityPage from './pages/ObservabilityPage';
+import SettingsPage from './pages/SettingsPage';
 import './App.css';
 
 function App() {
@@ -32,6 +33,7 @@ function App() {
           <Route path="/iac/:runId" element={<IaCViewerPage />} />
           <Route path="/costs/:runId" element={<CostDashboardPage />} />
           <Route path="/observability/:runId" element={<ObservabilityPage />} />
+          <Route path="/settings" element={<SettingsPage />} />
         </Route>
 
         {/* Fallback */}
