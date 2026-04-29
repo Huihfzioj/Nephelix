@@ -31,7 +31,7 @@ function App() {
           <Route path="/pipeline/:runId" element={<PipelineStatusPage />} />
           <Route path="/audit/:runId" element={<AuditReportPage />} />
           <Route path="/iac/:runId" element={<IaCViewerPage />} />
-          <Route path="/costs/:runId" element={<CostDashboardPage />} />
+          <Route path="/costs" element={<CostDashboardPage />} />
           <Route path="/observability/:runId" element={<ObservabilityPage />} />
           <Route path="/settings" element={<SettingsPage />} />
         </Route>

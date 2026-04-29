@@ -8,10 +8,12 @@ from fastapi import APIRouter, Depends, HTTPException, Path, status
 from pydantic import BaseModel, Field
 
 from backend.api.auth.jwt import get_current_user_id
-from backend.api.deps import get_cloud_account_service
+from backend.api.deps import get_cloud_account_service, get_finops_service
 from backend.api.models.cloud import CloudAccountStatus, CloudType
 from backend.api.services.cloud_accounts import CloudAccountService
 from backend.finops.cloud_validators import CredentialValidationError
+from backend.finops.service import FinOpsService
+from backend.shared.schemas.finops import FinOpsReport
 
 router = APIRouter(prefix="/api/v1/costs", tags=["costs"])
 
@@ -57,19 +59,24 @@ class RegisterCloudAccountRequest(BaseModel):
 # ── Response schema ────────────────────────────────────────────────────
 
 class CloudAccountResponse(BaseModel):
-    id:                uuid.UUID
-    org_id:            uuid.UUID
-    alias:             str
-    cloud_type:        CloudType
-    account_id:        Optional[str]
-    status:            CloudAccountStatus
-    error_message:     Optional[str]
-    last_validated_at: Optional[datetime]
-    last_synced_at:    Optional[datetime]
-    created_at:        datetime
+    id:                  uuid.UUID
+    org_id:              Optional[uuid.UUID]
+    alias:               str
+    cloud_type:          CloudType
+    account_id:          Optional[str]
+    status:              CloudAccountStatus
+    error_message:       Optional[str]
+    last_validated_at:   Optional[datetime]
+    last_synced_at:      Optional[datetime]
+    monthly_budget_usd:  Optional[float]
+    created_at:          datetime
 
     class Config:
         from_attributes = True
+
+
+class SetBudgetRequest(BaseModel):
+    monthly_budget_usd: Optional[float] = Field(None, ge=0, description="Monthly budget in USD; null to clear")
 
 
 # ── Endpoints ──────────────────────────────────────────────────────────
@@ -273,5 +280,93 @@ async def delete_personal_cloud_account(
 ):
     try:
         svc.delete_personal_account(user_id, account_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+# ── FinOps reports ─────────────────────────────────────────────────────
+
+@router.post(
+    "/orgs/{org_id}/accounts/{account_id}/report",
+    response_model=FinOpsReport,
+    summary="Fetch cost report for an org cloud account",
+)
+async def org_account_report(
+    org_id:     uuid.UUID = Path(...),
+    account_id: uuid.UUID = Path(...),
+    user_id:    uuid.UUID = Depends(get_current_user_id),
+    ca_svc:     CloudAccountService = Depends(get_cloud_account_service),
+    fo_svc:     FinOpsService       = Depends(get_finops_service),
+):
+    try:
+        ca_svc.get_account(user_id, org_id, account_id)   # permission check
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    try:
+        return fo_svc.generate_report(account_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post(
+    "/accounts/{account_id}/report",
+    response_model=FinOpsReport,
+    summary="Fetch cost report for a personal cloud account",
+)
+async def personal_account_report(
+    account_id: uuid.UUID = Path(...),
+    user_id:    uuid.UUID = Depends(get_current_user_id),
+    ca_svc:     CloudAccountService = Depends(get_cloud_account_service),
+    fo_svc:     FinOpsService       = Depends(get_finops_service),
+):
+    try:
+        ca_svc.get_personal_account(user_id, account_id)  # permission check
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    try:
+        return fo_svc.generate_report(account_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# ── Budget management ──────────────────────────────────────────────────
+
+@router.patch(
+    "/accounts/{account_id}/budget",
+    response_model=CloudAccountResponse,
+    summary="Set monthly budget for a personal cloud account",
+)
+async def set_personal_account_budget(
+    account_id: uuid.UUID = Path(...),
+    body:       SetBudgetRequest = ...,
+    user_id:    uuid.UUID = Depends(get_current_user_id),
+    svc:        CloudAccountService = Depends(get_cloud_account_service),
+):
+    try:
+        return svc.set_budget(user_id, account_id, body.monthly_budget_usd)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.patch(
+    "/orgs/{org_id}/accounts/{account_id}/budget",
+    response_model=CloudAccountResponse,
+    summary="Set monthly budget for an org cloud account",
+)
+async def set_org_account_budget(
+    org_id:     uuid.UUID = Path(...),
+    account_id: uuid.UUID = Path(...),
+    body:       SetBudgetRequest = ...,
+    user_id:    uuid.UUID = Depends(get_current_user_id),
+    svc:        CloudAccountService = Depends(get_cloud_account_service),
+):
+    try:
+        return svc.set_org_budget(user_id, org_id, account_id, body.monthly_budget_usd)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))

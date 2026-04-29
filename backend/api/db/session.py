@@ -1,7 +1,10 @@
+import logging
 import os
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker, declarative_base
 from backend.shared.config import settings
+
+logger = logging.getLogger(__name__)
 
 
 def _resolve_database_url() -> str:
@@ -44,11 +47,49 @@ def get_db():
 
 def init_db():
     """Initialize database by creating all tables."""
+    from sqlalchemy import text
     Base.metadata.create_all(bind=engine)
-    # Models that share the user.py declarative base (users, orgs, cloud_accounts, etc.)
     try:
-        import backend.api.models.cloud  # registers CloudAccount with the base
+        import backend.api.models.cloud   # registers CloudAccount
+        import backend.api.models.finops  # registers PowerSchedule, AlertDestination
         from backend.api.models.user import Base as AppBase
         AppBase.metadata.create_all(bind=engine)
     except Exception:
         pass
+    # Additive column migrations for existing deployments
+    _run_migrations()
+
+
+def _run_migrations() -> None:
+    _MIGRATIONS = [
+        "ALTER TABLE cloud_accounts ADD COLUMN IF NOT EXISTS monthly_budget_usd FLOAT",
+        """CREATE TABLE IF NOT EXISTS power_schedules (
+            id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            account_id       UUID NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+            name             VARCHAR(128) NOT NULL,
+            start_time       VARCHAR(8),
+            stop_time        VARCHAR(8),
+            days_of_week     JSONB NOT NULL DEFAULT '[0,1,2,3,4]',
+            timezone         VARCHAR(64) NOT NULL DEFAULT 'UTC',
+            enabled          BOOLEAN NOT NULL DEFAULT TRUE,
+            resource_tag_key VARCHAR(128),
+            resource_tag_val VARCHAR(128),
+            created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""",
+        """CREATE TABLE IF NOT EXISTS alert_destinations (
+            id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            account_id  UUID NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+            type        VARCHAR(16) NOT NULL,
+            destination VARCHAR(512) NOT NULL,
+            events      JSONB NOT NULL DEFAULT '["budget_exceeded","anomaly_detected","orphan_found"]',
+            enabled     BOOLEAN NOT NULL DEFAULT TRUE,
+            created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""",
+    ]
+    try:
+        with engine.connect() as conn:
+            for stmt in _MIGRATIONS:
+                conn.execute(text(stmt))
+            conn.commit()
+    except Exception as exc:
+        logger.warning("Migration skipped: %s", exc)

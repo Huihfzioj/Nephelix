@@ -879,6 +879,205 @@ class CodeIntelligenceAgent(BaseAgent):
 
         return result
 
+    async def _prefetch_cicd_files(
+        self,
+        vcs: "BaseVCSAdapter",
+        repo_url: str,
+    ) -> dict[str, Any]:
+        """Pre-read CI/CD workflow files and extract deployment metadata.
+
+        Returns a dict with keys:
+          platform          — "github_actions" | "circleci" | "jenkins" | "gitlab_ci" | ""
+          config_path       — path to the primary CI/CD config file
+          deployment_target — "kubernetes" | "container" | "serverless" | "paas" | ""
+          image_names       — list[str]: docker image names referenced in workflows
+          deploy_commands   — list[str]: deployment CLI commands found
+        """
+        _CICD_CANDIDATES = [
+            (".circleci/config.yml", "circleci"),
+            ("Jenkinsfile",          "jenkins"),
+            (".gitlab-ci.yml",       "gitlab_ci"),
+            (".travis.yml",          "travis"),
+            ("azure-pipelines.yml",  "azure_devops"),
+            (".buildkite/pipeline.yml", "buildkite"),
+            ("bitbucket-pipelines.yml", "bitbucket"),
+        ]
+
+        _TARGET_RULES: list[tuple[str, str]] = [
+            ("kubectl",            "kubernetes"),
+            ("helm upgrade",       "kubernetes"),
+            ("helm install",       "kubernetes"),
+            ("kustomize",          "kubernetes"),
+            ("argocd",             "kubernetes"),
+            ("flux",               "kubernetes"),
+            ("gcloud run deploy",  "gcp_cloud_run"),
+            ("aws ecs",            "aws_ecs"),
+            ("aws lambda",         "serverless"),
+            ("serverless deploy",  "serverless"),
+            ("aws s3",             "aws_s3"),
+            ("aws cloudfront",     "aws_s3"),
+            ("az webapp",          "azure_app_service"),
+            ("az container",       "azure_aci"),
+            ("az aks",             "kubernetes"),
+            ("fly deploy",         "paas"),
+            ("railway",            "paas"),
+            ("heroku",             "paas"),
+            ("render",             "paas"),
+            ("docker push",        "container"),
+            ("docker build",       "container"),
+        ]
+
+        platform     = ""
+        config_path  = ""
+        deploy_target = ""
+        image_names: list[str] = []
+        deploy_cmds: list[str] = []
+
+        def _parse_content(content: str, detected_platform: str, detected_path: str) -> None:
+            nonlocal platform, config_path, deploy_target, image_names, deploy_cmds
+            if detected_platform and not platform:
+                platform    = detected_platform
+                config_path = detected_path
+            content_lc = content.lower()
+            for kw, target in _TARGET_RULES:
+                if kw in content_lc:
+                    if not deploy_target or (target == "kubernetes" and deploy_target == "container"):
+                        deploy_target = target
+            # Extract docker image names: `docker build -t <image>` or `image: <image>`
+            for _m in re.finditer(r'docker\s+build[^\n]*-t\s+([^\s]+)', content, re.IGNORECASE):
+                _img = _m.group(1).split(":")[0].strip()
+                if _img and _img not in image_names:
+                    image_names.append(_img)
+            for _m in re.finditer(r'(?:^|\s)image:\s*["\']?([a-z0-9/_.-]+(?::[a-z0-9._-]+)?)["\']?',
+                                   content, re.IGNORECASE | re.MULTILINE):
+                _img = _m.group(1).split(":")[0].strip()
+                if _img and "/" in _img and _img not in image_names:
+                    image_names.append(_img)
+            # Deployment commands
+            for _pat in (r'(kubectl\s+(?:apply|create|set image)[^\n]{0,120})',
+                         r'(helm\s+(?:upgrade|install)[^\n]{0,120})',
+                         r'(docker\s+push[^\n]{0,80})'):
+                for _m in re.finditer(_pat, content, re.IGNORECASE):
+                    _cmd = _m.group(1).strip()
+                    if _cmd and _cmd not in deploy_cmds:
+                        deploy_cmds.append(_cmd)
+
+        if getattr(vcs, "clone_succeeded", False):
+            loop = asyncio.get_running_loop()
+
+            # List .github/workflows/ to discover filenames, then batch-read them
+            _list_script = "\n".join([
+                "import json,glob,os",
+                "paths=[]",
+                "wf_dir='/repo/.github/workflows'",
+                "if os.path.isdir(wf_dir):",
+                "    paths=[f[len('/repo/'):] for f in glob.glob(wf_dir+'/*.yml')+glob.glob(wf_dir+'/*.yaml')]",
+                # Also check other CI candidates
+                "candidates=['.circleci/config.yml','Jenkinsfile','.gitlab-ci.yml','.travis.yml',",
+                "            'azure-pipelines.yml','.buildkite/pipeline.yml','bitbucket-pipelines.yml']",
+                "for c in candidates:",
+                "    if os.path.exists('/repo/'+c): paths.append(c)",
+                "print(json.dumps(paths))",
+            ])
+            _lb64 = base64.b64encode(_list_script.encode()).decode()
+            _lres = await loop.run_in_executor(
+                None, lambda: vcs.exec(["python3", "-c",
+                    f"exec(__import__('base64').b64decode(b'{_lb64}').decode())"], timeout=20)
+            )
+            _ansi_re = re.compile(r'\x1b(?:\[[0-9;?]*[A-Za-z]|[^\[])')
+            def _clean(raw: str) -> str:
+                return re.sub(r'[\x00-\x1f\x7f]', '', _ansi_re.sub("", raw)).strip()
+
+            cicd_paths: list[str] = []
+            try:
+                _raw = _clean(_lres.stdout or "")
+                _js  = _raw.find("[")
+                if _js != -1:
+                    cicd_paths = json.loads(_raw[_js:])
+            except Exception:
+                pass
+
+            if cicd_paths:
+                # Batch-read all discovered CI/CD files
+                _read_script = "\n".join([
+                    "import json",
+                    f"paths={repr(cicd_paths)}",
+                    "result={}",
+                    "for p in paths:",
+                    "    try:",
+                    "        result[p]=open('/repo/'+p).read(4000)",
+                    "    except: pass",
+                    "print(json.dumps(result))",
+                ])
+                _rb64 = base64.b64encode(_read_script.encode()).decode()
+                _rres = await loop.run_in_executor(
+                    None, lambda: vcs.exec(["python3", "-c",
+                        f"exec(__import__('base64').b64decode(b'{_rb64}').decode())"], timeout=30)
+                )
+                contents: dict[str, str] = {}
+                try:
+                    _raw2 = _clean(_rres.stdout or "")
+                    _js2  = _raw2.find("{")
+                    if _js2 != -1:
+                        contents = json.loads(_raw2[_js2:])
+                except Exception as exc:
+                    logger.warning("[code_intelligence] cicd batch read failed: %s", exc)
+
+                # Detect platform from paths and parse content
+                for _path, _content in contents.items():
+                    _plat = ""
+                    if ".github/workflows" in _path:
+                        _plat = "github_actions"
+                    else:
+                        for _cand_path, _cand_plat in _CICD_CANDIDATES:
+                            if _path == _cand_path or _path.endswith(_cand_path):
+                                _plat = _cand_plat
+                                break
+                    _parse_content(_content, _plat, _path)
+
+        else:
+            # Fallback: GitHub Contents API
+            sem = asyncio.Semaphore(3)
+
+            async def _try_read(path: str, plat: str) -> None:
+                async with sem:
+                    try:
+                        content = await asyncio.wait_for(
+                            vcs.read_file(repo_url, path), timeout=10
+                        )
+                        if content:
+                            _parse_content(content, plat, path)
+                    except Exception:
+                        pass
+
+            tasks = []
+            # Try known CI/CD candidates
+            for _cand_path, _cand_plat in _CICD_CANDIDATES:
+                tasks.append(_try_read(_cand_path, _cand_plat))
+            # Also try to list GitHub workflows directory
+            try:
+                wf_files = await asyncio.wait_for(
+                    vcs.list_files(repo_url, ".github/workflows"), timeout=10
+                )
+                for _f in (wf_files or [])[:3]:
+                    tasks.append(_try_read(_f.path, "github_actions"))
+            except Exception:
+                pass
+
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        logger.info(
+            "[code_intelligence] cicd_prefetch: platform=%r config=%r target=%r images=%d cmds=%d",
+            platform, config_path, deploy_target, len(image_names), len(deploy_cmds),
+        )
+        return {
+            "platform":          platform,
+            "config_path":       config_path,
+            "deployment_target": deploy_target,
+            "image_names":       image_names,
+            "deploy_commands":   deploy_cmds,
+        }
+
     async def _execute(self, state: PipelineState) -> dict[str, Any]:
         repo_url = state.repo_url
         vcs = GitHubAdapter(settings.GITHUB_TOKEN)
@@ -975,6 +1174,9 @@ class CodeIntelligenceAgent(BaseAgent):
                         len(parsed_service_data), len(service_files),
                     )
 
+                    # Pre-read and parse CI/CD workflow files for deployment metadata.
+                    cicd_data = await self._prefetch_cicd_files(vcs, repo_url)
+
                     result = await asyncio.wait_for(
                         agent.ainvoke({"messages": [
                             {
@@ -1035,7 +1237,7 @@ class CodeIntelligenceAgent(BaseAgent):
                         "Agent did not execute required analysis tools"
                     )
 
-                report = self._parse_response(result, prefetched_deterministic, parsed_service_data)
+                report = self._parse_response(result, prefetched_deterministic, parsed_service_data, cicd_data)
                 self._save_normalized_output(report, repo_url)
 
                 # GitHub API languages are authoritative — always apply them when the
@@ -1394,6 +1596,7 @@ class CodeIntelligenceAgent(BaseAgent):
         result: dict,
         prefetched: "dict[str, str] | None" = None,
         parsed_service_data: "dict[str, dict] | None" = None,
+        cicd_data: "dict[str, Any] | None" = None,
     ) -> ArchitectureReport:
         """Parse agent response into ArchitectureReport."""
         architecture_report = None
@@ -1866,7 +2069,7 @@ class CodeIntelligenceAgent(BaseAgent):
         # result["structured_response"], none of the data-path fixes are applied.
         # This pass corrects the most common LLM omissions.
         architecture_report = self._normalize_and_augment_report(
-            architecture_report, tool_artifacts, parsed_service_data
+            architecture_report, tool_artifacts, parsed_service_data, cicd_data
         )
 
         logger.info(
@@ -1901,6 +2104,7 @@ class CodeIntelligenceAgent(BaseAgent):
         report: "ArchitectureReport",
         tool_artifacts: dict[str, Any],
         parsed_service_data: "dict[str, dict] | None" = None,
+        cicd_data: "dict[str, Any] | None" = None,
     ) -> "ArchitectureReport":
         """
         Post-processing pass applied to every ArchitectureReport before returning.
@@ -1915,6 +2119,7 @@ class CodeIntelligenceAgent(BaseAgent):
         6. Merge missing external_services from tool_artifacts["external_services"].
         7. Remove "Dockerfile" from the languages list (it is a file format, not a language).
         8. Detect ci_cd_platform from known fields.
+        9. Apply deterministic CI/CD data (platform, deployment_target) from cicd_data.
         """
         from backend.shared.schemas.pipeline_state import (
             ServiceInfo, ServiceEdge, ExternalService, ExternalServiceType,
@@ -2215,6 +2420,24 @@ class CodeIntelligenceAgent(BaseAgent):
 
         # ── 8. Detect ci_cd_platform ──────────────────────────────────────────
         ci_cd = report.ci_cd_platform
+        ci_cd_config_path = report.ci_cd_config_path
+        deployment_target = report.deployment_target
+
+        # Apply deterministic CI/CD data — always prefer parsed workflow content
+        # over LLM guesses, which are frequently wrong or blank.
+        if cicd_data:
+            _det_plat   = cicd_data.get("platform", "")
+            _det_path   = cicd_data.get("config_path", "")
+            _det_target = cicd_data.get("deployment_target", "")
+            if _det_plat:
+                ci_cd = _det_plat
+                logger.info("[code_intelligence] ci_cd_platform overridden by cicd_data: %r", ci_cd)
+            if _det_path:
+                ci_cd_config_path = _det_path
+            if _det_target:
+                deployment_target = _det_target
+                logger.info("[code_intelligence] deployment_target from cicd_data: %r", deployment_target)
+
         if not ci_cd:
             # Infer from repo structure hints in tool_artifacts or service_names
             if any("github" in str(v).lower() for v in tool_artifacts.values()):
@@ -2617,6 +2840,8 @@ class CodeIntelligenceAgent(BaseAgent):
             "dependencies":                dependencies,
             "exposed_ports":               exposed_ports,
             "ci_cd_platform":              ci_cd,
+            "ci_cd_config_path":           ci_cd_config_path,
+            "deployment_target":           deployment_target,
             "api_gateway_enabled":         api_gateway_enabled,
             "api_gateway_type":            api_gateway_type,
             "enable_hpa":                  enable_hpa,

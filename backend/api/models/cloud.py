@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import (
-    CheckConstraint, Column, DateTime, Enum,
+    CheckConstraint, Column, DateTime, Enum, Float,
     ForeignKey, String, Text, UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import UUID
@@ -56,8 +56,9 @@ class CloudAccount(Base):
     # Cloud-side canonical identifier: AWS account ID / Azure subscription ID / GCP project ID.
     account_id  = Column(String(256), nullable=True)
 
-    status        = Column(Enum(CloudAccountStatus), nullable=False, default=CloudAccountStatus.PENDING)
-    error_message = Column(Text, nullable=True)
+    status               = Column(Enum(CloudAccountStatus), nullable=False, default=CloudAccountStatus.PENDING)
+    error_message        = Column(Text, nullable=True)
+    monthly_budget_usd   = Column(Float, nullable=True)
 
     last_validated_at = Column(DateTime(timezone=True), nullable=True)
     last_synced_at    = Column(DateTime(timezone=True), nullable=True)

@@ -189,6 +189,27 @@ class CloudAccountService:
         self._do_delete(record, self._user_vault(user_id))
         logger.info("[cloud_accounts] deleted personal account %s for user %s", account_id, user_id)
 
+    def set_budget(
+        self, user_id: uuid.UUID, account_id: uuid.UUID, budget_usd: float | None
+    ) -> CloudAccount:
+        record = self.get_personal_account(user_id, account_id)
+        record.monthly_budget_usd = budget_usd
+        self.db.commit()
+        return record
+
+    def set_org_budget(
+        self,
+        actor_id: uuid.UUID,
+        org_id: uuid.UUID,
+        account_id: uuid.UUID,
+        budget_usd: float | None,
+    ) -> CloudAccount:
+        self._require_admin(actor_id, org_id)
+        record = self.get_account(actor_id, org_id, account_id)
+        record.monthly_budget_usd = budget_usd
+        self.db.commit()
+        return record
+
     # ------------------------------------------------------------------
     # Shared implementation
     # ------------------------------------------------------------------
