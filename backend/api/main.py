@@ -14,6 +14,7 @@ from backend.api.routers.organizations import org_router as organizations_router
 from backend.api.routers.costs import router as costs_router
 from backend.api.routers.schedules import router as schedules_router
 from backend.api.routers.alerts import router as alerts_router
+from backend.api.routers.pools import router as pools_router
  
 logging.basicConfig(
     level=logging.INFO,
@@ -92,6 +93,7 @@ app.include_router(organizations_router)
 app.include_router(costs_router)
 app.include_router(schedules_router)
 app.include_router(alerts_router)
+app.include_router(pools_router)
  
  
 @app.get("/api/v1/health")

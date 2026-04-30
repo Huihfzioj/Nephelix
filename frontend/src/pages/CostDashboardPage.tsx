@@ -202,6 +202,685 @@ const OrphanPanel: React.FC<{ orphans: finopsApi.OrphanedResource[] }> = ({ orph
   );
 };
 
+// ── Kubernetes summary panel ──────────────────────────────────────────────────
+
+const METRICS_SOURCE_LABEL: Record<string, string> = {
+  prometheus:    'Prometheus',
+  metrics_server:'Metrics Server',
+  requests_only: 'Resource Requests (no live metrics)',
+};
+
+const ISSUE_LABEL: Record<string, string> = {
+  over_provisioned_cpu: 'Over-provisioned CPU',
+  over_provisioned_mem: 'Over-provisioned memory',
+  idle:                 'Idle pod',
+};
+
+// ── Rightsizing panel ─────────────────────────────────────────────────────────
+
+const RT_TYPE_LABEL: Record<string, string> = {
+  ec2: 'EC2', rds: 'RDS', azure_vm: 'Azure VM', gce: 'GCE',
+};
+
+const RightsizingPanel: React.FC<{ recs: finopsApi.RightsizingRecommendation[] }> = ({ recs }) => {
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const totalSavings = recs.reduce((s, r) => s + r.estimated_savings_usd, 0);
+
+  return (
+    <div className="card-base p-5">
+      <div className="flex items-center justify-between mb-4">
+        <h3 className="text-sm font-semibold text-gray-700">Instance Rightsizing</h3>
+        {recs.length > 0 && (
+          <span className="text-xs text-success-600 font-semibold">{fmt(totalSavings)}/mo potential savings</span>
+        )}
+      </div>
+
+      {recs.length === 0 ? (
+        <div className="text-center py-8 text-gray-400">
+          <CheckCircle className="w-8 h-8 mx-auto mb-2 text-success-400"/>
+          <p className="text-sm font-medium text-gray-500">No rightsizing opportunities detected</p>
+          <p className="text-xs mt-1">
+            Instances need 14+ days of metrics. CPU must be below 40% to trigger a recommendation.
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-2">
+          {recs.map((r, i) => (
+            <div key={i} className="border border-gray-100 rounded-lg overflow-hidden">
+              <button
+                className="w-full flex items-center gap-3 px-4 py-3 text-left hover:bg-gray-50 transition-colors"
+                onClick={() => setExpanded(expanded === String(i) ? null : String(i))}>
+                <span className="text-xs font-bold px-2 py-0.5 rounded bg-gray-100 text-gray-600 flex-shrink-0">
+                  {RT_TYPE_LABEL[r.resource_type] ?? r.resource_type}
+                </span>
+                <div className="flex-1 min-w-0">
+                  <p className="text-sm font-medium text-gray-800 truncate">{r.name}</p>
+                  <p className="text-xs text-gray-400">{r.current_type} → {r.recommended_type}</p>
+                </div>
+                <span className={`text-xs px-2 py-0.5 rounded font-medium flex-shrink-0 ${CONFIDENCE_BADGE[r.confidence] ?? ''}`}>
+                  {r.confidence}
+                </span>
+                <span className="text-sm font-semibold text-success-600 w-20 text-right flex-shrink-0">
+                  save {fmt(r.estimated_savings_usd)}
+                </span>
+                {expanded === String(i)
+                  ? <ChevronUp className="w-4 h-4 text-gray-400 flex-shrink-0"/>
+                  : <ChevronDown className="w-4 h-4 text-gray-400 flex-shrink-0"/>}
+              </button>
+              {expanded === String(i) && (
+                <div className="px-4 pb-4 pt-2 bg-gray-50 border-t border-gray-100 space-y-1">
+                  <p className="text-xs text-gray-600">{r.reason}</p>
+                  <div className="flex flex-wrap gap-4 mt-2 text-xs text-gray-500">
+                    <span>CPU avg: <b className="text-gray-700">{r.avg_cpu_pct.toFixed(1)}%</b></span>
+                    {r.avg_memory_pct != null && (
+                      <span>Mem avg: <b className="text-gray-700">{r.avg_memory_pct.toFixed(1)}%</b></span>
+                    )}
+                    <span>Region: <b className="text-gray-700">{r.region}</b></span>
+                    <span>Current: <b className="text-gray-700">{fmt(r.current_monthly_cost_usd)}/mo</b></span>
+                    <span>Recommended: <b className="text-success-700">{fmt(r.estimated_monthly_cost_usd)}/mo</b></span>
+                  </div>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
+// ── RI / Savings Plan panel ───────────────────────────────────────────────────
+
+const RISPPanel: React.FC<{ risp: finopsApi.RISPAnalysis | null; cloudType: string }> = ({ risp, cloudType }) => {
+  const [tab, setTab] = useState<'coverage' | 'ri' | 'sp' | 'gen'>('coverage');
+
+  const tabs: { key: typeof tab; label: string }[] = [
+    { key: 'coverage', label: 'RI Coverage' },
+    { key: 'ri',       label: 'RI Breakeven' },
+    { key: 'sp',       label: 'Savings Plans' },
+    { key: 'gen',      label: 'Gen Upgrades' },
+  ];
+
+  if (!risp) {
+    return (
+      <div className="card-base p-5">
+        <h3 className="text-sm font-semibold text-gray-700 mb-4">Reserved Instances & Savings Plans</h3>
+        <div className="text-center py-8 text-gray-400">
+          <Info className="w-8 h-8 mx-auto mb-2 text-gray-300"/>
+          {cloudType === 'aws'
+            ? <p className="text-sm text-gray-500">RI/SP data not available — Cost Explorer may need to be enabled in your AWS account.</p>
+            : <p className="text-sm text-gray-500">Reserved Instance & Savings Plan analysis is only available for AWS accounts.</p>
+          }
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="card-base p-5">
+      <h3 className="text-sm font-semibold text-gray-700 mb-4">Reserved Instances & Savings Plans</h3>
+
+      {/* tabs */}
+      <div className="flex gap-1 mb-4 bg-gray-100 rounded-lg p-1">
+        {tabs.map(t => (
+          <button key={t.key}
+            className={`flex-1 text-xs py-1.5 rounded-md font-medium transition-colors ${
+              tab === t.key ? 'bg-white text-primary-700 shadow-sm' : 'text-gray-500 hover:text-gray-700'
+            }`}
+            onClick={() => setTab(t.key)}>{t.label}</button>
+        ))}
+      </div>
+
+      {/* RI Coverage */}
+      {tab === 'coverage' && (
+        <div>
+          {risp.ri_coverage ? (
+            <div className="space-y-4">
+              <div className="grid grid-cols-3 gap-3">
+                <div className="bg-gray-50 rounded-lg p-3 text-center">
+                  <p className="text-xs text-gray-500 mb-1">RI Coverage</p>
+                  <p className="text-xl font-bold text-primary-600">{risp.ri_coverage.coverage_pct.toFixed(1)}%</p>
+                </div>
+                <div className="bg-gray-50 rounded-lg p-3 text-center">
+                  <p className="text-xs text-gray-500 mb-1">On-Demand Hours</p>
+                  <p className="text-xl font-bold text-warning-600">{risp.ri_coverage.on_demand_hours.toLocaleString()}</p>
+                </div>
+                <div className="bg-gray-50 rounded-lg p-3 text-center">
+                  <p className="text-xs text-gray-500 mb-1">On-Demand Cost</p>
+                  <p className="text-xl font-bold text-danger-600">{fmt(risp.ri_coverage.on_demand_cost_usd)}</p>
+                </div>
+              </div>
+              {risp.ri_underutilized.length > 0 && (
+                <div>
+                  <p className="text-xs font-medium text-gray-600 mb-2">Underutilized RIs</p>
+                  <table className="w-full text-xs">
+                    <thead><tr className="text-gray-400 border-b border-gray-100">
+                      <th className="text-left pb-1">Instance</th>
+                      <th className="text-right pb-1">Region</th>
+                      <th className="text-right pb-1">Utilization</th>
+                      <th className="text-right pb-1">Waste/mo</th>
+                    </tr></thead>
+                    <tbody>
+                      {risp.ri_underutilized.map((u, i) => (
+                        <tr key={i} className="border-b border-gray-50">
+                          <td className="py-1.5 font-mono">{u.instance_type}</td>
+                          <td className="py-1.5 text-right text-gray-500">{u.region}</td>
+                          <td className="py-1.5 text-right">
+                            <span className="text-warning-600 font-semibold">{u.utilization_pct.toFixed(0)}%</span>
+                          </td>
+                          <td className="py-1.5 text-right text-danger-600 font-semibold">{fmt(u.estimated_waste_usd)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          ) : (
+            <p className="text-sm text-gray-400">No RI coverage data available.</p>
+          )}
+        </div>
+      )}
+
+      {/* RI Breakeven */}
+      {tab === 'ri' && (
+        <div>
+          {risp.ri_breakeven.length > 0 ? (
+            <table className="w-full text-xs">
+              <thead><tr className="text-gray-400 border-b border-gray-100">
+                <th className="text-left pb-1">Instance</th>
+                <th className="text-right pb-1">Region</th>
+                <th className="text-right pb-1">Savings</th>
+                <th className="text-right pb-1">Breakeven</th>
+                <th className="text-right pb-1">Count</th>
+              </tr></thead>
+              <tbody>
+                {risp.ri_breakeven.map((b, i) => (
+                  <tr key={i} className="border-b border-gray-50">
+                    <td className="py-1.5 font-mono">{b.instance_type}</td>
+                    <td className="py-1.5 text-right text-gray-500">{b.region}</td>
+                    <td className="py-1.5 text-right text-success-600 font-semibold">{b.savings_pct.toFixed(1)}%</td>
+                    <td className="py-1.5 text-right">
+                      {b.breakeven_months === 0
+                        ? <span className="text-success-600 font-semibold">Immediate</span>
+                        : <span className="text-gray-700">{b.breakeven_months.toFixed(1)} mo</span>}
+                    </td>
+                    <td className="py-1.5 text-right text-gray-600">{b.recommended_count}×</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : (
+            <p className="text-sm text-gray-400">No RI recommendations available.</p>
+          )}
+        </div>
+      )}
+
+      {/* Savings Plans */}
+      {tab === 'sp' && (
+        <div>
+          {risp.savings_plan_gap ? (
+            <div className="space-y-3">
+              <div className="grid grid-cols-3 gap-3">
+                <div className="bg-gray-50 rounded-lg p-3 text-center">
+                  <p className="text-xs text-gray-500 mb-1">Current Commitment</p>
+                  <p className="text-lg font-bold text-gray-700">
+                    ${risp.savings_plan_gap.current_commitment_usd.toFixed(2)}/hr
+                  </p>
+                </div>
+                <div className="bg-gray-50 rounded-lg p-3 text-center">
+                  <p className="text-xs text-gray-500 mb-1">Recommended</p>
+                  <p className="text-lg font-bold text-primary-600">
+                    ${risp.savings_plan_gap.recommended_commitment_usd.toFixed(2)}/hr
+                  </p>
+                </div>
+                <div className="bg-gray-50 rounded-lg p-3 text-center">
+                  <p className="text-xs text-gray-500 mb-1">Potential Savings</p>
+                  <p className="text-lg font-bold text-success-600">
+                    {fmt(risp.savings_plan_gap.potential_savings_usd)}/mo
+                  </p>
+                </div>
+              </div>
+              <p className="text-xs text-gray-400 text-center">
+                Type: {risp.savings_plan_gap.sp_type} · 1-year, no upfront
+              </p>
+            </div>
+          ) : (
+            <p className="text-sm text-gray-400">No Savings Plan data available.</p>
+          )}
+        </div>
+      )}
+
+      {/* Generation Upgrades */}
+      {tab === 'gen' && (
+        <div>
+          {risp.generation_upgrades.length > 0 ? (
+            <div className="space-y-2">
+              {risp.generation_upgrades.map((g, i) => (
+                <div key={i} className="border border-gray-100 rounded-lg p-3">
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="text-sm font-mono font-medium text-gray-800">
+                      {g.current_type} → {g.recommended_type}
+                    </span>
+                    <span className="text-sm font-semibold text-success-600">
+                      save {fmt(g.estimated_savings_usd)}/mo
+                    </span>
+                  </div>
+                  <p className="text-xs text-gray-500">{g.reason}</p>
+                  <div className="flex gap-4 mt-1.5 text-xs text-gray-400">
+                    <span>{g.instance_count} instance{g.instance_count !== 1 ? 's' : ''}</span>
+                    <span>Current: {fmt(g.current_monthly_usd)}/mo</span>
+                    <span>After: {fmt(g.recommended_monthly_usd)}/mo</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="text-sm text-gray-400">No generation upgrade opportunities detected.</p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
+// ── Governance panel ──────────────────────────────────────────────────────────
+
+const SEV_STYLE: Record<string, string> = {
+  high:   'bg-red-50 text-red-700 border-red-200',
+  medium: 'bg-amber-50 text-amber-700 border-amber-200',
+  low:    'bg-gray-50 text-gray-600 border-gray-200',
+};
+
+const GovernancePanel: React.FC<{ findings: finopsApi.GovernanceFinding[] }> = ({ findings }) => {
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const high   = findings.filter(f => f.severity === 'high').length;
+  const medium = findings.filter(f => f.severity === 'medium').length;
+
+  return (
+    <div className="card-base p-5">
+      <div className="flex items-center justify-between mb-4">
+        <h3 className="text-sm font-semibold text-gray-700">Security &amp; Governance</h3>
+        <div className="flex items-center gap-2">
+          {high   > 0 && <span className="text-xs px-2 py-0.5 bg-red-100 text-red-700 rounded-full font-medium">{high} High</span>}
+          {medium > 0 && <span className="text-xs px-2 py-0.5 bg-amber-100 text-amber-700 rounded-full font-medium">{medium} Medium</span>}
+          {findings.length === 0 && <span className="text-xs px-2 py-0.5 bg-green-100 text-green-700 rounded-full font-medium">All clear</span>}
+        </div>
+      </div>
+      {findings.length === 0 ? (
+        <div className="flex items-center gap-3 py-4 text-sm text-gray-500">
+          <CheckCircle className="w-5 h-5 text-green-500 flex-shrink-0" />
+          No governance issues detected
+        </div>
+      ) : (
+        <div className="space-y-2">
+          {findings.map((f, i) => {
+            const key = `${f.resource_id}-${i}`;
+            return (
+              <div key={key}
+                className={`rounded-lg border p-3 ${SEV_STYLE[f.severity] ?? SEV_STYLE.low}`}>
+                <div
+                  className="flex items-start justify-between cursor-pointer"
+                  onClick={() => setExpanded(e => ({ ...e, [key]: !e[key] }))}
+                >
+                  <div className="flex items-start gap-2 min-w-0">
+                    <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium truncate">{f.resource_name}</p>
+                      <p className="text-xs opacity-75 truncate">{f.description}</p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 flex-shrink-0 ml-3">
+                    <span className="text-xs opacity-60">{f.region}</span>
+                    {expanded[key]
+                      ? <ChevronUp className="w-3.5 h-3.5 opacity-50" />
+                      : <ChevronDown className="w-3.5 h-3.5 opacity-50" />}
+                  </div>
+                </div>
+                {expanded[key] && (
+                  <div className="mt-2 pt-2 border-t border-current border-opacity-20 text-xs space-y-1 opacity-80">
+                    <p><span className="font-medium">Resource:</span> {f.resource_type} — {f.resource_id}</p>
+                    <p><span className="font-medium">Recommendation:</span> {f.recommendation}</p>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+};
+
+// ── Duplicate S3 objects panel ────────────────────────────────────────────────
+
+function fmtBytes(b: number): string {
+  if (b >= 1024 ** 3) return `${(b / 1024 ** 3).toFixed(1)} GB`;
+  if (b >= 1024 ** 2) return `${(b / 1024 ** 2).toFixed(1)} MB`;
+  if (b >= 1024)      return `${(b / 1024).toFixed(1)} KB`;
+  return `${b} B`;
+}
+
+const DuplicatesPanel: React.FC<{ analysis: finopsApi.DuplicateAnalysis }> = ({ analysis }) => {
+  const [expanded, setExpanded] = useState<string | null>(null);
+
+  return (
+    <div className="card-base p-5">
+      <div className="flex items-center justify-between mb-4">
+        <h3 className="text-sm font-semibold text-gray-700">Duplicate S3 Objects</h3>
+        <span className="text-xs px-2 py-0.5 bg-amber-100 text-amber-700 rounded-full font-medium">
+          {analysis.total_duplicate_groups} duplicate {analysis.total_duplicate_groups === 1 ? 'group' : 'groups'}
+        </span>
+      </div>
+
+      {/* Summary stats */}
+      <div className="grid grid-cols-3 gap-3 mb-4">
+        <div className="bg-gray-50 rounded-lg p-3 text-center">
+          <p className="text-xs text-gray-500">Wasted storage</p>
+          <p className="text-base font-bold text-gray-800 mt-0.5">{fmtBytes(analysis.total_wasted_bytes)}</p>
+        </div>
+        <div className="bg-amber-50 rounded-lg p-3 text-center">
+          <p className="text-xs text-gray-500">Est. monthly waste</p>
+          <p className="text-base font-bold text-amber-700 mt-0.5">${analysis.estimated_monthly_waste_usd.toFixed(2)}</p>
+        </div>
+        <div className="bg-gray-50 rounded-lg p-3 text-center">
+          <p className="text-xs text-gray-500">Duplicate groups</p>
+          <p className="text-base font-bold text-gray-800 mt-0.5">{analysis.total_duplicate_groups}</p>
+        </div>
+      </div>
+
+      {analysis.top_groups.length === 0 ? (
+        <div className="flex items-center gap-2 py-3 text-sm text-gray-500">
+          <CheckCircle className="w-4 h-4 text-green-500 flex-shrink-0" />
+          No duplicate objects found across your S3 buckets
+        </div>
+      ) : (
+        <div className="space-y-1.5">
+          {analysis.top_groups.map(g => (
+            <div key={g.etag} className="border border-gray-100 rounded-lg overflow-hidden">
+              <button
+                onClick={() => setExpanded(e => e === g.etag ? null : g.etag)}
+                className="w-full flex items-center justify-between px-3 py-2.5 hover:bg-gray-50
+                  transition-colors text-left"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  {expanded === g.etag
+                    ? <ChevronUp   className="w-3.5 h-3.5 text-gray-400 flex-shrink-0" />
+                    : <ChevronDown className="w-3.5 h-3.5 text-gray-400 flex-shrink-0" />}
+                  <span className="text-xs font-mono text-gray-500 truncate max-w-[140px]">
+                    {g.etag.slice(0, 16)}…
+                  </span>
+                  <span className="text-xs text-gray-400 flex-shrink-0">
+                    {g.object_count} copies · {fmtBytes(g.size_bytes)} each
+                  </span>
+                </div>
+                <div className="flex items-center gap-3 flex-shrink-0 ml-3">
+                  <span className="text-xs text-gray-500">{fmtBytes(g.wasted_bytes)} wasted</span>
+                  <span className="text-xs font-semibold text-amber-600">
+                    ${g.estimated_monthly_waste_usd.toFixed(4)}/mo
+                  </span>
+                </div>
+              </button>
+
+              {expanded === g.etag && (
+                <div className="border-t border-gray-100 bg-gray-50 px-3 py-2 space-y-1">
+                  {g.objects.map((obj, i) => (
+                    <div key={i} className="flex items-center justify-between text-xs text-gray-600">
+                      <span className="font-mono truncate max-w-[60%]">
+                        <span className="text-indigo-600 font-semibold">{obj.bucket}</span>/{obj.key}
+                      </span>
+                      <span className="text-gray-400 flex-shrink-0 ml-2">{obj.storage_class}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
+// ── Traffic cost panel ────────────────────────────────────────────────────────
+
+const TrafficPanel: React.FC<{ analysis: finopsApi.TrafficAnalysis }> = ({ analysis }) => {
+  const [tab, setTab] = useState<'internet' | 'cross'>('internet');
+  const internet = analysis.top_flows.filter(f => f.transfer_type === 'egress_internet');
+  const cross    = analysis.top_flows.filter(f => f.transfer_type === 'cross_region');
+  const shown    = tab === 'internet' ? internet : cross;
+  const maxCost  = Math.max(...shown.map(f => f.cost_usd), 0.01);
+
+  return (
+    <div className="card-base p-5">
+      <div className="flex items-center justify-between mb-4">
+        <h3 className="text-sm font-semibold text-gray-700">Data Transfer Costs</h3>
+        <div className="flex items-center gap-3">
+          <span className="text-xs text-gray-500">
+            Total egress: <span className="font-semibold text-gray-700">${analysis.total_egress_cost_usd.toFixed(2)}</span>
+          </span>
+          <span className="text-xs text-gray-500">
+            Cross-region: <span className="font-semibold text-gray-700">${analysis.total_cross_region_cost_usd.toFixed(2)}</span>
+          </span>
+        </div>
+      </div>
+
+      {/* Tab switcher */}
+      <div className="flex gap-1 mb-4 bg-gray-100 rounded-lg p-0.5 w-fit">
+        {([['internet', 'Internet Egress'], ['cross', 'Cross-Region']] as const).map(([k, label]) => (
+          <button
+            key={k}
+            onClick={() => setTab(k)}
+            className={`px-3 py-1 text-xs font-medium rounded-md transition-all ${
+              tab === k ? 'bg-white text-gray-800 shadow-sm' : 'text-gray-500 hover:text-gray-700'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {shown.length === 0 ? (
+        <p className="text-sm text-gray-400 italic py-4 text-center">
+          No {tab === 'internet' ? 'internet egress' : 'cross-region'} costs found in the last 30 days
+        </p>
+      ) : (
+        <div className="space-y-2">
+          {shown.map((flow, i) => (
+            <div key={i} className="space-y-1">
+              <div className="flex items-center justify-between text-xs">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="font-medium text-gray-700 truncate">{flow.source_region}</span>
+                  <span className="text-gray-400 flex-shrink-0">→</span>
+                  <span className="text-gray-600 truncate">{flow.destination}</span>
+                </div>
+                <div className="flex items-center gap-3 flex-shrink-0 ml-3">
+                  <span className="text-gray-400">{flow.usage_gb.toFixed(1)} GB</span>
+                  <span className="font-semibold text-gray-800 w-16 text-right">
+                    ${flow.cost_usd.toFixed(2)}
+                  </span>
+                </div>
+              </div>
+              <div className="h-1.5 bg-gray-100 rounded-full overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-sky-400"
+                  style={{ width: `${(flow.cost_usd / maxCost) * 100}%` }}
+                />
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
+
+// ── K8s panel ─────────────────────────────────────────────────────────────────
+
+const K8sPanel: React.FC<{ k8s: finopsApi.K8sSummary }> = ({ k8s }) => {
+  const [tab, setTab] = React.useState<'namespaces'|'nodes'|'pods'|'rightsizing'>('namespaces');
+  const maxNsCost = Math.max(...k8s.by_namespace.map(n => n.total_cost_usd), 1);
+
+  return (
+    <div className="card-base p-5">
+      <div className="flex items-center justify-between mb-4">
+        <div>
+          <h3 className="text-sm font-semibold text-gray-700">
+            Kubernetes — {k8s.cluster_name}
+          </h3>
+          <p className="text-xs text-gray-400 mt-0.5">
+            {k8s.node_count} nodes · {k8s.pod_count} pods · {k8s.namespace_count} namespaces ·{' '}
+            <span className="text-gray-500">{METRICS_SOURCE_LABEL[k8s.metrics_source] ?? k8s.metrics_source}</span>
+          </p>
+        </div>
+        <div className="text-right">
+          <p className="text-xl font-bold text-gray-900">{fmt(k8s.total_cost_usd)}</p>
+          <p className="text-xs text-gray-400">{k8s.period_days}-day estimate</p>
+        </div>
+      </div>
+
+      {/* CPU / Mem cost split */}
+      <div className="flex gap-4 mb-4">
+        <div className="flex-1 bg-blue-50 rounded-lg p-3">
+          <p className="text-xs text-blue-500">CPU cost</p>
+          <p className="text-lg font-bold text-blue-700">{fmt(k8s.cpu_cost_usd)}</p>
+        </div>
+        <div className="flex-1 bg-purple-50 rounded-lg p-3">
+          <p className="text-xs text-purple-500">Memory cost</p>
+          <p className="text-lg font-bold text-purple-700">{fmt(k8s.mem_cost_usd)}</p>
+        </div>
+        {k8s.right_sizing.length > 0 && (
+          <div className="flex-1 bg-success-50 rounded-lg p-3">
+            <p className="text-xs text-success-600">Potential savings</p>
+            <p className="text-lg font-bold text-success-700">
+              {fmt(k8s.right_sizing.reduce((s, r) => s + r.estimated_savings_usd, 0))}
+            </p>
+          </div>
+        )}
+      </div>
+
+      {/* Tab bar */}
+      <div className="flex gap-1 border-b border-gray-100 mb-4">
+        {(['namespaces','nodes','pods','rightsizing'] as const).map(t => (
+          <button key={t} onClick={() => setTab(t)}
+            className={`text-xs px-3 py-1.5 rounded-t transition-colors ${
+              tab === t
+                ? 'bg-primary-50 text-primary-700 border-b-2 border-primary-500 font-medium'
+                : 'text-gray-500 hover:text-gray-700'
+            }`}>
+            {t === 'rightsizing' ? 'Right-sizing' : t.charAt(0).toUpperCase() + t.slice(1)}
+            {t === 'rightsizing' && k8s.right_sizing.length > 0 && (
+              <span className="ml-1 bg-warning-100 text-warning-700 text-xs px-1 rounded-full">
+                {k8s.right_sizing.length}
+              </span>
+            )}
+          </button>
+        ))}
+      </div>
+
+      {/* Namespaces tab */}
+      {tab === 'namespaces' && (
+        <div className="space-y-2">
+          {k8s.by_namespace.slice(0, 12).map(ns => (
+            <div key={ns.namespace} className="flex items-center gap-3">
+              <div className="w-32 text-xs text-gray-600 truncate font-mono">{ns.namespace}</div>
+              <div className="flex-1 h-2 bg-gray-100 rounded-full overflow-hidden">
+                <div className="h-full rounded-full bg-blue-400"
+                  style={{ width: `${(ns.total_cost_usd / maxNsCost) * 100}%` }}/>
+              </div>
+              <div className="text-xs font-medium text-gray-700 w-16 text-right">{fmt(ns.total_cost_usd)}</div>
+              <div className="text-xs text-gray-400 w-12 text-right">{ns.pod_count} pods</div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Nodes tab */}
+      {tab === 'nodes' && (
+        <div className="space-y-2">
+          {k8s.by_node.slice(0, 12).map(n => (
+            <div key={n.node} className="flex items-center gap-3 py-1 border-b border-gray-50 last:border-0">
+              <div className="flex-1 min-w-0">
+                <p className="text-xs font-medium text-gray-800 truncate">{n.node}</p>
+                <p className="text-xs text-gray-400">
+                  {n.instance_type || 'unknown'}{n.region ? ` · ${n.region}` : ''}
+                  {' · '}{n.cpu_cores} CPU · {n.mem_gb.toFixed(0)} GB
+                </p>
+              </div>
+              <span className="text-sm font-semibold text-gray-700">{fmt(n.total_cost_usd)}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Top pods tab */}
+      {tab === 'pods' && (
+        <div className="space-y-1">
+          <div className="flex text-xs text-gray-400 px-1 mb-1 gap-2">
+            <span className="flex-1">Pod / Namespace</span>
+            <span className="w-20 text-right">CPU eff.</span>
+            <span className="w-20 text-right">Mem eff.</span>
+            <span className="w-16 text-right">Cost</span>
+          </div>
+          {k8s.top_pods.map((p, i) => (
+            <div key={i} className="flex items-center gap-2 py-1 border-b border-gray-50 last:border-0 text-xs">
+              <div className="flex-1 min-w-0">
+                <p className="font-mono text-gray-800 truncate">{p.pod}</p>
+                <p className="text-gray-400">{p.namespace}{p.workload_name ? ` · ${p.workload_kind}/${p.workload_name}` : ''}</p>
+              </div>
+              <span className={`w-20 text-right font-medium ${
+                p.cpu_efficiency_pct < 0 ? 'text-gray-400' :
+                p.cpu_efficiency_pct < 20 ? 'text-danger-600' :
+                p.cpu_efficiency_pct < 60 ? 'text-warning-600' : 'text-success-600'
+              }`}>
+                {p.cpu_efficiency_pct < 0 ? '—' : `${p.cpu_efficiency_pct.toFixed(0)}%`}
+              </span>
+              <span className={`w-20 text-right font-medium ${
+                p.mem_efficiency_pct < 0 ? 'text-gray-400' :
+                p.mem_efficiency_pct < 20 ? 'text-danger-600' :
+                p.mem_efficiency_pct < 60 ? 'text-warning-600' : 'text-success-600'
+              }`}>
+                {p.mem_efficiency_pct < 0 ? '—' : `${p.mem_efficiency_pct.toFixed(0)}%`}
+              </span>
+              <span className="w-16 text-right font-semibold text-gray-700">{fmt(p.total_cost_usd)}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Right-sizing tab */}
+      {tab === 'rightsizing' && (
+        k8s.right_sizing.length === 0
+          ? <p className="text-sm text-gray-400">No right-sizing recommendations — all pods look well-sized.</p>
+          : (
+            <div className="space-y-2">
+              {k8s.right_sizing.map((r, i) => (
+                <div key={i} className="border border-gray-100 rounded-lg px-4 py-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-gray-800 truncate">{r.workload}</p>
+                      <p className="text-xs text-gray-400">{r.namespace} · {ISSUE_LABEL[r.issue] ?? r.issue}</p>
+                      <p className="text-xs text-gray-500 mt-1">
+                        CPU: {r.cpu_requested} → <span className="text-success-600 font-medium">{r.cpu_recommended}</span>
+                        {' · '}
+                        Mem: {r.mem_requested} → <span className="text-success-600 font-medium">{r.mem_recommended}</span>
+                      </p>
+                    </div>
+                    {r.estimated_savings_usd > 0 && (
+                      <span className="text-success-600 font-semibold text-sm flex-shrink-0">
+                        save {fmt(r.estimated_savings_usd)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )
+      )}
+    </div>
+  );
+};
+
 // ── Power schedules panel ─────────────────────────────────────────────────────
 
 const SchedulesPanel: React.FC<{ accountId: string }> = ({ accountId }) => {
@@ -670,6 +1349,31 @@ const ReportView: React.FC<{ report: finopsApi.FinOpsReport }> = ({ report }) =>
             ))}
           </div>
         </div>
+      )}
+
+      {/* Kubernetes cluster breakdown */}
+      {report.k8s_summary && <K8sPanel k8s={report.k8s_summary}/>}
+
+      {/* rightsizing recommendations */}
+      {report.rightsizing.length > 0 && <RightsizingPanel recs={report.rightsizing}/>}
+
+      {/* RI/SP analysis (AWS only) */}
+      {report.risp_analysis && <RISPPanel risp={report.risp_analysis} cloudType={report.cloud_type}/>}
+
+      {/* Security & governance findings */}
+      {report.governance_findings.length > 0 && <GovernancePanel findings={report.governance_findings}/>}
+
+      {/* Duplicate S3 objects */}
+      {report.duplicate_analysis && report.duplicate_analysis.total_duplicate_groups > 0 && (
+        <DuplicatesPanel analysis={report.duplicate_analysis}/>
+      )}
+
+      {/* Data transfer / traffic costs */}
+      {report.traffic_analysis && (
+        report.traffic_analysis.total_egress_cost_usd > 0 ||
+        report.traffic_analysis.total_cross_region_cost_usd > 0
+      ) && (
+        <TrafficPanel analysis={report.traffic_analysis}/>
       )}
 
       {/* forecast */}

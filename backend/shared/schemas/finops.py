@@ -75,6 +75,189 @@ class CostForecast(BaseModel):
     confidence_high_usd: float
 
 
+class PodCost(BaseModel):
+    pod:           str
+    namespace:     str
+    node:          str
+    workload_kind: str   # Deployment | StatefulSet | DaemonSet | Job | standalone
+    workload_name: str
+    service:       str
+    cpu_cost_usd:  float
+    mem_cost_usd:  float
+    total_cost_usd: float
+    cpu_requested_cores: float
+    cpu_used_cores:      float
+    mem_requested_gb:    float
+    mem_used_gb:         float
+    cpu_efficiency_pct:  float   # used / requested * 100; -1 if no metrics
+    mem_efficiency_pct:  float
+
+
+class NamespaceCost(BaseModel):
+    namespace:      str
+    total_cost_usd: float
+    cpu_cost_usd:   float
+    mem_cost_usd:   float
+    pod_count:      int
+
+
+class NodeCost(BaseModel):
+    node:              str
+    instance_type:     str
+    region:            str
+    zone:              str
+    cpu_cores:         int
+    mem_gb:            float
+    total_cost_usd:    float
+    cpu_hourly_cost:   float
+    mem_hourly_cost:   float
+
+
+class K8sRightSizingRec(BaseModel):
+    pod:              str
+    namespace:        str
+    workload:         str
+    issue:            str   # "over_provisioned_cpu" | "over_provisioned_mem" | "idle"
+    cpu_requested:    str
+    cpu_recommended:  str
+    mem_requested:    str
+    mem_recommended:  str
+    estimated_savings_usd: float
+
+
+class K8sSummary(BaseModel):
+    cluster_name:         str
+    period_days:          int
+    total_cost_usd:       float
+    cpu_cost_usd:         float
+    mem_cost_usd:         float
+    node_count:           int
+    pod_count:            int
+    namespace_count:      int
+    metrics_source:       str   # "metrics_server" | "prometheus" | "requests_only"
+    by_namespace:         list[NamespaceCost] = Field(default_factory=list)
+    by_node:              list[NodeCost]      = Field(default_factory=list)
+    top_pods:             list[PodCost]       = Field(default_factory=list)   # top 20 by cost
+    right_sizing:         list[K8sRightSizingRec] = Field(default_factory=list)
+
+
+class RightsizingRecommendation(BaseModel):
+    resource_id: str
+    resource_type: str          # "ec2" | "rds" | "azure_vm" | "gce"
+    name: str
+    region: str
+    current_type: str
+    recommended_type: str
+    current_monthly_cost_usd: float
+    estimated_monthly_cost_usd: float
+    estimated_savings_usd: float
+    avg_cpu_pct: float
+    avg_memory_pct: Optional[float] = None
+    confidence: str             # "high" | "medium"
+    reason: str
+
+
+class RIUtilization(BaseModel):
+    ri_id: str
+    instance_type: str
+    region: str
+    utilization_pct: float
+    unused_hours: float
+    estimated_waste_usd: float
+
+
+class RICoverage(BaseModel):
+    covered_hours: float
+    on_demand_hours: float
+    coverage_pct: float
+    on_demand_cost_usd: float
+
+
+class RIBreakevenAnalysis(BaseModel):
+    instance_type: str
+    region: str
+    on_demand_monthly_usd: float
+    ri_monthly_usd: float
+    savings_pct: float
+    breakeven_months: float
+    recommended_count: int
+
+
+class SavingsPlanGap(BaseModel):
+    current_commitment_usd: float
+    recommended_commitment_usd: float
+    potential_savings_usd: float
+    sp_type: str
+
+
+class GenerationUpgrade(BaseModel):
+    current_type: str
+    recommended_type: str
+    instance_count: int
+    current_monthly_usd: float
+    recommended_monthly_usd: float
+    estimated_savings_usd: float
+    reason: str
+
+
+class RISPAnalysis(BaseModel):
+    ri_coverage: Optional[RICoverage] = None
+    ri_underutilized: list[RIUtilization] = Field(default_factory=list)
+    ri_breakeven: list[RIBreakevenAnalysis] = Field(default_factory=list)
+    savings_plan_gap: Optional[SavingsPlanGap] = None
+    generation_upgrades: list[GenerationUpgrade] = Field(default_factory=list)
+
+
+class DuplicateObject(BaseModel):
+    bucket: str
+    key: str
+    size_bytes: int
+    storage_class: str
+    last_modified: str
+
+
+class DuplicateGroup(BaseModel):
+    etag: str
+    size_bytes: int
+    object_count: int
+    wasted_bytes: int
+    estimated_monthly_waste_usd: float
+    objects: list[DuplicateObject]
+
+
+class DuplicateAnalysis(BaseModel):
+    total_duplicate_groups: int
+    total_wasted_bytes: int
+    estimated_monthly_waste_usd: float
+    top_groups: list[DuplicateGroup] = Field(default_factory=list)
+
+
+class TrafficFlow(BaseModel):
+    source_region: str
+    destination: str    # region name or "Internet"
+    transfer_type: str  # "egress_internet" | "cross_region"
+    cost_usd: float
+    usage_gb: float
+
+
+class TrafficAnalysis(BaseModel):
+    total_egress_cost_usd: float
+    total_cross_region_cost_usd: float
+    top_flows: list[TrafficFlow] = Field(default_factory=list)
+
+
+class GovernanceFinding(BaseModel):
+    finding_type: str   # "insecure_sg" | "insecure_nsg" | "insecure_firewall" | "inactive_iam"
+    severity: str       # "high" | "medium" | "low"
+    resource_id: str
+    resource_type: str
+    resource_name: str
+    region: str
+    description: str
+    recommendation: str
+    details: dict = Field(default_factory=dict)
+
+
 class FinOpsReport(BaseModel):
     cloud_account_id: str
     cloud_type: str
@@ -87,5 +270,11 @@ class FinOpsReport(BaseModel):
     comparison: Optional[CostComparison] = None
     forecast: Optional[CostForecast] = None
     budget_usd: Optional[float] = None
+    k8s_summary: Optional[K8sSummary] = None
+    rightsizing: list[RightsizingRecommendation] = Field(default_factory=list)
+    risp_analysis: Optional[RISPAnalysis] = None
+    governance_findings: list[GovernanceFinding] = Field(default_factory=list)
+    duplicate_analysis: Optional[DuplicateAnalysis] = None
+    traffic_analysis: Optional[TrafficAnalysis] = None
     generated_at: str = Field(default_factory=lambda: datetime.utcnow().isoformat())
     error: Optional[str] = None

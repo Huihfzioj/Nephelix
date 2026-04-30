@@ -52,6 +52,7 @@ def init_db():
     try:
         import backend.api.models.cloud   # registers CloudAccount
         import backend.api.models.finops  # registers PowerSchedule, AlertDestination
+        import backend.api.models.pools   # registers Pool, PoolAssignmentRule, ResourcePoolAssignment
         from backend.api.models.user import Base as AppBase
         AppBase.metadata.create_all(bind=engine)
     except Exception:
@@ -84,6 +85,40 @@ def _run_migrations() -> None:
             events      JSONB NOT NULL DEFAULT '["budget_exceeded","anomaly_detected","orphan_found"]',
             enabled     BOOLEAN NOT NULL DEFAULT TRUE,
             created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""",
+        """CREATE TABLE IF NOT EXISTS pools (
+            id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            name               VARCHAR(128) NOT NULL,
+            description        VARCHAR(512),
+            user_id            UUID,
+            org_id             UUID,
+            parent_id          UUID REFERENCES pools(id) ON DELETE SET NULL,
+            monthly_budget_usd FLOAT,
+            color              VARCHAR(16) DEFAULT '#6366f1',
+            created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""",
+        """CREATE TABLE IF NOT EXISTS pool_assignment_rules (
+            id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            pool_id      UUID NOT NULL REFERENCES pools(id) ON DELETE CASCADE,
+            rule_type    VARCHAR(32) NOT NULL,
+            tag_key      VARCHAR(128),
+            tag_value    VARCHAR(128),
+            account_id   UUID,
+            cloud_type   VARCHAR(32),
+            name_pattern VARCHAR(256),
+            priority     INTEGER NOT NULL DEFAULT 100,
+            created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""",
+        """CREATE TABLE IF NOT EXISTS resource_pool_assignments (
+            id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            pool_id          UUID NOT NULL REFERENCES pools(id) ON DELETE CASCADE,
+            cloud_account_id UUID NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+            resource_id      VARCHAR(512) NOT NULL,
+            resource_type    VARCHAR(64) NOT NULL,
+            resource_name    VARCHAR(256),
+            assigned_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            assigned_by      VARCHAR(64) NOT NULL DEFAULT 'manual',
+            cost_usd         FLOAT
         )""",
     ]
     try:

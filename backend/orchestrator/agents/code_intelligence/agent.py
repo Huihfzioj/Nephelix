@@ -210,6 +210,7 @@ class CodeIntelligenceAgent(BaseAgent):
             "requirements.txt", "pyproject.toml",
             "package.json",
             "go.mod",
+            "CMakeLists.txt",
             "Cargo.toml",
             "pom.xml", "build.gradle", "build.gradle.kts",
             "Gemfile",
@@ -236,7 +237,7 @@ class CodeIntelligenceAgent(BaseAgent):
                 "result={}",
                 "for name,path in paths.items():",
                 "    try:",
-                "        result[name]=open('/repo/'+path).read(1500)",
+                "        result[name]=open('/repo/'+path).read(6000)",
                 "    except:",
                 "        pass",
                 "print(json.dumps(result))",
@@ -277,7 +278,7 @@ class CodeIntelligenceAgent(BaseAgent):
                 "for name,spath in svc_paths.items():",
                 "    for mf in manifests:",
                 "        try:",
-                "            content=open('/repo/'+spath+'/'+mf).read(800)",
+                "            content=open('/repo/'+spath+'/'+mf).read(6000)",
                 "            result[name]={'manifest_file':mf,'manifest':content}",
                 "            break",
                 "        except:",
@@ -286,7 +287,7 @@ class CodeIntelligenceAgent(BaseAgent):
                 "    # Fallback: find *.csproj for C# services",
                 "    for _f in _glob.glob('/repo/'+spath+'/*.csproj'):",
                 "        try:",
-                "            content=open(_f).read(800)",
+                "            content=open(_f).read(6000)",
                 "            result[name]={'manifest_file':_f.split('/')[-1],'manifest':content}",
                 "            break",
                 "        except:",
@@ -385,7 +386,7 @@ class CodeIntelligenceAgent(BaseAgent):
                             vcs.read_file(repo_url, df_path), timeout=15
                         )
                         if content:
-                            files["dockerfile"] = content[:1500]
+                            files["dockerfile"] = content[:6000]
                     except Exception:
                         pass
 
@@ -397,7 +398,7 @@ class CodeIntelligenceAgent(BaseAgent):
                             )
                             if content:
                                 files["manifest_file"] = manifest
-                                files["manifest"] = content[:800]
+                                files["manifest"] = content[:6000]
                                 break
                         except Exception:
                             continue
@@ -450,6 +451,7 @@ class CodeIntelligenceAgent(BaseAgent):
             "php":                         "PHP",
             "ruby":                        "Ruby",
             "elixir":                      "Elixir",
+            "hexpm/elixir":                "Elixir",
             "erlang":                      "Erlang",
             "kotlin":                      "Kotlin",
             "swift":                       "Swift",
@@ -566,6 +568,9 @@ class CodeIntelligenceAgent(BaseAgent):
                 "phoenix":  "Phoenix", "plug":      "Plug",
                 "broadway": "Broadway","absinthe":  "Absinthe",
             },
+            "CMakeLists.txt": {
+                "grpc": "gRPC", "protobuf": "Protocol Buffers",
+            },
         }
 
         _BUILD_OUTPUT: dict[str, str] = {
@@ -576,6 +581,7 @@ class CodeIntelligenceAgent(BaseAgent):
             "Java":       "/app/build",
             "Kotlin":     "/app/build",
             "Rust":       "target/release",
+            "C++":        "/app/build",
             "Ruby":       "",
             "PHP":        "",
             "Elixir":     "_build/prod/rel",
@@ -599,6 +605,7 @@ class CodeIntelligenceAgent(BaseAgent):
             build_command   = ""
             exposed_ports: list[int] = list(pre_expose_ports)  # start from grep results
             runtime_version = ""
+            runtime_arg_versions: dict[str, str] = {}
 
             # ── Parse Dockerfile ─────────────────────────────────────────────
             for raw_line in dockerfile.splitlines():
@@ -607,7 +614,16 @@ class CodeIntelligenceAgent(BaseAgent):
                     continue
                 upper = line.upper()
 
-                if upper.startswith("FROM ") and not language:
+                if upper.startswith("ARG "):
+                    arg_body = line[4:].strip()
+                    if "=" in arg_body:
+                        arg_name, arg_value = arg_body.split("=", 1)
+                        arg_name = arg_name.strip()
+                        arg_value = arg_value.strip().strip('"').strip("'")
+                        if arg_name.endswith("_VERSION") and arg_value and arg_value[0].isdigit():
+                            runtime_arg_versions[arg_name] = arg_value
+
+                elif upper.startswith("FROM ") and not language:
                     # BuildKit multi-platform Dockerfiles prefix the image with
                     # --platform=... flags.  Skip all flag tokens to get the image.
                     rest = line[5:].split()
@@ -632,7 +648,11 @@ class CodeIntelligenceAgent(BaseAgent):
                             # Extract version from tag, ignore non-numeric suffixes
                             if ":" in image_lc:
                                 tag = image_lc.split(":")[1].split("-")[0]
-                                if tag and tag[0].isdigit():
+                                if tag.startswith("${") and tag.endswith("}"):
+                                    arg_name = tag[2:-1]
+                                    if runtime_arg_versions.get(arg_name):
+                                        runtime_version = runtime_arg_versions[arg_name]
+                                elif tag and tag[0].isdigit():
                                     runtime_version = tag
                             break
 
@@ -708,6 +728,7 @@ class CodeIntelligenceAgent(BaseAgent):
                     "Gemfile":          "Ruby",
                     "Cargo.toml":       "Rust",
                     "go.mod":           "Go",
+                    "CMakeLists.txt":    "C++",
                     "composer.json":    "PHP",
                     "build.gradle":     "Java",
                     "build.gradle.kts": "Kotlin",
@@ -722,6 +743,24 @@ class CodeIntelligenceAgent(BaseAgent):
                 # .csproj files → C#
                 if not language and mf_file.endswith(".csproj"):
                     language = "C#"
+
+            if language and not runtime_version:
+                _runtime_arg_name = {
+                    "Elixir": "ELIXIR_VERSION",
+                    "Erlang": "ERLANG_VERSION",
+                    "Python": "PYTHON_VERSION",
+                    "Go": "GO_VERSION",
+                    "Java": "JAVA_VERSION",
+                    "Kotlin": "KOTLIN_VERSION",
+                    "Ruby": "RUBY_VERSION",
+                    "PHP": "PHP_VERSION",
+                    "Rust": "RUST_VERSION",
+                    "C#": "DOTNET_VERSION",
+                    "JavaScript": "NODE_VERSION",
+                    "TypeScript": "NODE_VERSION",
+                }.get(language)
+                if _runtime_arg_name and runtime_arg_versions.get(_runtime_arg_name):
+                    runtime_version = runtime_arg_versions[_runtime_arg_name]
 
             # ── Manifest file wins over ARG-variable heuristics ──────────────
             # package.json is definitive proof of a JS/TS project.  When a
@@ -760,6 +799,8 @@ class CodeIntelligenceAgent(BaseAgent):
                     language = "Python"
                 elif "cargo build" in _bc:
                     language = "Rust"
+                elif "cmake" in _bc or "make " in _bc or "g++" in _bc or "clang++" in _bc:
+                    language = "C++"
                 elif "mix " in _bc or "elixir" in _ep:
                     language = "Elixir"
                 elif "dotnet build" in _bc or ".dll" in _ep:
@@ -853,6 +894,13 @@ class CodeIntelligenceAgent(BaseAgent):
                             _gm = re.match(r"""gem\s+['"]([A-Za-z0-9._-]+)['"](?:\s*,\s*['"]([^'"]+)['"])?""", _ln)
                             if _gm:
                                 deps[_gm.group(1)] = _gm.group(2) or ""
+                    elif mf_file == "composer.json":
+                        _pkg_data = json.loads(manifest)
+                        for _k, _v in _pkg_data.get("require", {}).items():
+                            deps[str(_k)] = str(_v)
+                    elif mf_file == "CMakeLists.txt":
+                        for _m in re.finditer(r'find_package\s*\(\s*([A-Za-z0-9_.+-]+)', manifest):
+                            deps[_m.group(1)] = ""
                     elif mf_file.endswith(".csproj"):
                         for _m in re.finditer(r'<PackageReference\s+Include="([^"]+)"(?:[^/]|\n)*?(?:Version="([^"]+)")?', manifest):
                             _pkg = _m.group(1)
@@ -1473,6 +1521,7 @@ class CodeIntelligenceAgent(BaseAgent):
         _ARTIFACT_KEYS = (
             "services_edges", "depends_on_edges", "external_services",
             "service_count", "service_names", "service_paths", "dockerfile_map",
+            "services",
         )
 
         # 1. Pull from structural prefetch first (highest trust)
@@ -2184,24 +2233,27 @@ class CodeIntelligenceAgent(BaseAgent):
                     _updated.append(svc)
                     continue
                 patch: dict = {}
-                if not svc.language and det.get("language"):
+                # Deterministic Dockerfile/manifest parsing is more reliable than
+                # the model for per-service facts, so it may correct non-empty
+                # hallucinated fields as well as filling blanks.
+                if det.get("language") and svc.language != det["language"]:
                     patch["language"] = det["language"]
-                if not svc.framework and det.get("framework"):
+                if det.get("framework") and svc.framework != det["framework"]:
                     patch["framework"] = det["framework"]
-                if not svc.path and det.get("path"):
+                if det.get("path") and (not svc.path or svc.path == svc.name):
                     patch["path"] = det["path"]
-                if not svc.entry_point and det.get("entry_point"):
+                if det.get("entry_point") and svc.entry_point != det["entry_point"]:
                     patch["entry_point"] = det["entry_point"]
-                if not svc.start_command and det.get("start_command"):
+                if det.get("start_command") and svc.start_command != det["start_command"]:
                     patch["start_command"] = det["start_command"]
-                if not svc.build_command and det.get("build_command"):
+                if det.get("build_command") and svc.build_command != det["build_command"]:
                     patch["build_command"] = det["build_command"]
-                if not svc.build_output_dir and det.get("build_output_dir"):
+                if det.get("build_output_dir") and svc.build_output_dir != det["build_output_dir"]:
                     patch["build_output_dir"] = det["build_output_dir"]
-                if not svc.exposed_ports and det.get("exposed_ports"):
+                if det.get("exposed_ports") and svc.exposed_ports != det["exposed_ports"]:
                     patch["exposed_ports"] = det["exposed_ports"]
-                # Backfill dependencies from manifest parse when LLM left them empty
-                if not svc.dependencies and det.get("dependencies"):
+                # Manifest parse is the service-level dependency source of truth.
+                if det.get("dependencies") and svc.dependencies != det["dependencies"]:
                     patch["dependencies"] = det["dependencies"]
                 _updated.append(svc.model_copy(update=patch) if patch else svc)
             new_services = _updated
@@ -2338,6 +2390,27 @@ class CodeIntelligenceAgent(BaseAgent):
             ))
             existing_ext.add(name.lower())
 
+        # Also infer common external service roles from finalized service names.
+        # This catches names like "astronomy-db" that may not contain a concrete
+        # engine token such as postgres/mysql but are still clearly backing stores.
+        _NAME_EXT_RULES: list[tuple[ExternalServiceType, tuple[str, ...]]] = [
+            (ExternalServiceType.DATABASE, ("-db", "_db", "database", "postgres", "mysql", "mongo")),
+            (ExternalServiceType.CACHE, ("redis", "valkey", "memcache", "cache")),
+            (ExternalServiceType.QUEUE, ("kafka", "rabbit", "queue", "broker")),
+            (ExternalServiceType.SEARCH, ("opensearch", "elasticsearch", "search")),
+            (ExternalServiceType.TRACING, ("jaeger", "zipkin", "tempo", "tracing")),
+            (ExternalServiceType.MONITORING, ("grafana", "prometheus", "monitoring")),
+        ]
+        for svc in new_services:
+            _n_lc = svc.name.lower()
+            if _n_lc in existing_ext:
+                continue
+            for _stype, _tokens in _NAME_EXT_RULES:
+                if any(_tok in _n_lc for _tok in _tokens):
+                    ext_svcs.append(ExternalService(type=_stype, name=svc.name, version=""))
+                    existing_ext.add(_n_lc)
+                    break
+
         # ── 7. Strip non-programming languages ────────────────────────────────
         # GitHub reports file formats and build tools as "languages" (Makefile,
         # Jinja, CMake, etc.).  Only keep actual programming languages.
@@ -2348,16 +2421,11 @@ class CodeIntelligenceAgent(BaseAgent):
         }
         languages = [l for l in report.languages if l.lower() not in _NON_LANGUAGES]
 
-        # Also strip non-language keys from frameworks / package_managers maps
-        # (the LLM sometimes copies every GitHub language including Jinja, Makefile…)
-        frameworks = {
-            k: v for k, v in report.frameworks.items()
-            if k.lower() not in _NON_LANGUAGES and v and v.lower() not in ("none", "unknown", "")
-        }
-        package_managers = {
-            k: v for k, v in report.package_managers.items()
-            if k.lower() not in _NON_LANGUAGES and v and v.lower() not in ("none", "unknown", "")
-        }
+        # Rebuild frameworks/package managers from finalized services below.
+        # The LLM tends to fill language defaults (Gin/FastAPI/Spring Boot) even
+        # when manifests do not support them, so do not preserve those guesses.
+        frameworks: dict[str, str] = {}
+        package_managers: dict[str, str] = {}
         # runtime_versions: only keep keys that are actual programming language names.
         # The LLM sometimes puts package names (e.g. "python-package") or ecosystem
         # names as keys when it can't find a clean version tag.
@@ -2377,6 +2445,10 @@ class CodeIntelligenceAgent(BaseAgent):
             and str(v)[0].isdigit()  # version tags always start with a digit
             and (k.lower() not in _DOTTED_VERSION_LANGS or "." in str(v))
         }
+        # TypeScript is transpiled and Kotlin uses the JVM; single-number values
+        # here are almost always Node/JDK/Gradle targets, not language versions.
+        for _tool_runtime_lang in ("TypeScript", "Kotlin", "C++"):
+            runtime_versions.pop(_tool_runtime_lang, None)
 
         # ── 7b. Deduplicate languages (preserve order, case-insensitive) ───────
         _seen_langs: set[str] = set()
@@ -2395,6 +2467,8 @@ class CodeIntelligenceAgent(BaseAgent):
             for _det in parsed_service_data.values():
                 _lang = _det.get("language", "")
                 _ver  = _det.get("runtime_version", "")
+                if _lang in {"TypeScript", "Kotlin", "C++"}:
+                    continue
                 if _lang and _ver:
                     _merged_rv[_lang] = _ver  # override LLM version
             runtime_versions = _merged_rv
@@ -2406,17 +2480,23 @@ class CodeIntelligenceAgent(BaseAgent):
             "Go": "go mod", "Python": "pip", "JavaScript": "npm",
             "TypeScript": "npm", "Java": "maven", "Kotlin": "gradle",
             "C#": "nuget", "PHP": "composer", "Ruby": "bundler",
-            "Rust": "cargo", "Elixir": "mix",
+            "Rust": "cargo", "Elixir": "mix", "C++": "cmake",
         }
+        _framework_sets: dict[str, set[str]] = {}
         for svc in new_services:
             _l = svc.language
             if not _l or _l.lower() in _NON_LANGUAGES:
                 continue
             _f = svc.framework
-            if _f and _l not in frameworks:
-                frameworks[_l] = _f
+            if _f and _f.lower() not in ("none", "unknown"):
+                _framework_sets.setdefault(_l, set()).add(_f)
             if _l not in package_managers and _l in _default_pm_map:
                 package_managers[_l] = _default_pm_map[_l]
+        frameworks = {
+            _lang: ", ".join(sorted(_values))
+            for _lang, _values in _framework_sets.items()
+            if _values
+        }
 
         # ── 8. Detect ci_cd_platform ──────────────────────────────────────────
         ci_cd = report.ci_cd_platform
@@ -2629,20 +2709,81 @@ class CodeIntelligenceAgent(BaseAgent):
         # ── 11. Generate storage_specs from external services ─────────────────────
         # Stateful services (DB, cache, queue, search) need PVCs.  Derive specs
         # from the external_services list rather than relying on LLM output.
-        from backend.shared.schemas.pipeline_state import StorageSpec, IngressRoute, NodeAffinitySpec
+        from backend.shared.schemas.pipeline_state import StorageSpec, ConfigSpec, IngressRoute, NodeAffinitySpec
 
-        existing_storage_names = {s.service_name for s in report.storage_specs}
-        storage_specs: list[StorageSpec] = list(report.storage_specs)
+        # ── 10b. Generate config_specs / env vars from compose skeleton ─────────
+        config_specs: list[ConfigSpec] = list(report.config_specs)
+        existing_config_names = {c.name for c in config_specs}
+        required_env_vars: set[str] = set(report.required_env_vars or [])
+        optional_env_vars: set[str] = set(report.Optional_env_vars or [])
+        _compose_services = tool_artifacts.get("services") or {}
+        if isinstance(_compose_services, dict):
+            for _svc_name, _payload in _compose_services.items():
+                if not isinstance(_payload, dict):
+                    continue
+                _cfg = _payload.get("config") or {}
+                if not isinstance(_cfg, dict):
+                    continue
+                _env_entries = _cfg.get("environment") or []
+                _vol_entries = _cfg.get("volumes") or []
+                _env_map: dict[str, str] = {}
+                if isinstance(_env_entries, dict):
+                    _iter_env = [f"{k}={v}" for k, v in _env_entries.items()]
+                else:
+                    _iter_env = [str(e) for e in _env_entries]
+                for _entry in _iter_env:
+                    _key = _entry.split("=", 1)[0].strip()
+                    if not _key:
+                        continue
+                    _env_map[_key] = _entry.split("=", 1)[1].strip() if "=" in _entry else ""
+                    for _m in re.finditer(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-[^}]*)?\}", _entry):
+                        _var = _m.group(1)
+                        if ":-" in _m.group(0):
+                            optional_env_vars.add(_var)
+                        else:
+                            required_env_vars.add(_var)
+
+                _mounted_files: dict[str, str] = {}
+                for _vol in _vol_entries if isinstance(_vol_entries, list) else []:
+                    _vol_s = str(_vol)
+                    if ":" not in _vol_s:
+                        continue
+                    _src, _dst = _vol_s.split(":", 1)
+                    _src = _src.strip()
+                    _dst = _dst.split(":", 1)[0].strip()
+                    if _src.startswith("./") or _src.startswith("../") or "/" in _src:
+                        _mounted_files[_src] = _dst
+
+                if (_env_map or _mounted_files) and _svc_name not in existing_config_names:
+                    config_specs.append(ConfigSpec(
+                        name=str(_svc_name),
+                        type="configmap",
+                        keys=_mounted_files,
+                        env_vars=_env_map,
+                    ))
+                    existing_config_names.add(str(_svc_name))
+
+        # Regenerate storage specs from detected external services.  LLM-provided
+        # specs often use generic/wrong paths (e.g. Grafana mounted at /prometheus).
+        existing_storage_names: set[str] = set()
+        storage_specs: list[StorageSpec] = []
 
         _EXT_STORAGE: dict = {
             # type → (mount_path, size, storage_class, access_mode)
-            "database":  ("/var/lib/data",                  "20Gi", "premium",  "ReadWriteOnce"),
+            "database":  ("/var/lib/postgresql/data",       "20Gi", "premium",  "ReadWriteOnce"),
             "cache":     ("/data",                           "5Gi",  "standard", "ReadWriteOnce"),
             "queue":     ("/var/lib/data",                   "20Gi", "standard", "ReadWriteOnce"),
-            "search":    ("/usr/share/data",                 "30Gi", "standard", "ReadWriteOnce"),
+            "search":    ("/usr/share/opensearch/data",      "30Gi", "standard", "ReadWriteOnce"),
             "monitoring":("/prometheus",                     "10Gi", "standard", "ReadWriteOnce"),
             "tracing":   ("/badger",                         "10Gi", "standard", "ReadWriteOnce"),
             "storage":   ("/data",                           "50Gi", "standard", "ReadWriteMany"),
+        }
+        _SERVICE_STORAGE_PATHS = {
+            "grafana": "/var/lib/grafana",
+            "prometheus": "/prometheus",
+            "opensearch": "/usr/share/opensearch/data",
+            "jaeger": "/badger",
+            "astronomy-db": "/var/lib/postgresql/data",
         }
         for _ext in ext_svcs:
             if _ext.name in existing_storage_names:
@@ -2650,6 +2791,7 @@ class CodeIntelligenceAgent(BaseAgent):
             _stype = str(_ext.type.value if hasattr(_ext.type, "value") else _ext.type).lower()
             if _stype in _EXT_STORAGE:
                 _mp, _sz, _sc, _am = _EXT_STORAGE[_stype]
+                _mp = _SERVICE_STORAGE_PATHS.get(_ext.name.lower(), _mp)
                 storage_specs.append(StorageSpec(
                     service_name=_ext.name,
                     mount_path=_mp,
@@ -2668,8 +2810,10 @@ class CodeIntelligenceAgent(BaseAgent):
 
         # ── 12. Generate ingress_routes from gateway edges ────────────────────────
         # Any service directly reachable from the proxy/gateway becomes a route.
-        ingress_routes: list[IngressRoute] = list(report.ingress_routes)
-        existing_route_svcs = {r.service_name for r in ingress_routes}
+        # Regenerate routes instead of preserving LLM routes; the model often
+        # points "/" at the backend frontend instead of the gateway/proxy.
+        ingress_routes: list[IngressRoute] = []
+        existing_route_svcs: set[str] = set()
 
         _proxy_names = {
             _s.name for _s in new_services
@@ -2681,6 +2825,18 @@ class CodeIntelligenceAgent(BaseAgent):
             _s.name: (_s.exposed_ports[0] if _s.exposed_ports else 8080)
             for _s in new_services
         }
+
+        _primary_proxy = next(iter(sorted(_proxy_names)), "")
+        if _primary_proxy:
+            ingress_routes.append(IngressRoute(
+                path="/",
+                service_name=_primary_proxy,
+                service_port=_svc_port_map.get(_primary_proxy, 8080),
+                protocols=["http", "https"],
+                tls_enabled=False,
+                auth_required=False,
+            ))
+            existing_route_svcs.add(_primary_proxy)
 
         # Identify the primary frontend: the web-language service that receives
         # the most traffic from the proxy.  It gets path "/"; all others get "/{name}".
@@ -2706,8 +2862,14 @@ class CodeIntelligenceAgent(BaseAgent):
             if _target in existing_route_svcs:
                 continue
             _port = _svc_port_map.get(_target, 8080)
-            _proto = ["grpc"] if _edge.protocol in ("grpc", "rpc") else ["http", "https"]
+            _target_lc = _target.lower()
+            _ui_route = any(_tok in _target_lc for _tok in ("jaeger", "grafana", "prometheus", "flagd-ui", "docs"))
+            _proto = ["http", "https"] if _ui_route else (
+                ["grpc"] if _edge.protocol in ("grpc", "rpc") else ["http", "https"]
+            )
             _path = "/" if _target == _main_frontend else f"/{_target}"
+            if _path == "/" and _primary_proxy:
+                _path = f"/{_target}"
             ingress_routes.append(IngressRoute(
                 path=_path,
                 service_name=_target,
@@ -2847,6 +3009,9 @@ class CodeIntelligenceAgent(BaseAgent):
             "enable_hpa":                  enable_hpa,
             "container_registry":          "nephelixacr.azurecr.io",
             "storage_specs":               storage_specs,
+            "config_specs":                config_specs,
+            "required_env_vars":           sorted(required_env_vars),
+            "Optional_env_vars":           sorted(optional_env_vars),
             "ingress_routes":              ingress_routes,
             "node_affinity_specs":         node_affinity_specs,
             "health_endpoint":             health_endpoint,

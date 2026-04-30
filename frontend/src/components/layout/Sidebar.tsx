@@ -6,6 +6,7 @@ import {
   Shield,
   Eye,
   DollarSign,
+  Layers,
   ChevronLeft,
   ChevronRight,
   Plus,
@@ -20,6 +21,7 @@ const NAV_ITEMS = [
   { title: 'Security',      url: '/audit',           icon: Shield          },
   { title: 'Observability', url: '/observability',   icon: Eye             },
   { title: 'Cost Dashboard',url: '/costs',           icon: DollarSign      },
+  { title: 'Cost Pools',    url: '/pools',           icon: Layers          },
 ];
 
 interface SidebarProps {

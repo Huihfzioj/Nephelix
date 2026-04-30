@@ -37,23 +37,42 @@ class GcpCredentials(BaseModel):
     project_id: str
 
 
+class K8sCredentials(BaseModel):
+    # One of: kubeconfig (base64 YAML) OR api_server + token
+    kubeconfig:  Optional[str] = Field(None, description="Base64-encoded kubeconfig YAML")
+    api_server:  Optional[str] = Field(None, description="Kubernetes API server URL")
+    token:       Optional[str] = Field(None, description="Bearer token for API server auth")
+    ca_cert:     Optional[str] = Field(None, description="Base64-encoded cluster CA certificate")
+    verify_ssl:  bool          = Field(False, description="Verify TLS certificates")
+    # Optional Prometheus/Thanos for historical usage metrics
+    prometheus_url:      Optional[str] = Field(None, description="Prometheus/Thanos query endpoint")
+    prometheus_user:     Optional[str] = None
+    prometheus_password: Optional[str] = None
+    # Cost model overrides (defaults match OptScale: $0.02/CPU-hr, $0.01/GB-hr)
+    cpu_hourly_cost:    float = Field(0.02, description="USD per CPU-core per hour")
+    memory_hourly_cost: float = Field(0.01, description="USD per GB of memory per hour")
+    cluster_name: str = Field("k8s-cluster", description="Friendly cluster name shown in reports")
+
+
 class RegisterCloudAccountRequest(BaseModel):
     alias: str = Field(..., min_length=1, max_length=128, description="Friendly name for this account")
     cloud_type: CloudType
-    aws:   Optional[AwsCredentials]   = None
-    azure: Optional[AzureCredentials] = None
-    gcp:   Optional[GcpCredentials]   = None
+    aws:        Optional[AwsCredentials]   = None
+    azure:      Optional[AzureCredentials] = None
+    gcp:        Optional[GcpCredentials]   = None
+    kubernetes: Optional[K8sCredentials]   = None
 
     def credential_dict(self) -> dict:
         mapping = {
-            CloudType.AWS:   self.aws,
-            CloudType.AZURE: self.azure,
-            CloudType.GCP:   self.gcp,
+            CloudType.AWS:        self.aws,
+            CloudType.AZURE:      self.azure,
+            CloudType.GCP:        self.gcp,
+            CloudType.KUBERNETES: self.kubernetes,
         }
         payload = mapping.get(self.cloud_type)
         if payload is None:
             raise ValueError(f"{self.cloud_type.value} credentials are required")
-        return payload.model_dump()
+        return payload.model_dump(exclude_none=True)
 
 
 # ── Response schema ────────────────────────────────────────────────────

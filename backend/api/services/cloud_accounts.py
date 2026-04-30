@@ -15,6 +15,7 @@ from backend.finops.cloud_validators import (
     validate_aws,
     validate_azure,
     validate_gcp,
+    validate_kubernetes,
 )
 
 logger = logging.getLogger(__name__)
@@ -301,4 +302,6 @@ class CloudAccountService:
                 service_account_json=credentials["service_account_json"],
                 project_id=credentials["project_id"],
             )
+        if cloud_type == CloudType.KUBERNETES:
+            return validate_kubernetes(credentials)
         raise ValueError(f"Unknown cloud type: {cloud_type}")

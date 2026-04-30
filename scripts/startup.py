@@ -21,7 +21,10 @@ def load_app_secrets_from_vault() -> dict[str, str]:
     client     = SecretClient(vault_url=vault_url, credential=credential)
  
     required_secrets = ["jwt-secret", "postgres-connection-string"]
-    optional_secrets = ["github-app-private-key"]
+    optional_secrets = [
+        "github-app-private-key",
+        "smtp-host", "smtp-port", "smtp-user", "smtp-password", "smtp-from",
+    ]
 
     secrets = {}
     for name in required_secrets:
@@ -70,5 +73,13 @@ def wire_app_secrets() -> dict[str, str]:
         os.environ["DATABASE_URL"] = db_url
         from backend.api.db.session import configure_database_url
         configure_database_url(db_url)
+
+    # SMTP — vault names use hyphens; env vars use underscores
+    _SMTP_KEYS = ["smtp-host", "smtp-port", "smtp-user", "smtp-password", "smtp-from"]
+    for vault_key in _SMTP_KEYS:
+        value = secrets.get(vault_key)
+        if value:
+            env_key = vault_key.upper().replace("-", "_")   # e.g. smtp-host → SMTP_HOST
+            os.environ[env_key] = value
 
     return secrets

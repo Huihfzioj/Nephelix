@@ -14,9 +14,10 @@ from backend.api.models.user import Base
 
 
 class CloudType(str, enum.Enum):
-    AWS   = "aws"
-    AZURE = "azure"
-    GCP   = "gcp"
+    AWS        = "aws"
+    AZURE      = "azure"
+    GCP        = "gcp"
+    KUBERNETES = "kubernetes"
 
 
 class CloudAccountStatus(str, enum.Enum):

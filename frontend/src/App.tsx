@@ -10,6 +10,7 @@ import PipelineStatusPage from './pages/PipelineStatusPage';
 import AuditReportPage from './pages/AuditReportPage';
 import IaCViewerPage from './pages/IaCViewerPage';
 import CostDashboardPage from './pages/CostDashboardPage';
+import PoolsPage from './pages/PoolsPage';
 import ObservabilityPage from './pages/ObservabilityPage';
 import SettingsPage from './pages/SettingsPage';
 import './App.css';
@@ -32,6 +33,7 @@ function App() {
           <Route path="/audit/:runId" element={<AuditReportPage />} />
           <Route path="/iac/:runId" element={<IaCViewerPage />} />
           <Route path="/costs" element={<CostDashboardPage />} />
+          <Route path="/pools" element={<PoolsPage />} />
           <Route path="/observability/:runId" element={<ObservabilityPage />} />
           <Route path="/settings" element={<SettingsPage />} />
         </Route>

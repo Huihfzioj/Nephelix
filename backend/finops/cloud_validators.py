@@ -79,6 +79,33 @@ def validate_azure(
         raise CredentialValidationError(f"Azure validation failed: {exc}") from exc
 
 
+def validate_kubernetes(creds: dict) -> dict[str, Any]:
+    """
+    Connect to the cluster and call /version to prove the credentials work.
+    Returns {"account_id": server_url_or_cluster_name, "server_version": "v1.28.5"}
+    """
+    try:
+        from backend.finops.ingestion.kubernetes import _build_kube_client
+        from kubernetes.client import VersionApi
+    except ImportError:
+        raise CredentialValidationError(
+            "kubernetes package not installed — run: pip install kubernetes"
+        )
+    try:
+        api_client = _build_kube_client(creds)
+        version_info = VersionApi(api_client).get_code()
+        server_version = f"v{version_info.major}.{version_info.minor}"
+        # Derive a stable account_id from the cluster name or api_server
+        account_id = (
+            creds.get("cluster_name")
+            or creds.get("api_server", "").replace("https://", "").split(":")[0]
+            or "k8s-cluster"
+        )
+        return {"account_id": account_id, "server_version": server_version}
+    except Exception as exc:
+        raise CredentialValidationError(f"Kubernetes validation failed: {exc}") from exc
+
+
 def validate_gcp(service_account_json: str, project_id: str) -> dict[str, Any]:
     """
     Calls Cloud Resource Manager to get project metadata.

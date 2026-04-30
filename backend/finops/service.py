@@ -13,6 +13,7 @@ from backend.finops.alerts import dispatch_alerts
 from backend.finops.ingestion.aws import fetch_aws_costs
 from backend.finops.ingestion.azure import fetch_azure_costs
 from backend.finops.ingestion.gcp import fetch_gcp_costs, fetch_gcp_recommender_hints
+from backend.finops.ingestion.kubernetes import fetch_k8s_costs
 from backend.finops.inventory.aws import detect_orphans_aws, get_tag_coverage_aws
 from backend.finops.inventory.azure import detect_orphans_azure, get_tag_coverage_azure
 from backend.finops.inventory.gcp import detect_orphans_gcp, get_tag_coverage_gcp
@@ -22,7 +23,16 @@ from backend.finops.recommendations import (
     generate_forecast,
     generate_recommendations,
 )
-from backend.shared.schemas.finops import FinOpsReport, OrphanedResource, TagCoverage
+from backend.shared.schemas.finops import (
+    DuplicateAnalysis,
+    FinOpsReport,
+    GovernanceFinding,
+    OrphanedResource,
+    RightsizingRecommendation,
+    RISPAnalysis,
+    TagCoverage,
+    TrafficAnalysis,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -50,14 +60,42 @@ class FinOpsService:
             creds = self._load_credentials(account)
 
             # billing data
-            summary, extra_recs = self._fetch_summary(account, creds)
+            summary, extra_recs, k8s_summary = self._fetch_summary(account, creds)
 
             # inventory data (non-fatal if permissions are missing)
             orphans, tag_coverage = self._fetch_inventory(account, creds)
 
+            # rightsizing and RI/SP analysis (non-fatal)
+            rightsizing   = self._fetch_rightsizing(account, creds)
+            risp_analysis = self._fetch_risp(account, creds)
+
             budget_usd = getattr(account, "monthly_budget_usd", None)
             recs       = generate_recommendations(summary, account.cloud_type.value, budget_usd=budget_usd)
             recs.extend(extra_recs)
+
+            # Fold K8s right-sizing recs into standard recommendations
+            if k8s_summary:
+                from backend.shared.schemas.finops import CostRecommendation
+                for rs in k8s_summary.right_sizing[:10]:
+                    recs.append(CostRecommendation(
+                        type="k8s_rightsizing",
+                        title=f"Right-size {rs.workload} ({rs.namespace})",
+                        service=rs.namespace,
+                        current_monthly_cost_usd=0.0,
+                        estimated_savings_usd=round(rs.estimated_savings_usd, 2),
+                        confidence="medium",
+                        action=(
+                            f"{rs.issue.replace('_', ' ').title()}: "
+                            f"CPU {rs.cpu_requested} → {rs.cpu_recommended}, "
+                            f"Mem {rs.mem_requested} → {rs.mem_recommended}"
+                        ),
+                        details={"pod": rs.pod, "issue": rs.issue},
+                    ))
+
+            governance         = self._fetch_governance(account, creds)
+            duplicate_analysis = self._fetch_duplicate_analysis(account, creds)
+            traffic_analysis   = self._fetch_traffic_analysis(account, creds)
+
             forecast   = generate_forecast(summary)
             anomalies  = detect_anomaly_days(summary.daily_costs)
             comparison = generate_comparison(summary)
@@ -77,6 +115,12 @@ class FinOpsService:
                 comparison=comparison,
                 forecast=forecast,
                 budget_usd=budget_usd,
+                k8s_summary=k8s_summary,
+                rightsizing=rightsizing,
+                risp_analysis=risp_analysis,
+                governance_findings=governance,
+                duplicate_analysis=duplicate_analysis,
+                traffic_analysis=traffic_analysis,
             )
 
             # fire alerts if needed
@@ -97,7 +141,10 @@ class FinOpsService:
     # ------------------------------------------------------------------
 
     def _fetch_summary(self, account: CloudAccount, creds: dict):
+        """Returns (CostSummary, extra_recs, k8s_summary | None)."""
         extra_recs = []
+        k8s_summary = None
+
         if account.cloud_type == CloudType.AWS:
             summary = fetch_aws_costs(
                 access_key_id=creds["access_key_id"],
@@ -119,9 +166,12 @@ class FinOpsService:
                 service_account_json=creds["service_account_json"],
                 project_id=creds["project_id"],
             )
+        elif account.cloud_type == CloudType.KUBERNETES:
+            summary, k8s_summary = fetch_k8s_costs(creds)
         else:
             raise ValueError(f"Unsupported cloud type: {account.cloud_type}")
-        return summary, extra_recs
+
+        return summary, extra_recs, k8s_summary
 
     def _fetch_inventory(
         self, account: CloudAccount, creds: dict
@@ -147,6 +197,77 @@ class FinOpsService:
         except Exception as exc:
             logger.warning("[finops] inventory fetch failed for %s: %s", account.id, exc)
         return orphans, tag_coverage
+
+    def _fetch_rightsizing(
+        self, account: CloudAccount, creds: dict
+    ) -> list[RightsizingRecommendation]:
+        try:
+            if account.cloud_type == CloudType.AWS:
+                from backend.finops.rightsizing.aws import rightsize_aws
+                return rightsize_aws(creds["access_key_id"], creds["secret_access_key"])
+            if account.cloud_type == CloudType.AZURE:
+                from backend.finops.rightsizing.azure import rightsize_azure
+                return rightsize_azure(
+                    creds["client_id"], creds["client_secret"],
+                    creds["tenant_id"], creds["subscription_id"],
+                )
+            if account.cloud_type == CloudType.GCP:
+                from backend.finops.rightsizing.gcp import rightsize_gcp
+                return rightsize_gcp(creds["service_account_json"], creds["project_id"])
+        except Exception as exc:
+            logger.warning("[finops] rightsizing failed for %s: %s", account.id, exc)
+        return []
+
+    def _fetch_governance(
+        self, account: CloudAccount, creds: dict
+    ) -> list[GovernanceFinding]:
+        try:
+            if account.cloud_type == CloudType.AWS:
+                from backend.finops.governance.aws import scan_aws
+                return scan_aws(creds["access_key_id"], creds["secret_access_key"])
+            if account.cloud_type == CloudType.AZURE:
+                from backend.finops.governance.azure import scan_azure
+                return scan_azure(
+                    creds["client_id"], creds["client_secret"],
+                    creds["tenant_id"], creds["subscription_id"],
+                )
+            if account.cloud_type == CloudType.GCP:
+                from backend.finops.governance.gcp import scan_gcp
+                return scan_gcp(creds["service_account_json"], creds["project_id"])
+        except Exception as exc:
+            logger.warning("[finops] governance scan failed for %s: %s", account.id, exc)
+        return []
+
+    def _fetch_duplicate_analysis(
+        self, account: CloudAccount, creds: dict
+    ) -> DuplicateAnalysis | None:
+        try:
+            if account.cloud_type == CloudType.AWS:
+                from backend.finops.duplicate.aws import analyze_duplicates
+                return analyze_duplicates(creds["access_key_id"], creds["secret_access_key"])
+        except Exception as exc:
+            logger.warning("[finops] duplicate analysis failed for %s: %s", account.id, exc)
+        return None
+
+    def _fetch_traffic_analysis(
+        self, account: CloudAccount, creds: dict
+    ) -> TrafficAnalysis | None:
+        try:
+            if account.cloud_type == CloudType.AWS:
+                from backend.finops.traffic.aws import analyze_traffic
+                return analyze_traffic(creds["access_key_id"], creds["secret_access_key"])
+        except Exception as exc:
+            logger.warning("[finops] traffic analysis failed for %s: %s", account.id, exc)
+        return None
+
+    def _fetch_risp(self, account: CloudAccount, creds: dict) -> RISPAnalysis | None:
+        try:
+            if account.cloud_type == CloudType.AWS:
+                from backend.finops.risp.aws import analyze_risp_aws
+                return analyze_risp_aws(creds["access_key_id"], creds["secret_access_key"])
+        except Exception as exc:
+            logger.warning("[finops] RI/SP analysis failed for %s: %s", account.id, exc)
+        return None
 
     def _dispatch_alerts(self, account: CloudAccount, report: FinOpsReport) -> None:
         try:
