@@ -7,7 +7,7 @@ from datetime import date, timedelta
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
-from backend.shared.schemas.finops import TrafficAnalysis, TrafficFlow
+from backend.shared.schemas.finops import CostRecommendation, TrafficAnalysis, TrafficFlow
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +98,64 @@ def analyze_traffic(access_key_id: str, secret_access_key: str) -> TrafficAnalys
         total_cross_region_cost_usd=round(total_cross, 2),
         top_flows=flows[:25],
     )
+
+
+def get_traffic_recommendations(analysis: TrafficAnalysis) -> list[CostRecommendation]:
+    """Generate CostRecommendation items from a TrafficAnalysis."""
+    recs: list[CostRecommendation] = []
+
+    if analysis.total_egress_cost_usd >= 50:
+        recs.append(CostRecommendation(
+            type="traffic_cdn",
+            title=f"High internet egress ${analysis.total_egress_cost_usd:.0f}/mo — use CloudFront CDN",
+            service="Data Transfer",
+            current_monthly_cost_usd=round(analysis.total_egress_cost_usd, 2),
+            estimated_savings_usd=round(analysis.total_egress_cost_usd * 0.55, 2),
+            confidence="medium",
+            action=(
+                "A CDN (CloudFront) serves cached objects directly to end-users, cutting origin egress "
+                "by 50–70%. Enable CloudFront in front of S3 buckets and API origins."
+            ),
+            details={"total_egress_usd": analysis.total_egress_cost_usd},
+        ))
+
+    if analysis.total_cross_region_cost_usd >= 20:
+        # Find the most expensive cross-region flow
+        cross_flows = [f for f in analysis.top_flows if f.transfer_type == "cross_region"]
+        top_src = cross_flows[0].source_region if cross_flows else "multiple regions"
+        recs.append(CostRecommendation(
+            type="traffic_colocation",
+            title=f"Cross-region transfer ${analysis.total_cross_region_cost_usd:.0f}/mo — co-locate resources",
+            service="Data Transfer",
+            current_monthly_cost_usd=round(analysis.total_cross_region_cost_usd, 2),
+            estimated_savings_usd=round(analysis.total_cross_region_cost_usd * 0.8, 2),
+            confidence="medium",
+            action=(
+                f"Resources in {top_src} are sending data cross-region. Move consumers to the same "
+                "region as the data source, or use S3 Transfer Acceleration / VPC peering to reduce costs."
+            ),
+            details={"total_cross_region_usd": analysis.total_cross_region_cost_usd},
+        ))
+
+    # S3 Transfer Acceleration hint for high single-region egress
+    for flow in analysis.top_flows[:5]:
+        if flow.transfer_type == "egress_internet" and flow.cost_usd >= 30:
+            recs.append(CostRecommendation(
+                type="traffic_s3_acceleration",
+                title=f"High egress from {flow.source_region} (${flow.cost_usd:.0f}) — S3 Transfer Acceleration",
+                service="S3",
+                current_monthly_cost_usd=round(flow.cost_usd, 2),
+                estimated_savings_usd=round(flow.cost_usd * 0.3, 2),
+                confidence="low",
+                action=(
+                    "Enable S3 Transfer Acceleration for buckets with high outbound transfer. "
+                    "For large-scale transfers, consider AWS Direct Connect to avoid per-GB egress fees."
+                ),
+                details={"source_region": flow.source_region, "usage_gb": flow.usage_gb},
+            ))
+            break
+
+    return recs
 
 
 def _decode_region(code: str) -> str:

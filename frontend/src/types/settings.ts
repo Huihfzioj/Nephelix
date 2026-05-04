@@ -45,5 +45,9 @@ export interface CloudAccount {
   last_validated_at: string | null;
   last_synced_at: string | null;
   monthly_budget_usd: number | null;
+  daily_budget_usd: number | null;
+  alert_threshold_pct: number | null;
+  last_report_cost_usd: number | null;
+  last_report_period: string | null;
   created_at: string;
 }

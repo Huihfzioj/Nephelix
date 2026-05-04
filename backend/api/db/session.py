@@ -51,8 +51,9 @@ def init_db():
     Base.metadata.create_all(bind=engine)
     try:
         import backend.api.models.cloud   # registers CloudAccount
-        import backend.api.models.finops  # registers PowerSchedule, AlertDestination
-        import backend.api.models.pools   # registers Pool, PoolAssignmentRule, ResourcePoolAssignment
+        import backend.api.models.finops   # registers PowerSchedule, AlertDestination, AnomalyConfig, TTLPolicy
+        import backend.api.models.pools    # registers Pool, PoolAssignmentRule, ResourcePoolAssignment
+        import backend.api.models.booking  # registers ShareableResource, ResourceBooking
         from backend.api.models.user import Base as AppBase
         AppBase.metadata.create_all(bind=engine)
     except Exception:
@@ -119,6 +120,56 @@ def _run_migrations() -> None:
             assigned_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             assigned_by      VARCHAR(64) NOT NULL DEFAULT 'manual',
             cost_usd         FLOAT
+        )""",
+        # ── Per-pool daily + total expense constraints ────────────────────
+        "ALTER TABLE pools ADD COLUMN IF NOT EXISTS daily_budget_usd FLOAT",
+        "ALTER TABLE pools ADD COLUMN IF NOT EXISTS total_budget_usd FLOAT",
+        # ── Daily budget + alert threshold + last-report cache ──────────
+        "ALTER TABLE cloud_accounts ADD COLUMN IF NOT EXISTS daily_budget_usd FLOAT",
+        "ALTER TABLE cloud_accounts ADD COLUMN IF NOT EXISTS alert_threshold_pct FLOAT DEFAULT 80.0",
+        "ALTER TABLE cloud_accounts ADD COLUMN IF NOT EXISTS last_report_cost_usd FLOAT",
+        "ALTER TABLE cloud_accounts ADD COLUMN IF NOT EXISTS last_report_period VARCHAR(32)",
+        # ── Configurable anomaly thresholds ──────────────────────────────
+        """CREATE TABLE IF NOT EXISTS anomaly_configs (
+            id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            account_id    UUID NOT NULL UNIQUE REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+            threshold_pct FLOAT NOT NULL DEFAULT 50.0,
+            lookback_days INTEGER NOT NULL DEFAULT 7,
+            updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""",
+        # ── Resource booking (shareable resources) ───────────────────────
+        """CREATE TABLE IF NOT EXISTS shareable_resources (
+            id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            cloud_account_id UUID NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+            resource_id      VARCHAR(512) NOT NULL,
+            resource_type    VARCHAR(64) NOT NULL,
+            name             VARCHAR(256) NOT NULL,
+            description      TEXT,
+            created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""",
+        """CREATE TABLE IF NOT EXISTS resource_bookings (
+            id                    UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            shareable_resource_id UUID NOT NULL REFERENCES shareable_resources(id) ON DELETE CASCADE,
+            booked_by_user_id     UUID NOT NULL,
+            title                 VARCHAR(256) NOT NULL,
+            notes                 TEXT,
+            start_time            TIMESTAMPTZ NOT NULL,
+            end_time              TIMESTAMPTZ NOT NULL,
+            status                VARCHAR(16) NOT NULL DEFAULT 'active',
+            created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""",
+        # ── TTL / auto-cleanup policies ───────────────────────────────────
+        """CREATE TABLE IF NOT EXISTS ttl_policies (
+            id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            account_id     UUID NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+            name           VARCHAR(128) NOT NULL,
+            resource_type  VARCHAR(64) NOT NULL,
+            max_age_hours  INTEGER NOT NULL,
+            action         VARCHAR(16) NOT NULL DEFAULT 'notify',
+            tag_filter_key VARCHAR(128),
+            tag_filter_val VARCHAR(128),
+            enabled        BOOLEAN NOT NULL DEFAULT TRUE,
+            created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )""",
     ]
     try:

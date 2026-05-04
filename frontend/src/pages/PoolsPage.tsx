@@ -71,17 +71,19 @@ function RuleBadge({ rule, onDelete }: { rule: PoolRule; onDelete: () => void })
 
 interface NewPoolFormProps {
   pools: Pool[];
-  onSave: (data: { name: string; description: string; parent_id?: string; monthly_budget_usd?: number; color: string }) => void;
+  onSave: (data: { name: string; description: string; parent_id?: string; monthly_budget_usd?: number; daily_budget_usd?: number; total_budget_usd?: number; color: string }) => void;
   onCancel: () => void;
   initial?: Partial<Pool>;
 }
 
 function PoolForm({ pools, onSave, onCancel, initial }: NewPoolFormProps) {
-  const [name,   setName]   = useState(initial?.name ?? '');
-  const [desc,   setDesc]   = useState(initial?.description ?? '');
-  const [parent, setParent] = useState(initial?.parent_id ?? '');
-  const [budget, setBudget] = useState(initial?.monthly_budget_usd?.toString() ?? '');
-  const [color,  setColor]  = useState(initial?.color ?? COLORS[0]);
+  const [name,        setName]        = useState(initial?.name ?? '');
+  const [desc,        setDesc]        = useState(initial?.description ?? '');
+  const [parent,      setParent]      = useState(initial?.parent_id ?? '');
+  const [budget,      setBudget]      = useState(initial?.monthly_budget_usd?.toString() ?? '');
+  const [dailyBudget, setDailyBudget] = useState(initial?.daily_budget_usd?.toString() ?? '');
+  const [totalBudget, setTotalBudget] = useState(initial?.total_budget_usd?.toString() ?? '');
+  const [color,       setColor]       = useState(initial?.color ?? COLORS[0]);
 
   return (
     <div className="border border-gray-200 rounded-xl p-4 bg-gray-50 space-y-3">
@@ -119,12 +121,22 @@ function PoolForm({ pools, onSave, onCancel, initial }: NewPoolFormProps) {
         </div>
         <div>
           <label className="block text-xs font-medium text-gray-600 mb-1">Monthly budget (USD)</label>
-          <input
-            type="number"
-            value={budget}
-            onChange={e => setBudget(e.target.value)}
-            placeholder="Optional"
-            min={0}
+          <input type="number" value={budget} onChange={e => setBudget(e.target.value)}
+            placeholder="Optional" min={0}
+            className="w-full px-3 py-2 text-sm border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-400"
+          />
+        </div>
+        <div>
+          <label className="block text-xs font-medium text-gray-600 mb-1">Daily limit (USD)</label>
+          <input type="number" value={dailyBudget} onChange={e => setDailyBudget(e.target.value)}
+            placeholder="Optional" min={0}
+            className="w-full px-3 py-2 text-sm border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-400"
+          />
+        </div>
+        <div>
+          <label className="block text-xs font-medium text-gray-600 mb-1">Total cap (USD)</label>
+          <input type="number" value={totalBudget} onChange={e => setTotalBudget(e.target.value)}
+            placeholder="Optional" min={0}
             className="w-full px-3 py-2 text-sm border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-400"
           />
         </div>
@@ -154,7 +166,9 @@ function PoolForm({ pools, onSave, onCancel, initial }: NewPoolFormProps) {
               name: name.trim(),
               description: desc.trim(),
               parent_id: parent || undefined,
-              monthly_budget_usd: budget ? parseFloat(budget) : undefined,
+              monthly_budget_usd: budget      ? parseFloat(budget)      : undefined,
+              daily_budget_usd:   dailyBudget ? parseFloat(dailyBudget) : undefined,
+              total_budget_usd:   totalBudget ? parseFloat(totalBudget) : undefined,
               color,
             });
           }}
@@ -291,6 +305,15 @@ function PoolDetail({ pool, allPools, onRefresh }: PoolDetailProps) {
 
   const totalCost = assignments.reduce((s, a) => s + (a.cost_usd ?? 0), 0);
 
+  // Compute local violations for display (mirrors backend logic)
+  const daysElapsed = new Date().getDate();
+  const dailyAvg    = daysElapsed > 0 ? totalCost / daysElapsed : 0;
+  const localViolations: { type: string; message: string }[] = [];
+  if (pool.daily_budget_usd && dailyAvg > pool.daily_budget_usd)
+    localViolations.push({ type: 'daily', message: `Avg daily ${fmt(dailyAvg)} exceeds daily limit ${fmt(pool.daily_budget_usd)}` });
+  if (pool.total_budget_usd && totalCost > pool.total_budget_usd)
+    localViolations.push({ type: 'total', message: `Total ${fmt(totalCost)} exceeds cap ${fmt(pool.total_budget_usd)}` });
+
   return (
     <div className="space-y-5">
       {/* Header */}
@@ -317,6 +340,14 @@ function PoolDetail({ pool, allPools, onRefresh }: PoolDetailProps) {
         />
       )}
 
+      {/* Constraint violations */}
+      {localViolations.map((v, i) => (
+        <div key={i} className="flex items-start gap-2 p-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700">
+          <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" />
+          <span>{v.message}</span>
+        </div>
+      ))}
+
       {/* Cost summary */}
       <div className="bg-gray-50 rounded-xl p-4">
         <div className="flex items-center justify-between">
@@ -324,12 +355,17 @@ function PoolDetail({ pool, allPools, onRefresh }: PoolDetailProps) {
             <p className="text-xs text-gray-500">Total attributed cost</p>
             <p className="text-2xl font-bold text-gray-900 mt-0.5">{fmt(totalCost)}</p>
           </div>
-          {pool.monthly_budget_usd && (
-            <div className="text-right">
-              <p className="text-xs text-gray-500">Budget</p>
-              <p className="text-sm font-semibold text-gray-700">{fmt(pool.monthly_budget_usd)}/mo</p>
-            </div>
-          )}
+          <div className="text-right space-y-1">
+            {pool.monthly_budget_usd && (
+              <p className="text-xs text-gray-500">Monthly: <span className="font-semibold text-gray-700">{fmt(pool.monthly_budget_usd)}/mo</span></p>
+            )}
+            {pool.daily_budget_usd && (
+              <p className="text-xs text-gray-500">Daily limit: <span className="font-semibold text-gray-700">{fmt(pool.daily_budget_usd)}/day</span></p>
+            )}
+            {pool.total_budget_usd && (
+              <p className="text-xs text-gray-500">Total cap: <span className="font-semibold text-gray-700">{fmt(pool.total_budget_usd)}</span></p>
+            )}
+          </div>
         </div>
         {pool.monthly_budget_usd && pool.monthly_budget_usd > 0 && (
           <BudgetBar pct={totalCost / pool.monthly_budget_usd * 100} />
@@ -580,9 +616,12 @@ export default function PoolsPage() {
             </p>
           </div>
           <div className="bg-white rounded-xl border border-gray-200 p-4 shadow-sm">
-            <p className="text-xs text-gray-500">Over budget</p>
+            <p className="text-xs text-gray-500">Constraint violations</p>
             <p className="text-xl font-bold text-red-600 mt-1">
-              {chargeback.filter(c => c.budget_pct != null && c.budget_pct >= 100).length}
+              {chargeback.filter(c =>
+                (c.budget_pct != null && c.budget_pct >= 100) ||
+                c.constraint_violations.length > 0
+              ).length}
             </p>
           </div>
         </div>

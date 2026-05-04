@@ -7,6 +7,8 @@ import {
   Eye,
   DollarSign,
   Layers,
+  Clock,
+  CalendarDays,
   ChevronLeft,
   ChevronRight,
   Plus,
@@ -22,6 +24,8 @@ const NAV_ITEMS = [
   { title: 'Observability', url: '/observability',   icon: Eye             },
   { title: 'Cost Dashboard',url: '/costs',           icon: DollarSign      },
   { title: 'Cost Pools',    url: '/pools',           icon: Layers          },
+  { title: 'TTL Policies',  url: '/ttl',             icon: Clock           },
+  { title: 'Bookings',      url: '/bookings',        icon: CalendarDays    },
 ];
 
 interface SidebarProps {

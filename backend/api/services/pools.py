@@ -43,6 +43,8 @@ class PoolService:
         description: Optional[str] = None,
         parent_id: Optional[uuid.UUID] = None,
         monthly_budget_usd: Optional[float] = None,
+        daily_budget_usd: Optional[float] = None,
+        total_budget_usd: Optional[float] = None,
         color: str = "#6366f1",
     ) -> Pool:
         pool = Pool(
@@ -52,6 +54,8 @@ class PoolService:
             description=description,
             parent_id=parent_id,
             monthly_budget_usd=monthly_budget_usd,
+            daily_budget_usd=daily_budget_usd,
+            total_budget_usd=total_budget_usd,
             color=color,
         )
         self.db.add(pool)
@@ -165,15 +169,42 @@ class PoolService:
         user_id: Optional[uuid.UUID] = None,
         org_id: Optional[uuid.UUID] = None,
     ) -> list[dict]:
+        from datetime import date
         pools = self.list_pools(user_id=user_id, org_id=org_id)
+        today = date.today()
+        days_in_month = (date(today.year, today.month % 12 + 1, 1) - date(today.year, today.month, 1)).days if today.month < 12 else 31
+        days_elapsed = today.day
+
         report = []
         for pool in pools:
             assignments = self.list_assignments(pool.id)
             total = round(sum(a.cost_usd or 0.0 for a in assignments), 2)
             rules = self.list_rules(pool.id)
+
             budget_pct = None
             if pool.monthly_budget_usd and pool.monthly_budget_usd > 0:
                 budget_pct = round(total / pool.monthly_budget_usd * 100, 1)
+
+            # Estimate average daily spend from monthly total
+            daily_avg = round(total / days_elapsed, 2) if days_elapsed > 0 else 0.0
+
+            # Constraint violations
+            violations: list[dict] = []
+            if pool.daily_budget_usd and pool.daily_budget_usd > 0 and daily_avg > pool.daily_budget_usd:
+                violations.append({
+                    "type": "daily_budget",
+                    "limit_usd": pool.daily_budget_usd,
+                    "actual_usd": daily_avg,
+                    "message": f"Avg daily spend ${daily_avg:.2f} exceeds limit ${pool.daily_budget_usd:.2f}",
+                })
+            if pool.total_budget_usd and pool.total_budget_usd > 0 and total > pool.total_budget_usd:
+                violations.append({
+                    "type": "total_budget",
+                    "limit_usd": pool.total_budget_usd,
+                    "actual_usd": total,
+                    "message": f"Total spend ${total:.2f} exceeds limit ${pool.total_budget_usd:.2f}",
+                })
+
             report.append({
                 "pool_id": str(pool.id),
                 "name": pool.name,
@@ -181,10 +212,14 @@ class PoolService:
                 "parent_id": str(pool.parent_id) if pool.parent_id else None,
                 "color": pool.color,
                 "monthly_budget_usd": pool.monthly_budget_usd,
+                "daily_budget_usd": pool.daily_budget_usd,
+                "total_budget_usd": pool.total_budget_usd,
                 "total_cost_usd": total,
+                "daily_avg_usd": daily_avg,
                 "budget_pct": budget_pct,
                 "resource_count": len(assignments),
                 "rule_count": len(rules),
+                "constraint_violations": violations,
                 "resources": [
                     {
                         "assignment_id": str(a.id),

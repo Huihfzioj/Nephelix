@@ -60,6 +60,10 @@ class CloudAccount(Base):
     status               = Column(Enum(CloudAccountStatus), nullable=False, default=CloudAccountStatus.PENDING)
     error_message        = Column(Text, nullable=True)
     monthly_budget_usd   = Column(Float, nullable=True)
+    daily_budget_usd     = Column(Float, nullable=True)
+    alert_threshold_pct  = Column(Float, nullable=True)   # fire alert when projected >= X% of monthly budget
+    last_report_cost_usd = Column(Float, nullable=True)   # cached from last report generation
+    last_report_period   = Column(String(32), nullable=True)  # e.g. "2024-01-01/2024-01-31"
 
     last_validated_at = Column(DateTime(timezone=True), nullable=True)
     last_synced_at    = Column(DateTime(timezone=True), nullable=True)

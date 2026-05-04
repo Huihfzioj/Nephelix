@@ -9,8 +9,11 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from backend.shared.schemas.finops import (
     GenerationUpgrade,
+    OfferBreakdown,
+    PaymentOptionDetail,
     RIBreakevenAnalysis,
     RICoverage,
+    RIExpiry,
     RISPAnalysis,
     RIUtilization,
     SavingsPlanGap,
@@ -64,6 +67,8 @@ def analyze_risp_aws(access_key_id: str, secret_access_key: str) -> RISPAnalysis
     ri_breakeven     = _get_ri_recommendations(ce)
     sp_gap           = _get_sp_gap(ce)
     gen_upgrades     = _detect_generation_upgrades(access_key_id, secret_access_key)
+    offer_breakdowns = _get_offer_breakdowns(ce, ri_breakeven)
+    expiring_ris     = _get_expiring_ris(access_key_id, secret_access_key)
 
     return RISPAnalysis(
         ri_coverage=ri_coverage,
@@ -71,6 +76,8 @@ def analyze_risp_aws(access_key_id: str, secret_access_key: str) -> RISPAnalysis
         ri_breakeven=ri_breakeven,
         savings_plan_gap=sp_gap,
         generation_upgrades=gen_upgrades,
+        offer_breakdowns=offer_breakdowns,
+        expiring_ris=expiring_ris,
     )
 
 
@@ -286,3 +293,123 @@ def _detect_generation_upgrades(access_key_id: str, secret_access_key: str) -> l
 
     upgrades.sort(key=lambda g: g.estimated_savings_usd, reverse=True)
     return upgrades
+
+
+# ── Offer breakdowns (payment option × term comparison) ───────────────────
+
+_PAYMENT_OPTIONS = ["NO_UPFRONT", "PARTIAL_UPFRONT", "ALL_UPFRONT"]
+_TERMS           = ["ONE_YEAR", "THREE_YEAR"]
+
+
+def _get_offer_breakdowns(ce, ri_breakeven: list[RIBreakevenAnalysis]) -> list[OfferBreakdown]:
+    """For the top 5 recommended instance types fetch all payment options × terms."""
+    top = ri_breakeven[:5]
+    result: list[OfferBreakdown] = []
+    for rec in top:
+        options: list[PaymentOptionDetail] = []
+        od_mo = rec.on_demand_monthly_usd
+        for term in _TERMS:
+            term_years = 1 if term == "ONE_YEAR" else 3
+            for payment in _PAYMENT_OPTIONS:
+                try:
+                    resp = ce.get_reservation_purchase_recommendation(
+                        Service="Amazon EC2",
+                        TermInYears=term,
+                        PaymentOption=payment,
+                        LookbackPeriodInDays="THIRTY_DAYS",
+                        Filter={
+                            "Dimensions": {
+                                "Key": "INSTANCE_TYPE",
+                                "Values": [rec.instance_type],
+                                "MatchOptions": ["EQUALS"],
+                            }
+                        },
+                    )
+                    for rec_group in resp.get("Recommendations", []):
+                        for detail in rec_group.get("RecommendationDetails", []):
+                            ec2 = detail.get("InstanceDetails", {}).get("EC2InstanceDetails", {})
+                            if ec2.get("InstanceType") != rec.instance_type:
+                                continue
+                            ri_mo      = float(detail.get("RecurringStandardMonthlyCost", 0))
+                            upfront    = float(detail.get("UpfrontCost", 0))
+                            savings_pct = float(detail.get("EstimatedMonthlySavingsPercentage", 0))
+                            breakeven   = float(detail.get("EstimatedBreakevenInMonths", 0))
+                            # Effective hourly: (upfront / (term_years * 12 * 730) + ri_monthly / 730)
+                            effective_hr = round(
+                                (upfront / (term_years * 12 * _HOURS_PER_MONTH) if upfront else 0)
+                                + (ri_mo / _HOURS_PER_MONTH if ri_mo else 0),
+                                5,
+                            )
+                            options.append(PaymentOptionDetail(
+                                payment_option=payment,
+                                term_years=term_years,
+                                monthly_cost_usd=round(ri_mo, 2),
+                                upfront_cost_usd=round(upfront, 2),
+                                effective_hourly_usd=effective_hr,
+                                savings_pct=round(savings_pct, 1),
+                                breakeven_months=round(breakeven, 1),
+                            ))
+                            break
+                        if options and options[-1].term_years == term_years and options[-1].payment_option == payment:
+                            break
+                except (BotoCoreError, ClientError) as exc:
+                    logger.debug("[risp:aws] offer breakdown %s/%s/%s: %s", rec.instance_type, term, payment, exc)
+
+        if options:
+            result.append(OfferBreakdown(
+                instance_type=rec.instance_type,
+                region=rec.region,
+                on_demand_monthly_usd=od_mo,
+                recommended_count=rec.recommended_count,
+                options=options,
+            ))
+    return result
+
+
+# ── Expiring RIs ──────────────────────────────────────────────────────────
+
+def _get_expiring_ris(access_key_id: str, secret_access_key: str) -> list[RIExpiry]:
+    """Return active RIs expiring within 90 days, sorted soonest first."""
+    result: list[RIExpiry] = []
+    cutoff = date.today() + timedelta(days=90)
+    today  = date.today()
+
+    try:
+        ec2_us = boto3.client("ec2", aws_access_key_id=access_key_id,
+                              aws_secret_access_key=secret_access_key, region_name="us-east-1")
+        regions = [r["RegionName"] for r in ec2_us.describe_regions()["Regions"]]
+    except Exception:
+        regions = ["us-east-1", "eu-west-1", "ap-southeast-1"]
+
+    for region in regions:
+        try:
+            ec2 = boto3.client("ec2", aws_access_key_id=access_key_id,
+                               aws_secret_access_key=secret_access_key, region_name=region)
+            resp = ec2.describe_reserved_instances(
+                Filters=[{"Name": "state", "Values": ["active"]}]
+            )
+            for ri in resp.get("ReservedInstances", []):
+                end_dt = ri.get("End")
+                if end_dt is None:
+                    continue
+                end_date = end_dt.date() if hasattr(end_dt, "date") else date.fromisoformat(str(end_dt)[:10])
+                if end_date > cutoff:
+                    continue
+                days_remaining = (end_date - today).days
+                # Estimate monthly cost from UsagePrice (hourly rate × 730)
+                hourly = float(ri.get("UsagePrice", 0))
+                monthly = round(hourly * _HOURS_PER_MONTH * ri.get("InstanceCount", 1), 2)
+                result.append(RIExpiry(
+                    ri_id=ri.get("ReservedInstancesId", "unknown"),
+                    instance_type=ri.get("InstanceType", "unknown"),
+                    region=region,
+                    instance_count=ri.get("InstanceCount", 1),
+                    end_date=str(end_date),
+                    days_remaining=days_remaining,
+                    monthly_cost_usd=monthly,
+                ))
+        except (BotoCoreError, ClientError):
+            pass
+
+    result.sort(key=lambda r: r.days_remaining)
+    return result

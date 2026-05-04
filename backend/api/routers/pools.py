@@ -22,6 +22,8 @@ class PoolCreate(BaseModel):
     description:        Optional[str]  = None
     parent_id:          Optional[uuid.UUID] = None
     monthly_budget_usd: Optional[float] = Field(None, ge=0)
+    daily_budget_usd:   Optional[float] = Field(None, ge=0)
+    total_budget_usd:   Optional[float] = Field(None, ge=0)
     color:              str            = Field(default="#6366f1", max_length=16)
     org_id:             Optional[uuid.UUID] = None
 
@@ -31,6 +33,8 @@ class PoolUpdate(BaseModel):
     description:        Optional[str]   = None
     parent_id:          Optional[uuid.UUID] = None
     monthly_budget_usd: Optional[float] = None
+    daily_budget_usd:   Optional[float] = None
+    total_budget_usd:   Optional[float] = None
     color:              Optional[str]   = None
 
 
@@ -42,6 +46,8 @@ class PoolResponse(BaseModel):
     user_id:            Optional[uuid.UUID]
     org_id:             Optional[uuid.UUID]
     monthly_budget_usd: Optional[float]
+    daily_budget_usd:   Optional[float]
+    total_budget_usd:   Optional[float]
     color:              Optional[str]
     created_at:         datetime
 
@@ -131,6 +137,8 @@ async def create_pool(
         description=body.description,
         parent_id=body.parent_id,
         monthly_budget_usd=body.monthly_budget_usd,
+        daily_budget_usd=body.daily_budget_usd,
+        total_budget_usd=body.total_budget_usd,
         color=body.color,
     )
 

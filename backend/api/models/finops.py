@@ -4,7 +4,7 @@ import enum
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, Column, DateTime, Enum, ForeignKey, JSON, String
+from sqlalchemy import Boolean, Column, DateTime, Enum, Float, ForeignKey, Integer, JSON, String
 from sqlalchemy.dialects.postgresql import UUID
 
 from backend.api.models.user import Base
@@ -46,3 +46,34 @@ class AlertDestination(Base):
     enabled     = Column(Boolean, nullable=False, default=True)
     created_at  = Column(DateTime(timezone=True), nullable=False,
                          default=lambda: datetime.now(timezone.utc))
+
+
+class AnomalyConfig(Base):
+    """Per-account configurable anomaly detection thresholds."""
+    __tablename__ = "anomaly_configs"
+
+    id            = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    account_id    = Column(UUID(as_uuid=True), ForeignKey("cloud_accounts.id", ondelete="CASCADE"),
+                           nullable=False, unique=True, index=True)
+    threshold_pct = Column(Float, nullable=False, default=50.0)   # flag if day > avg*(1+pct/100)
+    lookback_days = Column(Integer, nullable=False, default=7)
+    updated_at    = Column(DateTime(timezone=True), nullable=False,
+                           default=lambda: datetime.now(timezone.utc))
+
+
+class TTLPolicy(Base):
+    """Resource TTL / auto-cleanup policy for an account."""
+    __tablename__ = "ttl_policies"
+
+    id             = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    account_id     = Column(UUID(as_uuid=True), ForeignKey("cloud_accounts.id", ondelete="CASCADE"),
+                            nullable=False, index=True)
+    name           = Column(String(128), nullable=False)
+    resource_type  = Column(String(64), nullable=False)    # "ec2_instance"|"rds_instance"|"volume"|"snapshot"
+    max_age_hours  = Column(Integer, nullable=False)
+    action         = Column(String(16), nullable=False, default="notify")  # "notify"|"stop"|"terminate"
+    tag_filter_key = Column(String(128), nullable=True)    # only apply to resources with this tag
+    tag_filter_val = Column(String(128), nullable=True)
+    enabled        = Column(Boolean, nullable=False, default=True)
+    created_at     = Column(DateTime(timezone=True), nullable=False,
+                            default=lambda: datetime.now(timezone.utc))

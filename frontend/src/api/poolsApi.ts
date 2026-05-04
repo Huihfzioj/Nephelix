@@ -16,6 +16,8 @@ export interface Pool {
   user_id: string | null;
   org_id: string | null;
   monthly_budget_usd: number | null;
+  daily_budget_usd: number | null;
+  total_budget_usd: number | null;
   color: string | null;
   created_at: string;
 }
@@ -25,8 +27,17 @@ export interface PoolCreate {
   description?: string;
   parent_id?: string;
   monthly_budget_usd?: number;
+  daily_budget_usd?: number;
+  total_budget_usd?: number;
   color?: string;
   org_id?: string;
+}
+
+export interface ConstraintViolation {
+  type: 'daily_budget' | 'total_budget';
+  limit_usd: number;
+  actual_usd: number;
+  message: string;
 }
 
 export interface PoolRule {
@@ -79,10 +90,14 @@ export interface ChargebackEntry {
   parent_id: string | null;
   color: string | null;
   monthly_budget_usd: number | null;
+  daily_budget_usd: number | null;
+  total_budget_usd: number | null;
   total_cost_usd: number;
+  daily_avg_usd: number;
   budget_pct: number | null;
   resource_count: number;
   rule_count: number;
+  constraint_violations: ConstraintViolation[];
   resources: {
     assignment_id: string;
     resource_id: string;

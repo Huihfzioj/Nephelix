@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Path, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from pydantic import BaseModel, Field
 
 from backend.api.auth.jwt import get_current_user_id
@@ -13,7 +13,12 @@ from backend.api.models.cloud import CloudAccountStatus, CloudType
 from backend.api.services.cloud_accounts import CloudAccountService
 from backend.finops.cloud_validators import CredentialValidationError
 from backend.finops.service import FinOpsService
-from backend.shared.schemas.finops import FinOpsReport
+from backend.shared.schemas.finops import (
+    FinOpsReport,
+    OrgCostAggregate,
+    TagCostBreakdown,
+    TTLViolation,
+)
 
 router = APIRouter(prefix="/api/v1/costs", tags=["costs"])
 
@@ -78,24 +83,37 @@ class RegisterCloudAccountRequest(BaseModel):
 # ── Response schema ────────────────────────────────────────────────────
 
 class CloudAccountResponse(BaseModel):
-    id:                  uuid.UUID
-    org_id:              Optional[uuid.UUID]
-    alias:               str
-    cloud_type:          CloudType
-    account_id:          Optional[str]
-    status:              CloudAccountStatus
-    error_message:       Optional[str]
-    last_validated_at:   Optional[datetime]
-    last_synced_at:      Optional[datetime]
-    monthly_budget_usd:  Optional[float]
-    created_at:          datetime
+    id:                   uuid.UUID
+    org_id:               Optional[uuid.UUID]
+    alias:                str
+    cloud_type:           CloudType
+    account_id:           Optional[str]
+    status:               CloudAccountStatus
+    error_message:        Optional[str]
+    last_validated_at:    Optional[datetime]
+    last_synced_at:       Optional[datetime]
+    monthly_budget_usd:   Optional[float]
+    daily_budget_usd:     Optional[float]
+    alert_threshold_pct:  Optional[float]
+    last_report_cost_usd: Optional[float]
+    last_report_period:   Optional[str]
+    created_at:           datetime
 
     class Config:
         from_attributes = True
 
 
 class SetBudgetRequest(BaseModel):
-    monthly_budget_usd: Optional[float] = Field(None, ge=0, description="Monthly budget in USD; null to clear")
+    monthly_budget_usd:  Optional[float] = Field(None, ge=0, description="Monthly budget in USD; null to clear")
+    daily_budget_usd:    Optional[float] = Field(None, ge=0, description="Daily budget in USD; null to clear")
+    alert_threshold_pct: Optional[float] = Field(None, ge=1.0, le=100.0,
+                                                   description="Fire alert when projected spend reaches X% of budget")
+
+
+class AnomalyConfigRequest(BaseModel):
+    threshold_pct: float = Field(50.0, ge=1.0, le=500.0,
+                                  description="Flag anomaly when daily cost exceeds mean by X%")
+    lookback_days: int   = Field(7, ge=1, le=90, description="Days used for baseline mean")
 
 
 # ── Endpoints ──────────────────────────────────────────────────────────
@@ -355,7 +373,7 @@ async def personal_account_report(
 @router.patch(
     "/accounts/{account_id}/budget",
     response_model=CloudAccountResponse,
-    summary="Set monthly budget for a personal cloud account",
+    summary="Set budgets and alert threshold for a personal cloud account",
 )
 async def set_personal_account_budget(
     account_id: uuid.UUID = Path(...),
@@ -363,8 +381,14 @@ async def set_personal_account_budget(
     user_id:    uuid.UUID = Depends(get_current_user_id),
     svc:        CloudAccountService = Depends(get_cloud_account_service),
 ):
+    _s = body.model_fields_set
     try:
-        return svc.set_budget(user_id, account_id, body.monthly_budget_usd)
+        return svc.set_budget(
+            user_id, account_id,
+            budget_usd=body.monthly_budget_usd if 'monthly_budget_usd' in _s else ...,
+            daily_budget_usd=body.daily_budget_usd if 'daily_budget_usd' in _s else ...,
+            alert_threshold_pct=body.alert_threshold_pct if 'alert_threshold_pct' in _s else ...,
+        )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
     except ValueError as exc:
@@ -374,7 +398,7 @@ async def set_personal_account_budget(
 @router.patch(
     "/orgs/{org_id}/accounts/{account_id}/budget",
     response_model=CloudAccountResponse,
-    summary="Set monthly budget for an org cloud account",
+    summary="Set budgets and alert threshold for an org cloud account",
 )
 async def set_org_account_budget(
     org_id:     uuid.UUID = Path(...),
@@ -383,9 +407,195 @@ async def set_org_account_budget(
     user_id:    uuid.UUID = Depends(get_current_user_id),
     svc:        CloudAccountService = Depends(get_cloud_account_service),
 ):
+    _s = body.model_fields_set
     try:
-        return svc.set_org_budget(user_id, org_id, account_id, body.monthly_budget_usd)
+        return svc.set_org_budget(
+            user_id, org_id, account_id,
+            budget_usd=body.monthly_budget_usd if 'monthly_budget_usd' in _s else ...,
+            daily_budget_usd=body.daily_budget_usd if 'daily_budget_usd' in _s else ...,
+            alert_threshold_pct=body.alert_threshold_pct if 'alert_threshold_pct' in _s else ...,
+        )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+
+
+# ── Anomaly config ─────────────────────────────────────────────────────
+
+@router.get(
+    "/accounts/{account_id}/anomaly-config",
+    summary="Get anomaly detection config for a personal account",
+)
+async def get_personal_anomaly_config(
+    account_id: uuid.UUID = Path(...),
+    user_id:    uuid.UUID = Depends(get_current_user_id),
+    ca_svc:     CloudAccountService = Depends(get_cloud_account_service),
+    fo_svc:     FinOpsService       = Depends(get_finops_service),
+):
+    try:
+        ca_svc.get_personal_account(user_id, account_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return fo_svc.get_anomaly_config(account_id)
+
+
+@router.put(
+    "/accounts/{account_id}/anomaly-config",
+    summary="Set anomaly detection config for a personal account",
+)
+async def set_personal_anomaly_config(
+    account_id: uuid.UUID = Path(...),
+    body:       AnomalyConfigRequest = ...,
+    user_id:    uuid.UUID = Depends(get_current_user_id),
+    ca_svc:     CloudAccountService = Depends(get_cloud_account_service),
+    fo_svc:     FinOpsService       = Depends(get_finops_service),
+):
+    try:
+        ca_svc.get_personal_account(user_id, account_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return fo_svc.upsert_anomaly_config(account_id, body.threshold_pct, body.lookback_days)
+
+
+@router.get(
+    "/orgs/{org_id}/accounts/{account_id}/anomaly-config",
+    summary="Get anomaly detection config for an org account",
+)
+async def get_org_anomaly_config(
+    org_id:     uuid.UUID = Path(...),
+    account_id: uuid.UUID = Path(...),
+    user_id:    uuid.UUID = Depends(get_current_user_id),
+    ca_svc:     CloudAccountService = Depends(get_cloud_account_service),
+    fo_svc:     FinOpsService       = Depends(get_finops_service),
+):
+    try:
+        ca_svc.get_account(user_id, org_id, account_id)
+    except (PermissionError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return fo_svc.get_anomaly_config(account_id)
+
+
+@router.put(
+    "/orgs/{org_id}/accounts/{account_id}/anomaly-config",
+    summary="Set anomaly detection config for an org account",
+)
+async def set_org_anomaly_config(
+    org_id:     uuid.UUID = Path(...),
+    account_id: uuid.UUID = Path(...),
+    body:       AnomalyConfigRequest = ...,
+    user_id:    uuid.UUID = Depends(get_current_user_id),
+    ca_svc:     CloudAccountService = Depends(get_cloud_account_service),
+    fo_svc:     FinOpsService       = Depends(get_finops_service),
+):
+    try:
+        ca_svc.get_account(user_id, org_id, account_id)
+    except (PermissionError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return fo_svc.upsert_anomaly_config(account_id, body.threshold_pct, body.lookback_days)
+
+
+# ── Tag attribution ────────────────────────────────────────────────────
+
+@router.get(
+    "/accounts/{account_id}/tag-attribution",
+    response_model=TagCostBreakdown,
+    summary="Cost breakdown by tag key for a personal account",
+)
+async def personal_tag_attribution(
+    account_id: uuid.UUID = Path(...),
+    tag_key:    str       = Query(..., description="Tag key to group costs by (e.g. Environment)"),
+    user_id:    uuid.UUID = Depends(get_current_user_id),
+    ca_svc:     CloudAccountService = Depends(get_cloud_account_service),
+    fo_svc:     FinOpsService       = Depends(get_finops_service),
+):
+    try:
+        acct = ca_svc.get_personal_account(user_id, account_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    try:
+        return fo_svc.get_tag_attribution(acct, tag_key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get(
+    "/orgs/{org_id}/accounts/{account_id}/tag-attribution",
+    response_model=TagCostBreakdown,
+    summary="Cost breakdown by tag key for an org account",
+)
+async def org_tag_attribution(
+    org_id:     uuid.UUID = Path(...),
+    account_id: uuid.UUID = Path(...),
+    tag_key:    str       = Query(..., description="Tag key to group costs by"),
+    user_id:    uuid.UUID = Depends(get_current_user_id),
+    ca_svc:     CloudAccountService = Depends(get_cloud_account_service),
+    fo_svc:     FinOpsService       = Depends(get_finops_service),
+):
+    try:
+        acct = ca_svc.get_account(user_id, org_id, account_id)
+    except (PermissionError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    try:
+        return fo_svc.get_tag_attribution(acct, tag_key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# ── Cross-account aggregation ──────────────────────────────────────────
+
+@router.get(
+    "/orgs/{org_id}/aggregate",
+    response_model=OrgCostAggregate,
+    summary="Aggregate cost summary across all accounts in an org",
+)
+async def org_cost_aggregate(
+    org_id:  uuid.UUID = Path(...),
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    ca_svc:  CloudAccountService = Depends(get_cloud_account_service),
+    fo_svc:  FinOpsService       = Depends(get_finops_service),
+):
+    try:
+        ca_svc.list_accounts(user_id, org_id)   # permission check
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    return fo_svc.get_org_aggregate(org_id)
+
+
+# ── TTL violations ─────────────────────────────────────────────────────
+
+@router.get(
+    "/accounts/{account_id}/ttl-violations",
+    response_model=list[TTLViolation],
+    summary="Scan for resources that exceed TTL policies",
+)
+async def personal_ttl_violations(
+    account_id: uuid.UUID = Path(...),
+    user_id:    uuid.UUID = Depends(get_current_user_id),
+    ca_svc:     CloudAccountService = Depends(get_cloud_account_service),
+    fo_svc:     FinOpsService       = Depends(get_finops_service),
+):
+    try:
+        acct = ca_svc.get_personal_account(user_id, account_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return fo_svc.get_ttl_violations(acct)
+
+
+@router.get(
+    "/orgs/{org_id}/accounts/{account_id}/ttl-violations",
+    response_model=list[TTLViolation],
+    summary="Scan for resources that exceed TTL policies",
+)
+async def org_ttl_violations(
+    org_id:     uuid.UUID = Path(...),
+    account_id: uuid.UUID = Path(...),
+    user_id:    uuid.UUID = Depends(get_current_user_id),
+    ca_svc:     CloudAccountService = Depends(get_cloud_account_service),
+    fo_svc:     FinOpsService       = Depends(get_finops_service),
+):
+    try:
+        acct = ca_svc.get_account(user_id, org_id, account_id)
+    except (PermissionError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return fo_svc.get_ttl_violations(acct)

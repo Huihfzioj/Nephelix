@@ -27,9 +27,12 @@ from backend.shared.schemas.finops import (
     DuplicateAnalysis,
     FinOpsReport,
     GovernanceFinding,
+    OrgCostAggregate,
+    OrgCostSummaryItem,
     OrphanedResource,
     RightsizingRecommendation,
     RISPAnalysis,
+    TagCostBreakdown,
     TagCoverage,
     TrafficAnalysis,
 )
@@ -69,6 +72,9 @@ class FinOpsService:
             rightsizing   = self._fetch_rightsizing(account, creds)
             risp_analysis = self._fetch_risp(account, creds)
 
+            # load anomaly config (use defaults if not set)
+            threshold_pct, lookback_days = self._load_anomaly_config(account_id)
+
             budget_usd = getattr(account, "monthly_budget_usd", None)
             recs       = generate_recommendations(summary, account.cloud_type.value, budget_usd=budget_usd)
             recs.extend(extra_recs)
@@ -97,10 +103,21 @@ class FinOpsService:
             traffic_analysis   = self._fetch_traffic_analysis(account, creds)
 
             forecast   = generate_forecast(summary)
-            anomalies  = detect_anomaly_days(summary.daily_costs)
+            anomalies  = detect_anomaly_days(summary.daily_costs, threshold_pct, lookback_days)
             comparison = generate_comparison(summary)
 
-            account.last_synced_at = datetime.now(timezone.utc)
+            # Traffic optimization recommendations
+            if traffic_analysis and account.cloud_type == CloudType.AWS:
+                try:
+                    from backend.finops.traffic.aws import get_traffic_recommendations
+                    recs.extend(get_traffic_recommendations(traffic_analysis))
+                except Exception as exc:
+                    logger.warning("[finops] traffic recs failed: %s", exc)
+
+            # cache last report cost
+            account.last_synced_at       = datetime.now(timezone.utc)
+            account.last_report_cost_usd = summary.total_cost_usd
+            account.last_report_period   = f"{summary.period_start}/{summary.period_end}"
             self.db.commit()
 
             report = FinOpsReport(
@@ -269,6 +286,108 @@ class FinOpsService:
             logger.warning("[finops] RI/SP analysis failed for %s: %s", account.id, exc)
         return None
 
+    # ── Anomaly config ──────────────────────────────────────────────────
+
+    def _load_anomaly_config(self, account_id: uuid.UUID) -> tuple[float, int]:
+        """Return (threshold_pct, lookback_days) from DB or defaults."""
+        try:
+            from backend.api.models.finops import AnomalyConfig
+            cfg = self.db.query(AnomalyConfig).filter_by(account_id=account_id).first()
+            if cfg:
+                return cfg.threshold_pct, cfg.lookback_days
+        except Exception:
+            pass
+        return 50.0, 7
+
+    def get_anomaly_config(self, account_id: uuid.UUID) -> dict:
+        from backend.api.models.finops import AnomalyConfig
+        cfg = self.db.query(AnomalyConfig).filter_by(account_id=account_id).first()
+        if not cfg:
+            return {"account_id": str(account_id), "threshold_pct": 50.0, "lookback_days": 7}
+        return {
+            "id": str(cfg.id),
+            "account_id": str(cfg.account_id),
+            "threshold_pct": cfg.threshold_pct,
+            "lookback_days": cfg.lookback_days,
+            "updated_at": cfg.updated_at.isoformat() if cfg.updated_at else None,
+        }
+
+    def upsert_anomaly_config(
+        self, account_id: uuid.UUID, threshold_pct: float, lookback_days: int
+    ) -> dict:
+        from datetime import datetime, timezone
+        from backend.api.models.finops import AnomalyConfig
+        cfg = self.db.query(AnomalyConfig).filter_by(account_id=account_id).first()
+        if cfg:
+            cfg.threshold_pct = threshold_pct
+            cfg.lookback_days = lookback_days
+            cfg.updated_at    = datetime.now(timezone.utc)
+        else:
+            cfg = AnomalyConfig(
+                account_id=account_id,
+                threshold_pct=threshold_pct,
+                lookback_days=lookback_days,
+            )
+            self.db.add(cfg)
+        self.db.commit()
+        return self.get_anomaly_config(account_id)
+
+    # ── Tag attribution ─────────────────────────────────────────────────
+
+    def get_tag_attribution(self, account: CloudAccount, tag_key: str) -> TagCostBreakdown:
+        creds = self._load_credentials(account)
+        if account.cloud_type == CloudType.AWS:
+            from backend.finops.tagging.aws import get_tag_costs
+            return get_tag_costs(creds["access_key_id"], creds["secret_access_key"], tag_key)
+        raise ValueError(f"Tag attribution not supported for {account.cloud_type}")
+
+    # ── Cross-account aggregation ────────────────────────────────────────
+
+    def get_org_aggregate(self, org_id: uuid.UUID) -> OrgCostAggregate:
+        accounts = self.db.query(CloudAccount).filter_by(org_id=org_id).all()
+        items    = []
+        by_cloud: dict[str, float] = {}
+        total    = 0.0
+
+        for acct in accounts:
+            cost = getattr(acct, "last_report_cost_usd", None) or 0.0
+            ctype = acct.cloud_type.value
+            items.append(OrgCostSummaryItem(
+                account_id=str(acct.id),
+                alias=acct.alias,
+                cloud_type=ctype,
+                status=acct.status.value,
+                last_report_cost_usd=getattr(acct, "last_report_cost_usd", None),
+                last_report_period=getattr(acct, "last_report_period", None),
+            ))
+            total += cost
+            by_cloud[ctype] = by_cloud.get(ctype, 0.0) + cost
+
+        return OrgCostAggregate(
+            org_id=str(org_id),
+            total_cost_usd=round(total, 2),
+            by_cloud={k: round(v, 2) for k, v in by_cloud.items()},
+            accounts=items,
+        )
+
+    # ── TTL violations ───────────────────────────────────────────────────
+
+    def get_ttl_violations(self, account: CloudAccount) -> list:
+        from backend.api.models.finops import TTLPolicy
+        policies = self.db.query(TTLPolicy).filter_by(account_id=account.id, enabled=True).all()
+        if not policies:
+            return []
+        try:
+            creds = self._load_credentials(account)
+            if account.cloud_type == CloudType.AWS:
+                from backend.finops.ttl.aws import scan_ttl_violations
+                return scan_ttl_violations(
+                    creds["access_key_id"], creds["secret_access_key"], policies
+                )
+        except Exception as exc:
+            logger.warning("[finops] TTL violation scan failed for %s: %s", account.id, exc)
+        return []
+
     def _dispatch_alerts(self, account: CloudAccount, report: FinOpsReport) -> None:
         try:
             from backend.api.models.finops import AlertDestination
@@ -284,12 +403,36 @@ class FinOpsService:
                 )
 
             budget = getattr(account, "monthly_budget_usd", None)
-            if budget and report.forecast and report.forecast.predicted_cost_usd > budget:
-                dispatch_alerts(
-                    destinations, "budget_exceeded", account.alias,
-                    {"budget_usd": budget,
-                     "projected_usd": report.forecast.predicted_cost_usd},
-                )
+            if budget and report.forecast:
+                if report.forecast.predicted_cost_usd > budget:
+                    dispatch_alerts(
+                        destinations, "budget_exceeded", account.alias,
+                        {"budget_usd": budget,
+                         "projected_usd": report.forecast.predicted_cost_usd},
+                    )
+                else:
+                    threshold = getattr(account, "alert_threshold_pct", None) or 80.0
+                    pct = report.forecast.predicted_cost_usd / budget * 100
+                    if pct >= threshold:
+                        dispatch_alerts(
+                            destinations, "budget_approaching", account.alias,
+                            {"budget_usd": budget,
+                             "projected_usd": report.forecast.predicted_cost_usd,
+                             "pct_used": round(pct, 1),
+                             "threshold_pct": threshold},
+                        )
+
+            # Daily budget alert
+            daily_budget = getattr(account, "daily_budget_usd", None)
+            if daily_budget and report.summary.daily_costs:
+                last_day_cost = report.summary.daily_costs[-1].cost_usd
+                if last_day_cost > daily_budget:
+                    dispatch_alerts(
+                        destinations, "daily_budget_exceeded", account.alias,
+                        {"daily_budget_usd": daily_budget,
+                         "actual_usd": last_day_cost,
+                         "date": report.summary.daily_costs[-1].date},
+                    )
 
             if report.orphaned_resources:
                 total_waste = sum(r.estimated_monthly_cost_usd for r in report.orphaned_resources)

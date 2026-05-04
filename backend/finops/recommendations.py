@@ -11,20 +11,27 @@ from backend.shared.schemas.finops import (
 _TRANSFER_KEYWORDS = {"bandwidth", "data transfer", "egress", "network transfer", "content delivery"}
 
 
-def detect_anomaly_days(daily_costs: list) -> list[AnomalyDay]:
-    """Flag days whose cost is more than 2 standard deviations from the mean."""
-    if len(daily_costs) < 7:
+def detect_anomaly_days(
+    daily_costs: list,
+    threshold_pct: float = 50.0,
+    lookback_days: int = 7,
+) -> list[AnomalyDay]:
+    """Flag days whose cost exceeds the rolling mean by threshold_pct %."""
+    if len(daily_costs) < 2:
         return []
     costs = [d.cost_usd for d in daily_costs]
     mean  = statistics.mean(costs)
     stdev = statistics.stdev(costs) if len(costs) > 1 else 0
-    if stdev < 1e-9:
-        return []
-    return [
-        AnomalyDay(date=d.date, cost_usd=d.cost_usd, z_score=round((d.cost_usd - mean) / stdev, 2))
-        for d in daily_costs
-        if abs((d.cost_usd - mean) / stdev) > 2.0
-    ]
+
+    anomalies = []
+    for d in daily_costs:
+        if mean <= 0:
+            continue
+        pct_above = (d.cost_usd - mean) / mean * 100
+        if pct_above >= threshold_pct:
+            z = round((d.cost_usd - mean) / stdev, 2) if stdev > 1e-9 else 0.0
+            anomalies.append(AnomalyDay(date=d.date, cost_usd=d.cost_usd, z_score=z))
+    return anomalies
 
 
 def generate_comparison(summary: CostSummary) -> Optional[CostComparison]:

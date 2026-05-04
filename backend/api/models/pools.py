@@ -20,6 +20,8 @@ class Pool(Base):
     parent_id          = Column(UUID(as_uuid=True), ForeignKey("pools.id", ondelete="SET NULL"),
                                 nullable=True)
     monthly_budget_usd = Column(Float, nullable=True)
+    daily_budget_usd   = Column(Float, nullable=True)
+    total_budget_usd   = Column(Float, nullable=True)
     color              = Column(String(16), nullable=True, default="#6366f1")
     created_at         = Column(DateTime(timezone=True), nullable=False,
                                 default=lambda: datetime.now(timezone.utc))

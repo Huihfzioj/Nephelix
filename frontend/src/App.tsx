@@ -11,6 +11,8 @@ import AuditReportPage from './pages/AuditReportPage';
 import IaCViewerPage from './pages/IaCViewerPage';
 import CostDashboardPage from './pages/CostDashboardPage';
 import PoolsPage from './pages/PoolsPage';
+import TTLPoliciesPage from './pages/TTLPoliciesPage';
+import ResourceBookingPage from './pages/ResourceBookingPage';
 import ObservabilityPage from './pages/ObservabilityPage';
 import SettingsPage from './pages/SettingsPage';
 import './App.css';
@@ -34,6 +36,8 @@ function App() {
           <Route path="/iac/:runId" element={<IaCViewerPage />} />
           <Route path="/costs" element={<CostDashboardPage />} />
           <Route path="/pools" element={<PoolsPage />} />
+          <Route path="/ttl" element={<TTLPoliciesPage />} />
+          <Route path="/bookings" element={<ResourceBookingPage />} />
           <Route path="/observability/:runId" element={<ObservabilityPage />} />
           <Route path="/settings" element={<SettingsPage />} />
         </Route>

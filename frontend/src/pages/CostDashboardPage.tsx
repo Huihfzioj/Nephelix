@@ -292,13 +292,15 @@ const RightsizingPanel: React.FC<{ recs: finopsApi.RightsizingRecommendation[] }
 // ── RI / Savings Plan panel ───────────────────────────────────────────────────
 
 const RISPPanel: React.FC<{ risp: finopsApi.RISPAnalysis | null; cloudType: string }> = ({ risp, cloudType }) => {
-  const [tab, setTab] = useState<'coverage' | 'ri' | 'sp' | 'gen'>('coverage');
+  const [tab, setTab] = useState<'coverage' | 'ri' | 'sp' | 'gen' | 'offers' | 'expiry'>('coverage');
 
   const tabs: { key: typeof tab; label: string }[] = [
     { key: 'coverage', label: 'RI Coverage' },
     { key: 'ri',       label: 'RI Breakeven' },
     { key: 'sp',       label: 'Savings Plans' },
     { key: 'gen',      label: 'Gen Upgrades' },
+    { key: 'offers',   label: 'Offer Breakdown' },
+    { key: 'expiry',   label: 'Expiring RIs' },
   ];
 
   if (!risp) {
@@ -480,6 +482,98 @@ const RISPPanel: React.FC<{ risp: finopsApi.RISPAnalysis | null; cloudType: stri
           )}
         </div>
       )}
+
+      {/* Offer Breakdowns */}
+      {tab === 'offers' && (
+        <div className="space-y-4">
+          {(risp.offer_breakdowns ?? []).length > 0 ? (
+            risp.offer_breakdowns.map((ob, i) => (
+              <div key={i} className="border border-gray-100 rounded-lg overflow-hidden">
+                <div className="bg-gray-50 px-3 py-2 flex items-center justify-between">
+                  <span className="text-sm font-mono font-medium text-gray-800">{ob.instance_type}</span>
+                  <span className="text-xs text-gray-500">
+                    {ob.region} · {ob.recommended_count}× · on-demand {fmt(ob.on_demand_monthly_usd)}/mo
+                  </span>
+                </div>
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="text-gray-400 border-b border-gray-100 bg-white">
+                      <th className="text-left px-3 py-1.5">Payment</th>
+                      <th className="text-center px-3 py-1.5">Term</th>
+                      <th className="text-right px-3 py-1.5">Monthly</th>
+                      <th className="text-right px-3 py-1.5">Upfront</th>
+                      <th className="text-right px-3 py-1.5">Eff. $/hr</th>
+                      <th className="text-right px-3 py-1.5">Savings</th>
+                      <th className="text-right px-3 py-1.5">Breakeven</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {ob.options.map((opt, j) => {
+                      const label: Record<string, string> = {
+                        NO_UPFRONT: 'No upfront', PARTIAL_UPFRONT: 'Partial upfront', ALL_UPFRONT: 'All upfront',
+                      };
+                      return (
+                        <tr key={j} className="border-b border-gray-50 hover:bg-gray-50">
+                          <td className="px-3 py-1.5 text-gray-600">{label[opt.payment_option] ?? opt.payment_option}</td>
+                          <td className="px-3 py-1.5 text-center text-gray-500">{opt.term_years}yr</td>
+                          <td className="px-3 py-1.5 text-right text-gray-700">{fmt(opt.monthly_cost_usd)}</td>
+                          <td className="px-3 py-1.5 text-right text-gray-500">{opt.upfront_cost_usd > 0 ? fmt(opt.upfront_cost_usd) : '—'}</td>
+                          <td className="px-3 py-1.5 text-right font-mono text-gray-600">${opt.effective_hourly_usd.toFixed(4)}</td>
+                          <td className="px-3 py-1.5 text-right font-semibold text-success-600">{opt.savings_pct.toFixed(1)}%</td>
+                          <td className="px-3 py-1.5 text-right text-gray-500">
+                            {opt.breakeven_months === 0 ? 'Immediate' : `${opt.breakeven_months.toFixed(1)} mo`}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            ))
+          ) : (
+            <p className="text-sm text-gray-400">No offer breakdown data available. Requires RI recommendations to be present.</p>
+          )}
+        </div>
+      )}
+
+      {/* Expiring RIs */}
+      {tab === 'expiry' && (
+        <div>
+          {(risp.expiring_ris ?? []).length > 0 ? (
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="text-gray-400 border-b border-gray-100">
+                  <th className="text-left pb-1.5">Instance</th>
+                  <th className="text-right pb-1.5">Region</th>
+                  <th className="text-right pb-1.5">Count</th>
+                  <th className="text-right pb-1.5">Expires</th>
+                  <th className="text-right pb-1.5">Days left</th>
+                  <th className="text-right pb-1.5">Monthly cost</th>
+                </tr>
+              </thead>
+              <tbody>
+                {risp.expiring_ris.map((ri, i) => {
+                  const urgent = ri.days_remaining <= 30;
+                  return (
+                    <tr key={i} className="border-b border-gray-50">
+                      <td className="py-1.5 font-mono">{ri.instance_type}</td>
+                      <td className="py-1.5 text-right text-gray-500">{ri.region}</td>
+                      <td className="py-1.5 text-right text-gray-600">{ri.instance_count}×</td>
+                      <td className="py-1.5 text-right text-gray-500">{ri.end_date}</td>
+                      <td className={`py-1.5 text-right font-semibold ${urgent ? 'text-danger-600' : 'text-warning-600'}`}>
+                        {ri.days_remaining}d
+                      </td>
+                      <td className="py-1.5 text-right text-gray-700">{fmt(ri.monthly_cost_usd)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          ) : (
+            <p className="text-sm text-gray-400">No reserved instances expiring within the next 90 days.</p>
+          )}
+        </div>
+      )}
     </div>
   );
 };
@@ -490,6 +584,90 @@ const SEV_STYLE: Record<string, string> = {
   high:   'bg-red-50 text-red-700 border-red-200',
   medium: 'bg-amber-50 text-amber-700 border-amber-200',
   low:    'bg-gray-50 text-gray-600 border-gray-200',
+};
+
+// ── TagAttributionPanel ───────────────────────────────────────────────────────
+
+const TagAttributionPanel: React.FC<{ accountId: string; orgId: string | null }> = ({ accountId, orgId }) => {
+  const [tagKey,    setTagKey]    = useState('Environment');
+  const [breakdown, setBreakdown] = useState<finopsApi.TagCostBreakdown | null>(null);
+  const [loading,   setLoading]   = useState(false);
+  const [open,      setOpen]      = useState(false);
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const data = orgId
+        ? await finopsApi.getOrgTagAttribution(orgId, accountId, tagKey)
+        : await finopsApi.getTagAttribution(accountId, tagKey);
+      setBreakdown(data);
+    } catch { /* ignore */ } finally { setLoading(false); }
+  };
+
+  return (
+    <div className="card-base overflow-hidden">
+      <button className="w-full flex items-center gap-3 px-5 py-4 hover:bg-gray-50 transition-colors"
+        onClick={() => setOpen(!open)}>
+        <Tag className="w-4 h-4 text-gray-400"/>
+        <span className="text-sm font-semibold text-gray-700 flex-1 text-left">Tag-based cost attribution</span>
+        {open ? <ChevronUp className="w-4 h-4 text-gray-400"/> : <ChevronDown className="w-4 h-4 text-gray-400"/>}
+      </button>
+
+      {open && (
+        <div className="px-5 pb-5 border-t border-gray-100">
+          <p className="text-xs text-gray-400 mt-3 mb-3">Group costs by a tag key to see which teams/environments/apps are spending the most.</p>
+          <div className="flex gap-2 mb-4">
+            <input
+              value={tagKey} onChange={e => setTagKey(e.target.value)}
+              placeholder="Tag key (e.g. Environment, Team, Project)"
+              className="flex-1 text-sm border border-gray-300 rounded-lg px-3 py-1.5 focus:outline-none focus:ring-1 focus:ring-primary-400"
+            />
+            <button onClick={load} disabled={loading || !tagKey}
+              className="text-sm px-3 py-1.5 bg-primary-600 text-white rounded-lg hover:bg-primary-700 disabled:opacity-50">
+              {loading ? '…' : 'Analyze'}
+            </button>
+          </div>
+
+          {breakdown && (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between text-xs text-gray-400">
+                <span>Total: <strong className="text-gray-700">${breakdown.total_cost_usd.toFixed(2)}</strong></span>
+                {breakdown.untagged_cost_usd > 0 && (
+                  <span>Untagged: <strong className="text-amber-600">${breakdown.untagged_cost_usd.toFixed(2)}</strong></span>
+                )}
+              </div>
+              {breakdown.entries.map((e, i) => (
+                <div key={e.tag_value}>
+                  <div className="flex justify-between text-xs mb-1">
+                    <span className="font-medium text-gray-700">{e.tag_value}</span>
+                    <span className="text-gray-500">${e.cost_usd.toFixed(2)} · {e.percentage.toFixed(1)}%</span>
+                  </div>
+                  <div className="h-2 bg-gray-100 rounded-full overflow-hidden">
+                    <div className="h-full rounded-full" style={{
+                      width: `${e.percentage}%`,
+                      backgroundColor: PIE_COLORS[i % PIE_COLORS.length],
+                    }}/>
+                  </div>
+                </div>
+              ))}
+              {breakdown.untagged_cost_usd > 0 && (
+                <div>
+                  <div className="flex justify-between text-xs mb-1">
+                    <span className="text-gray-400 italic">Untagged</span>
+                    <span className="text-amber-600">${breakdown.untagged_cost_usd.toFixed(2)}</span>
+                  </div>
+                  <div className="h-2 bg-amber-100 rounded-full overflow-hidden">
+                    <div className="h-full bg-amber-400 rounded-full"
+                      style={{width: `${(breakdown.untagged_cost_usd / breakdown.total_cost_usd * 100).toFixed(1)}%`}}/>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
 };
 
 const GovernancePanel: React.FC<{ findings: finopsApi.GovernanceFinding[] }> = ({ findings }) => {
@@ -1207,7 +1385,7 @@ const BudgetBar: React.FC<{ spent: number; budget: number }> = ({ spent, budget 
 
 // ── Full report view ──────────────────────────────────────────────────────────
 
-const ReportView: React.FC<{ report: finopsApi.FinOpsReport }> = ({ report }) => {
+const ReportView: React.FC<{ report: finopsApi.FinOpsReport; accountId: string; orgId: string | null }> = ({ report, accountId, orgId }) => {
   const [expanded, setExpanded] = useState<string | null>(null);
   const { summary, recommendations, forecast, anomaly_days, comparison,
           budget_usd, orphaned_resources, tag_coverage } = report;
@@ -1376,6 +1554,9 @@ const ReportView: React.FC<{ report: finopsApi.FinOpsReport }> = ({ report }) =>
         <TrafficPanel analysis={report.traffic_analysis}/>
       )}
 
+      {/* Tag-based cost attribution */}
+      <TagAttributionPanel accountId={accountId} orgId={orgId}/>
+
       {/* forecast */}
       {forecast && (
         <div className="card-base p-5 flex items-center gap-4">
@@ -1405,14 +1586,21 @@ const AccountCard: React.FC<{
   selected:   boolean;
   loading:    boolean;
   onSelect:   () => void;
-  onBudgetSet:(accountId: string, orgId: string | null, budget: number | null) => void;
+  onBudgetSet:(accountId: string, acctOrgId: string | null, patch: finopsApi.BudgetPatch) => void;
 }> = ({ account, orgId, selected, loading, onSelect, onBudgetSet }) => {
-  const [editBudget, setEditBudget] = useState(false);
-  const [budgetInput, setBudgetInput] = useState(String(account.monthly_budget_usd ?? ''));
+  const [editBudget,  setEditBudget]  = useState(false);
+  const [monthly,     setMonthly]     = useState(String(account.monthly_budget_usd  ?? ''));
+  const [daily,       setDaily]       = useState(String(account.daily_budget_usd    ?? ''));
+  const [threshold,   setThreshold]   = useState(String(account.alert_threshold_pct ?? '80'));
 
   const saveBudget = (e: React.FormEvent) => {
     e.preventDefault(); e.stopPropagation();
-    onBudgetSet(account.id, account.org_id ?? orgId, budgetInput.trim()==='' ? null : parseFloat(budgetInput));
+    const patch: finopsApi.BudgetPatch = {
+      monthly_budget_usd:  monthly.trim()   === '' ? null : parseFloat(monthly),
+      daily_budget_usd:    daily.trim()     === '' ? null : parseFloat(daily),
+      alert_threshold_pct: threshold.trim() === '' ? null : parseFloat(threshold),
+    };
+    onBudgetSet(account.id, account.org_id ?? orgId, patch);
     setEditBudget(false);
   };
 
@@ -1433,26 +1621,134 @@ const AccountCard: React.FC<{
       {account.account_id && (
         <p className="text-xs text-gray-400 mt-0.5 truncate font-mono">{account.account_id}</p>
       )}
+
       {editBudget ? (
-        <form onSubmit={saveBudget} onClick={e=>e.stopPropagation()} className="mt-2 flex gap-1">
-          <input type="number" min="0" step="any" placeholder="Budget USD" value={budgetInput}
-            onChange={e=>setBudgetInput(e.target.value)} autoFocus
-            className="flex-1 text-xs border border-gray-300 rounded px-2 py-1 focus:outline-none focus:ring-1 focus:ring-primary-400"/>
-          <button type="submit" className="text-xs bg-primary-500 text-white px-2 py-1 rounded">Save</button>
-          <button type="button" onClick={e=>{e.stopPropagation();setEditBudget(false);}}
-            className="text-xs text-gray-400 px-1">✕</button>
+        <form onSubmit={saveBudget} onClick={e=>e.stopPropagation()} className="mt-3 space-y-2">
+          <div>
+            <label className="text-xs text-gray-400 block mb-0.5">Monthly budget (USD)</label>
+            <input type="number" min="0" step="any" placeholder="e.g. 500"
+              value={monthly} onChange={e=>setMonthly(e.target.value)} autoFocus
+              className="w-full text-xs border border-gray-300 rounded px-2 py-1 focus:outline-none focus:ring-1 focus:ring-primary-400"/>
+          </div>
+          <div>
+            <label className="text-xs text-gray-400 block mb-0.5">Daily budget (USD)</label>
+            <input type="number" min="0" step="any" placeholder="e.g. 20"
+              value={daily} onChange={e=>setDaily(e.target.value)}
+              className="w-full text-xs border border-gray-300 rounded px-2 py-1 focus:outline-none focus:ring-1 focus:ring-primary-400"/>
+          </div>
+          <div>
+            <label className="text-xs text-gray-400 block mb-0.5">Alert at % of monthly budget</label>
+            <input type="number" min="1" max="100" step="1" placeholder="80"
+              value={threshold} onChange={e=>setThreshold(e.target.value)}
+              className="w-full text-xs border border-gray-300 rounded px-2 py-1 focus:outline-none focus:ring-1 focus:ring-primary-400"/>
+            <p className="text-xs text-gray-400 mt-0.5">Sends an alert when projected spend reaches this %</p>
+          </div>
+          <div className="flex gap-2 pt-1">
+            <button type="submit" className="text-xs bg-primary-500 text-white px-3 py-1 rounded hover:bg-primary-600">Save</button>
+            <button type="button" onClick={e=>{e.stopPropagation();setEditBudget(false);}}
+              className="text-xs text-gray-400 hover:text-gray-600">Cancel</button>
+          </div>
         </form>
       ) : (
-        <button onClick={e=>{e.stopPropagation();setEditBudget(true);setBudgetInput(String(account.monthly_budget_usd??''));}}
+        <button onClick={e=>{e.stopPropagation();setEditBudget(true);
+            setMonthly(String(account.monthly_budget_usd??''));
+            setDaily(String(account.daily_budget_usd??''));
+            setThreshold(String(account.alert_threshold_pct??'80'));
+          }}
           className="mt-2 flex items-center gap-1 text-xs text-gray-400 hover:text-primary-600 transition-colors">
           <Target className="w-3 h-3"/>
-          {account.monthly_budget_usd ? `Budget: ${fmt(account.monthly_budget_usd)}/mo` : 'Set budget'}
+          {account.monthly_budget_usd
+            ? `Budget: ${fmt(account.monthly_budget_usd)}/mo${account.daily_budget_usd ? ` · ${fmt(account.daily_budget_usd)}/day` : ''}`
+            : 'Set budgets & alerts'}
         </button>
       )}
+
       {loading && selected && (
         <div className="flex items-center gap-1.5 mt-2 text-xs text-primary-600">
           <RefreshCw className="w-3 h-3 animate-spin"/> Fetching costs…
         </div>
+      )}
+    </div>
+  );
+};
+
+// ── Anomaly config panel ───────────────────────────────────────────────────────
+
+const AnomalyConfigPanel: React.FC<{ accountId: string; orgId: string | null }> = ({ accountId, orgId }) => {
+  const [open,      setOpen]      = useState(false);
+  const [threshold, setThreshold] = useState('50');
+  const [lookback,  setLookback]  = useState('7');
+  const [saved,     setSaved]     = useState(false);
+  const [loading,   setLoading]   = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    finopsApi.getAnomalyConfig(accountId).then(cfg => {
+      setThreshold(String(cfg.threshold_pct));
+      setLookback(String(cfg.lookback_days));
+    }).catch(() => {});
+  }, [open, accountId]);
+
+  const save = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoading(true);
+    try {
+      await finopsApi.setAnomalyConfig(accountId, {
+        threshold_pct: parseFloat(threshold),
+        lookback_days: parseInt(lookback, 10),
+      });
+      setSaved(true);
+      setTimeout(() => setSaved(false), 2000);
+    } catch { /* ignore */ } finally { setLoading(false); }
+  };
+
+  return (
+    <div className="card-base overflow-hidden">
+      <button className="w-full flex items-center gap-3 px-5 py-4 hover:bg-gray-50 transition-colors"
+        onClick={() => setOpen(!open)}>
+        <AlertTriangle className="w-4 h-4 text-gray-400"/>
+        <span className="text-sm font-semibold text-gray-700 flex-1 text-left">Anomaly detection settings</span>
+        {open ? <ChevronUp className="w-4 h-4 text-gray-400"/> : <ChevronDown className="w-4 h-4 text-gray-400"/>}
+      </button>
+
+      {open && (
+        <form onSubmit={save} className="px-5 pb-5 border-t border-gray-100">
+          <p className="text-xs text-gray-400 mt-3 mb-4">
+            A day is flagged as anomalous when its cost exceeds the period average by more than the threshold.
+            Adjust this per-account to reduce false positives.
+          </p>
+          <div className="grid grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-gray-600 mb-1">
+                Threshold (% above average)
+              </label>
+              <input type="number" min="1" max="500" step="1" value={threshold}
+                onChange={e => setThreshold(e.target.value)}
+                className="w-full text-sm border border-gray-300 rounded-lg px-3 py-1.5 focus:outline-none focus:ring-1 focus:ring-primary-400"/>
+              <p className="text-xs text-gray-400 mt-1">
+                Flag when daily cost is &gt;{threshold}% above mean. Default: 50
+              </p>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-gray-600 mb-1">
+                Lookback window (days)
+              </label>
+              <input type="number" min="1" max="90" step="1" value={lookback}
+                onChange={e => setLookback(e.target.value)}
+                className="w-full text-sm border border-gray-300 rounded-lg px-3 py-1.5 focus:outline-none focus:ring-1 focus:ring-primary-400"/>
+              <p className="text-xs text-gray-400 mt-1">
+                Days used to compute the baseline mean. Default: 7
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-3 mt-4">
+            <button type="submit" disabled={loading}
+              className="text-sm px-4 py-1.5 bg-primary-600 text-white rounded-lg hover:bg-primary-700 disabled:opacity-50">
+              {loading ? 'Saving…' : 'Save'}
+            </button>
+            {saved && <span className="text-xs text-success-600">Saved — takes effect on next report refresh.</span>}
+          </div>
+        </form>
       )}
     </div>
   );
@@ -1501,14 +1797,18 @@ const CostDashboardPage: React.FC = () => {
   }, [orgId]);
 
   const handleBudgetSet = useCallback(async (
-    accountId: string, accountOrgId: string | null, budget: number | null,
+    accountId: string, accountOrgId: string | null, patch: finopsApi.BudgetPatch,
   ) => {
     try {
       const updated = accountOrgId && orgId
-        ? await finopsApi.setOrgAccountBudget(orgId, accountId, budget)
-        : await finopsApi.setPersonalAccountBudget(accountId, budget);
-      setAccounts(prev => prev.map(a => a.id === accountId
-        ? { ...a, monthly_budget_usd: updated.monthly_budget_usd } : a));
+        ? await finopsApi.setOrgAccountBudget(orgId, accountId, patch)
+        : await finopsApi.setPersonalAccountBudget(accountId, patch);
+      setAccounts(prev => prev.map(a => a.id === accountId ? {
+        ...a,
+        monthly_budget_usd:  updated.monthly_budget_usd,
+        daily_budget_usd:    updated.daily_budget_usd,
+        alert_threshold_pct: updated.alert_threshold_pct,
+      } : a));
     } catch { /* ignore */ }
   }, [orgId]);
 
@@ -1557,7 +1857,7 @@ const CostDashboardPage: React.FC = () => {
           </div>
 
           {reportError && <div className="alert alert-error text-sm">{reportError}</div>}
-          {report && <ReportView report={report}/>}
+          {report && selected && <ReportView report={report} accountId={selected.id} orgId={selected.org_id ?? orgId}/>}
           {!report && !loadingReport && !reportError && (
             <div className="card-base p-10 text-center">
               <DollarSign className="w-8 h-8 text-gray-200 mx-auto mb-2"/>
@@ -1566,8 +1866,9 @@ const CostDashboardPage: React.FC = () => {
           )}
 
           {/* management panels — always visible once account selected */}
-          <SchedulesPanel accountId={selected.id}/>
-          <AlertsPanel    accountId={selected.id}/>
+          <AnomalyConfigPanel accountId={selected.id} orgId={selected.org_id ?? orgId}/>
+          <SchedulesPanel     accountId={selected.id}/>
+          <AlertsPanel        accountId={selected.id}/>
         </div>
       )}
     </div>

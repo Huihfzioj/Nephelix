@@ -302,6 +302,39 @@ def _rightsize_rds(rds, cw, region: str) -> list[RightsizingRecommendation]:
                     except (BotoCoreError, ClientError):
                         pass
 
+                # IOPS and connection depth (OptScale-style)
+                p99_iops: float | None    = None
+                p99_conns: float | None   = None
+                try:
+                    iops_r = cw.get_metric_statistics(
+                        Namespace="AWS/RDS", MetricName="ReadIOPS",
+                        Dimensions=dims, StartTime=start, EndTime=now,
+                        Period=3600, Statistics=["p99"],
+                        ExtendedStatistics=["p99"],
+                    )["Datapoints"]
+                    iops_w = cw.get_metric_statistics(
+                        Namespace="AWS/RDS", MetricName="WriteIOPS",
+                        Dimensions=dims, StartTime=start, EndTime=now,
+                        Period=3600, Statistics=["p99"],
+                        ExtendedStatistics=["p99"],
+                    )["Datapoints"]
+                    if iops_r and iops_w:
+                        p99_r = max(d.get("ExtendedStatistics", {}).get("p99", 0) for d in iops_r)
+                        p99_w = max(d.get("ExtendedStatistics", {}).get("p99", 0) for d in iops_w)
+                        p99_iops = round(p99_r + p99_w, 0)
+                except (BotoCoreError, ClientError):
+                    pass
+                try:
+                    conn_pts = cw.get_metric_statistics(
+                        Namespace="AWS/RDS", MetricName="DatabaseConnections",
+                        Dimensions=dims, StartTime=start, EndTime=now,
+                        Period=3600, Statistics=["Maximum"],
+                    )["Datapoints"]
+                    if conn_pts:
+                        p99_conns = round(max(d["Maximum"] for d in conn_pts), 0)
+                except (BotoCoreError, ClientError):
+                    pass
+
                 step       = 2 if avg_cpu < _CPU_HIGH_CONF else 1
                 new_idx    = max(0, idx - step)
                 new_size   = sizes[new_idx]
@@ -320,7 +353,14 @@ def _rightsize_rds(rds, cw, region: str) -> list[RightsizingRecommendation]:
                     continue
 
                 engine   = db.get("Engine", "")
-                mem_note = f", memory {avg_mem:.0f}%" if avg_mem is not None else ""
+                mem_note  = f", memory {avg_mem:.0f}%" if avg_mem is not None else ""
+                iops_note = f", p99 IOPS {p99_iops:.0f}" if p99_iops is not None else ""
+                conn_note = f", max conns {p99_conns:.0f}" if p99_conns is not None else ""
+                details   = {"avg_cpu_pct": round(avg_cpu, 1)}
+                if p99_iops  is not None: details["p99_iops"]        = p99_iops
+                if p99_conns is not None: details["max_connections"]  = p99_conns
+                if avg_mem   is not None: details["avg_memory_pct"]  = avg_mem
+
                 result.append(RightsizingRecommendation(
                     resource_id=db_id,
                     resource_type="rds",
@@ -336,7 +376,7 @@ def _rightsize_rds(rds, cw, region: str) -> list[RightsizingRecommendation]:
                     confidence=confidence,
                     reason=(
                         f"RDS ({engine}) underutilized over {_WINDOW_DAYS} days: "
-                        f"avg CPU {avg_cpu:.1f}%{mem_note}"
+                        f"avg CPU {avg_cpu:.1f}%{mem_note}{iops_note}{conn_note}"
                     ),
                 ))
     except (BotoCoreError, ClientError) as exc:

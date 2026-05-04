@@ -200,12 +200,42 @@ class GenerationUpgrade(BaseModel):
     reason: str
 
 
+class PaymentOptionDetail(BaseModel):
+    payment_option: str          # "NO_UPFRONT" | "PARTIAL_UPFRONT" | "ALL_UPFRONT"
+    term_years: int              # 1 or 3
+    monthly_cost_usd: float
+    upfront_cost_usd: float
+    effective_hourly_usd: float
+    savings_pct: float
+    breakeven_months: float
+
+
+class OfferBreakdown(BaseModel):
+    instance_type: str
+    region: str
+    on_demand_monthly_usd: float
+    recommended_count: int
+    options: list[PaymentOptionDetail] = Field(default_factory=list)
+
+
+class RIExpiry(BaseModel):
+    ri_id: str
+    instance_type: str
+    region: str
+    instance_count: int
+    end_date: str                # ISO date string
+    days_remaining: int
+    monthly_cost_usd: float
+
+
 class RISPAnalysis(BaseModel):
     ri_coverage: Optional[RICoverage] = None
     ri_underutilized: list[RIUtilization] = Field(default_factory=list)
     ri_breakeven: list[RIBreakevenAnalysis] = Field(default_factory=list)
     savings_plan_gap: Optional[SavingsPlanGap] = None
     generation_upgrades: list[GenerationUpgrade] = Field(default_factory=list)
+    offer_breakdowns: list[OfferBreakdown] = Field(default_factory=list)
+    expiring_ris: list[RIExpiry] = Field(default_factory=list)
 
 
 class DuplicateObject(BaseModel):
@@ -256,6 +286,49 @@ class GovernanceFinding(BaseModel):
     description: str
     recommendation: str
     details: dict = Field(default_factory=dict)
+
+
+class TagCostEntry(BaseModel):
+    tag_value: str
+    cost_usd: float
+    percentage: float
+
+
+class TagCostBreakdown(BaseModel):
+    tag_key: str
+    period_start: str
+    period_end: str
+    total_cost_usd: float
+    entries: list[TagCostEntry] = Field(default_factory=list)
+    untagged_cost_usd: float = 0.0
+
+
+class TTLViolation(BaseModel):
+    resource_id: str
+    resource_type: str
+    name: str
+    region: str
+    age_hours: int
+    policy_name: str
+    action: str
+    estimated_monthly_cost_usd: float
+    details: dict = Field(default_factory=dict)
+
+
+class OrgCostSummaryItem(BaseModel):
+    account_id: str
+    alias: str
+    cloud_type: str
+    status: str
+    last_report_cost_usd: Optional[float]
+    last_report_period: Optional[str]
+
+
+class OrgCostAggregate(BaseModel):
+    org_id: str
+    total_cost_usd: float
+    by_cloud: dict[str, float] = Field(default_factory=dict)
+    accounts: list[OrgCostSummaryItem] = Field(default_factory=list)
 
 
 class FinOpsReport(BaseModel):

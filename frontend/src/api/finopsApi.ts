@@ -196,12 +196,42 @@ export interface GenerationUpgrade {
   reason:                 string;
 }
 
+export interface PaymentOptionDetail {
+  payment_option:      string;   // "NO_UPFRONT" | "PARTIAL_UPFRONT" | "ALL_UPFRONT"
+  term_years:          number;   // 1 | 3
+  monthly_cost_usd:    number;
+  upfront_cost_usd:    number;
+  effective_hourly_usd: number;
+  savings_pct:         number;
+  breakeven_months:    number;
+}
+
+export interface OfferBreakdown {
+  instance_type:         string;
+  region:                string;
+  on_demand_monthly_usd: number;
+  recommended_count:     number;
+  options:               PaymentOptionDetail[];
+}
+
+export interface RIExpiry {
+  ri_id:             string;
+  instance_type:     string;
+  region:            string;
+  instance_count:    number;
+  end_date:          string;
+  days_remaining:    number;
+  monthly_cost_usd:  number;
+}
+
 export interface RISPAnalysis {
   ri_coverage:       RICoverage | null;
   ri_underutilized:  RIUtilization[];
   ri_breakeven:      RIBreakevenAnalysis[];
   savings_plan_gap:  SavingsPlanGap | null;
   generation_upgrades: GenerationUpgrade[];
+  offer_breakdowns:  OfferBreakdown[];
+  expiring_ris:      RIExpiry[];
 }
 
 export interface DuplicateObject {
@@ -282,8 +312,58 @@ export const getOrgAccountReport = (orgId: string, accountId: string): Promise<F
 export const getPersonalAccountReport = (accountId: string): Promise<FinOpsReport> =>
   http.post(`/costs/accounts/${accountId}/report`).then(r => r.data);
 
-export const setPersonalAccountBudget = (accountId: string, budgetUsd: number | null) =>
-  http.patch(`/costs/accounts/${accountId}/budget`, { monthly_budget_usd: budgetUsd }).then(r => r.data);
+export interface BudgetPatch {
+  monthly_budget_usd?:  number | null;
+  daily_budget_usd?:    number | null;
+  alert_threshold_pct?: number | null;
+}
 
-export const setOrgAccountBudget = (orgId: string, accountId: string, budgetUsd: number | null) =>
-  http.patch(`/costs/orgs/${orgId}/accounts/${accountId}/budget`, { monthly_budget_usd: budgetUsd }).then(r => r.data);
+export const setPersonalAccountBudget = (accountId: string, patch: BudgetPatch) =>
+  http.patch(`/costs/accounts/${accountId}/budget`, patch).then(r => r.data);
+
+export const setOrgAccountBudget = (orgId: string, accountId: string, patch: BudgetPatch) =>
+  http.patch(`/costs/orgs/${orgId}/accounts/${accountId}/budget`, patch).then(r => r.data);
+
+export interface TagCostEntry  { tag_value: string; cost_usd: number; percentage: number }
+export interface TagCostBreakdown {
+  tag_key: string; period_start: string; period_end: string;
+  total_cost_usd: number; entries: TagCostEntry[]; untagged_cost_usd: number;
+}
+
+export interface AnomalyConfig {
+  id?: string; account_id: string;
+  threshold_pct: number; lookback_days: number; updated_at?: string;
+}
+
+export interface OrgCostSummaryItem {
+  account_id: string; alias: string; cloud_type: string; status: string;
+  last_report_cost_usd: number | null; last_report_period: string | null;
+}
+export interface OrgCostAggregate {
+  org_id: string; total_cost_usd: number;
+  by_cloud: Record<string, number>; accounts: OrgCostSummaryItem[];
+}
+
+export interface TTLViolation {
+  resource_id: string; resource_type: string; name: string; region: string;
+  age_hours: number; policy_name: string; action: string;
+  estimated_monthly_cost_usd: number; details: Record<string, unknown>;
+}
+
+export const getTagAttribution = (accountId: string, tagKey: string): Promise<TagCostBreakdown> =>
+  http.get(`/costs/accounts/${accountId}/tag-attribution`, { params: { tag_key: tagKey } }).then(r => r.data);
+
+export const getOrgTagAttribution = (orgId: string, accountId: string, tagKey: string): Promise<TagCostBreakdown> =>
+  http.get(`/costs/orgs/${orgId}/accounts/${accountId}/tag-attribution`, { params: { tag_key: tagKey } }).then(r => r.data);
+
+export const getAnomalyConfig = (accountId: string): Promise<AnomalyConfig> =>
+  http.get(`/costs/accounts/${accountId}/anomaly-config`).then(r => r.data);
+
+export const setAnomalyConfig = (accountId: string, cfg: { threshold_pct: number; lookback_days: number }): Promise<AnomalyConfig> =>
+  http.put(`/costs/accounts/${accountId}/anomaly-config`, cfg).then(r => r.data);
+
+export const getOrgAggregate = (orgId: string): Promise<OrgCostAggregate> =>
+  http.get(`/costs/orgs/${orgId}/aggregate`).then(r => r.data);
+
+export const getTTLViolations = (accountId: string): Promise<TTLViolation[]> =>
+  http.get(`/costs/accounts/${accountId}/ttl-violations`).then(r => r.data);

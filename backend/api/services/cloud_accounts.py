@@ -191,10 +191,17 @@ class CloudAccountService:
         logger.info("[cloud_accounts] deleted personal account %s for user %s", account_id, user_id)
 
     def set_budget(
-        self, user_id: uuid.UUID, account_id: uuid.UUID, budget_usd: float | None
+        self,
+        user_id: uuid.UUID,
+        account_id: uuid.UUID,
+        budget_usd: float | None,
+        daily_budget_usd: float | None = ...,
+        alert_threshold_pct: float | None = ...,
     ) -> CloudAccount:
         record = self.get_personal_account(user_id, account_id)
-        record.monthly_budget_usd = budget_usd
+        if budget_usd is not ...: record.monthly_budget_usd = budget_usd
+        if daily_budget_usd is not ...: record.daily_budget_usd = daily_budget_usd
+        if alert_threshold_pct is not ...: record.alert_threshold_pct = alert_threshold_pct
         self.db.commit()
         return record
 
@@ -204,10 +211,14 @@ class CloudAccountService:
         org_id: uuid.UUID,
         account_id: uuid.UUID,
         budget_usd: float | None,
+        daily_budget_usd: float | None = ...,
+        alert_threshold_pct: float | None = ...,
     ) -> CloudAccount:
         self._require_admin(actor_id, org_id)
         record = self.get_account(actor_id, org_id, account_id)
-        record.monthly_budget_usd = budget_usd
+        if budget_usd is not ...: record.monthly_budget_usd = budget_usd
+        if daily_budget_usd is not ...: record.daily_budget_usd = daily_budget_usd
+        if alert_threshold_pct is not ...: record.alert_threshold_pct = alert_threshold_pct
         self.db.commit()
         return record
 
