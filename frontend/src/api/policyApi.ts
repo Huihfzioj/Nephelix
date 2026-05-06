@@ -1,11 +1,59 @@
-/**
- * Policy API client
- * Base: http://localhost:8000  (FastAPI backend)
- * All endpoints: /api/v1/policies/...
- */
+import axios from 'axios';
 
-const BASE = import.meta.env.VITE_API_URL ?? 'http://localhost:8000';
-const DEFAULT_ORG = 'org_demo';
+const BASE = import.meta.env.VITE_API_URL || 'http://localhost:8000/api/v1';
+
+const http = axios.create({ baseURL: BASE });
+http.interceptors.request.use((cfg) => {
+  const token = sessionStorage.getItem('nephelix_auth_token');
+  if (token) cfg.headers['Authorization'] = `Bearer ${token}`;
+  return cfg;
+});
+
+// ── JWT helpers ───────────────────────────────────────────────────────────────
+
+function parseJwtPayload(token: string): Record<string, unknown> {
+  try {
+    const b64 = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    return JSON.parse(atob(b64));
+  } catch {
+    return {};
+  }
+}
+
+/** Extract user_id and org_id from the stored JWT + session. */
+export function getAuthIds(): { userId: string | null; orgId: string | null } {
+  const token    = sessionStorage.getItem('nephelix_auth_token');
+  const storedOrgId = sessionStorage.getItem('nephelix_org_id');
+  if (!token) return { userId: null, orgId: storedOrgId };
+  const p      = parseJwtPayload(token);
+  const userId = (p.sub as string) || null;
+  const orgIds = p.org_ids as string[] | undefined;
+  return {
+    userId,
+    orgId: storedOrgId || orgIds?.[0] || null,
+  };
+}
+
+/** Return true if the stored auth user has the admin role. */
+export function isAdmin(): boolean {
+  try {
+    const raw = sessionStorage.getItem('nephelix_auth_user');
+    if (!raw) return false;
+    return JSON.parse(raw)?.role === 'admin';
+  } catch {
+    return false;
+  }
+}
+
+/** Return the current user's email from sessionStorage. */
+export function getCurrentUserEmail(): string {
+  try {
+    const raw = sessionStorage.getItem('nephelix_auth_user');
+    return raw ? (JSON.parse(raw)?.email ?? '') : '';
+  } catch {
+    return '';
+  }
+}
 
 // ── Types mirroring the backend schemas ──────────────────────────────────────
 
@@ -30,7 +78,9 @@ export interface PolicyCreate {
   provider: 'aws' | 'azure' | 'gcp';
   rego_code: string;
   org_id: string;
+  created_by?: string;
   tags?: string;
+  is_admin?: boolean;
 }
 
 export interface PolicyResponse {
@@ -39,6 +89,8 @@ export interface PolicyResponse {
   description: string;
   provider: string;
   blob_path: string;
+  scope: string;
+  adoption_status: string;
   enabled: boolean;
   version: number;
   created_by: string;
@@ -58,78 +110,146 @@ export interface PolicyValidationResult {
   warnings: string[];
 }
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-async function request<T>(path: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(`${BASE}${path}`, {
-    headers: { 'Content-Type': 'application/json', ...options?.headers },
-    ...options,
-  });
-  if (!res.ok) {
-    const text = await res.text().catch(() => res.statusText);
-    throw new Error(`API ${res.status}: ${text}`);
-  }
-  return res.json() as Promise<T>;
+export interface PolicyAdoptionRequestResponse {
+  id: string;
+  policy_id: string;
+  policy_name: string;
+  requester_id: string;
+  requester_email: string;
+  org_id: string;
+  status: 'pending' | 'approved' | 'rejected';
+  admin_note?: string;
+  created_at: string;
+  reviewed_at?: string;
+  reviewed_by?: string;
+  member_acknowledged: boolean;
 }
+
+// ── Adoption API ──────────────────────────────────────────────────────────────
+
+export async function requestAdoption(
+  policyId: string,
+): Promise<PolicyAdoptionRequestResponse> {
+  const { userId, orgId } = getAuthIds();
+  const email = getCurrentUserEmail();
+  const { data } = await http.post<PolicyAdoptionRequestResponse>(
+    `/policies/${policyId}/request-adoption`,
+    {
+      requester_id:    userId ?? '',
+      requester_email: email,
+      org_id:          orgId ?? 'org_demo',
+    },
+  );
+  return data;
+}
+
+export async function listAdoptionRequests(
+  orgId?: string,
+): Promise<PolicyAdoptionRequestResponse[]> {
+  const { orgId: authOrgId } = getAuthIds();
+  const { data } = await http.get<PolicyAdoptionRequestResponse[]>(
+    '/policies/adoption-requests',
+    { params: { org_id: orgId ?? authOrgId ?? 'org_demo' } },
+  );
+  return data;
+}
+
+export async function reviewAdoptionRequest(
+  requestId: string,
+  approved: boolean,
+  adminNote?: string,
+): Promise<PolicyAdoptionRequestResponse> {
+  const { userId } = getAuthIds();
+  const email = getCurrentUserEmail();
+  const { data } = await http.post<PolicyAdoptionRequestResponse>(
+    `/policies/adoption-requests/${requestId}/review`,
+    {
+      approved,
+      admin_note:    adminNote ?? null,
+      reviewer_id:   userId ?? '',
+      reviewer_email: email,
+    },
+  );
+  return data;
+}
+
+export async function acknowledgeRejection(
+  policyId: string,
+  keep: boolean,
+): Promise<void> {
+  const { userId } = getAuthIds();
+  await http.post(
+    `/policies/${policyId}/acknowledge-rejection`,
+    null,
+    { params: { keep, requester_id: userId ?? '' } },
+  );
+}
+
+
 
 // ── Policy API ────────────────────────────────────────────────────────────────
 
-/**
- * Generate a Rego policy using the LLM backend.
- */
 export async function generatePolicy(
   req: Omit<PolicyGenerateRequest, 'org_id'> & { org_id?: string }
 ): Promise<PolicyGenerateResponse> {
-  return request<PolicyGenerateResponse>('/api/v1/policies/generate', {
-    method: 'POST',
-    body: JSON.stringify({ org_id: DEFAULT_ORG, ...req }),
+  const { orgId } = getAuthIds();
+  const { data } = await http.post<PolicyGenerateResponse>('/policies/generate', {
+    org_id: orgId ?? 'org_demo',
+    ...req,
   });
+  return data;
 }
 
-/**
- * Validate Rego code syntax via the backend.
- * The backend expects `rego_code` as a query parameter.
- */
-export async function validatePolicy(
-  regoCode: string
-): Promise<PolicyValidationResult> {
-  const params = new URLSearchParams({ rego_code: regoCode });
-  return request<PolicyValidationResult>(`/api/v1/policies/validate?${params}`, {
-    method: 'POST',
-  });
+export async function validatePolicy(regoCode: string): Promise<PolicyValidationResult> {
+  const { data } = await http.post<PolicyValidationResult>(
+    '/policies/validate',
+    null,
+    { params: { rego_code: regoCode } }
+  );
+  return data;
 }
 
-/**
- * Persist a reviewed / generated policy to the backend.
- */
 export async function createPolicy(
-  data: Omit<PolicyCreate, 'org_id'> & { org_id?: string }
+  payload: Omit<PolicyCreate, 'org_id' | 'created_by'> & { org_id?: string; created_by?: string }
 ): Promise<PolicyResponse> {
-  return request<PolicyResponse>('/api/v1/policies/', {
-    method: 'POST',
-    body: JSON.stringify({ org_id: DEFAULT_ORG, ...data }),
+  const { orgId, userId } = getAuthIds();
+  const { data } = await http.post<PolicyResponse>('/policies/', {
+    org_id: orgId ?? 'org_demo',
+    created_by: userId ?? undefined,
+    ...payload,
   });
+  return data;
 }
 
 /**
- * List all policies for the default org.
+ * List org-wide policies visible to the current user.
+ * Pass created_by to narrow results to one user's personal policies.
  */
-export async function listPolicies(orgId = DEFAULT_ORG): Promise<PolicyResponse[]> {
-  const data = await request<{ total: number; policies: PolicyResponse[] }>(
-    `/api/v1/policies/?org_id=${encodeURIComponent(orgId)}&enabled_only=false`
+export async function listPolicies(opts?: {
+  orgId?: string;
+  createdBy?: string;
+}): Promise<PolicyResponse[]> {
+  const { orgId: authOrgId } = getAuthIds();
+  const orgId = opts?.orgId ?? authOrgId ?? 'org_demo';
+  const params: Record<string, unknown> = { org_id: orgId, enabled_only: false };
+  if (opts?.createdBy) params.created_by = opts.createdBy;
+  const { data } = await http.get<{ total: number; policies: PolicyResponse[] }>(
+    '/policies/',
+    { params }
   );
   return data.policies;
 }
 
-/**
- * Toggle a policy's enabled state.
- */
-export async function togglePolicy(
-  policyId: string,
-  enabled: boolean
-): Promise<PolicyResponse> {
-  return request<PolicyResponse>(`/api/v1/policies/${policyId}`, {
-    method: 'PUT',
-    body: JSON.stringify({ enabled }),
-  });
+export async function getPolicy(policyId: string): Promise<PolicyDetailResponse> {
+  const { data } = await http.get<PolicyDetailResponse>(`/policies/${policyId}`);
+  return data;
+}
+
+export async function togglePolicy(policyId: string, enabled: boolean): Promise<PolicyResponse> {
+  const { data } = await http.put<PolicyResponse>(`/policies/${policyId}`, { enabled });
+  return data;
+}
+
+export async function deletePolicy(policyId: string): Promise<void> {
+  await http.delete(`/policies/${policyId}`);
 }

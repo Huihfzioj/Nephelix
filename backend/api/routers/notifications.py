@@ -106,6 +106,71 @@ def list_notifications(
     except Exception:
         pass
 
+    # ── 4. Policy adoption notifications ─────────────────────────────────────
+    try:
+        from backend.api.db.models import PolicyAdoptionRequest as AdoptionReq
+        from backend.api.models.user import OrgMembership, OrgRole
+
+        # Admin view: pending adoption requests in orgs where this user is admin
+        admin_org_ids = [
+            str(m.org_id)
+            for m in db.query(OrgMembership).filter(
+                OrgMembership.user_id == user_id,
+                OrgMembership.role == OrgRole.ADMIN,
+            ).all()
+        ]
+        if admin_org_ids:
+            pending_adoptions = (
+                db.query(AdoptionReq)
+                .filter(
+                    AdoptionReq.org_id.in_(admin_org_ids),
+                    AdoptionReq.status == "pending",
+                )
+                .order_by(AdoptionReq.created_at.desc())
+                .limit(10)
+                .all()
+            )
+            for ar in pending_adoptions:
+                notifications.append({
+                    "id":        f"adoption-pending-{ar.id}",
+                    "type":      "adoption_request_pending",
+                    "title":     "Policy adoption requested",
+                    "message":   f"{ar.requester_email} wants to adopt \"{ar.policy_name}\" org-wide",
+                    "severity":  "info",
+                    "fired_at":  ar.created_at.isoformat(),
+                    "meta":      {"request_id": ar.id, "policy_id": ar.policy_id},
+                })
+
+        # Member view: recently reviewed requests that the member hasn't acknowledged
+        reviewed = (
+            db.query(AdoptionReq)
+            .filter(
+                AdoptionReq.requester_id == str(user_id),
+                AdoptionReq.status.in_(["approved", "rejected"]),
+                AdoptionReq.reviewed_at >= cutoff,
+                AdoptionReq.member_acknowledged == False,
+            )
+            .order_by(AdoptionReq.reviewed_at.desc())
+            .limit(10)
+            .all()
+        )
+        for ar in reviewed:
+            notifications.append({
+                "id":       f"adoption-reviewed-{ar.id}",
+                "type":     f"adoption_request_{ar.status}",
+                "title":    f"Adoption request {ar.status}",
+                "message":  ar.admin_note or (
+                    "Your policy adoption was approved"
+                    if ar.status == "approved"
+                    else "Your policy adoption was rejected"
+                ),
+                "severity": "info" if ar.status == "approved" else "warning",
+                "fired_at": ar.reviewed_at.isoformat(),
+                "meta":     {"request_id": ar.id, "policy_id": ar.policy_id},
+            })
+    except Exception:
+        pass
+
     # Sort all by fired_at desc
     notifications.sort(key=lambda n: n["fired_at"], reverse=True)
     return notifications[:30]

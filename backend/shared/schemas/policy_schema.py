@@ -6,7 +6,6 @@ from typing import Optional, List
 
 
 class PolicyBase(BaseModel):
-    """Base schema with common policy fields."""
     name: str = Field(..., min_length=1, max_length=255)
     description: str = Field(..., min_length=10)
     provider: str = Field(..., pattern="^(aws|azure|gcp)$")
@@ -14,13 +13,14 @@ class PolicyBase(BaseModel):
 
 
 class PolicyCreate(PolicyBase):
-    """Schema for creating a new policy."""
-    rego_code: str = Field(..., min_length=1, description="Rego policy code")
-    org_id: str = Field(..., description="Organization ID")
+    rego_code: str = Field(..., min_length=1)
+    org_id: str
+    created_by: Optional[str] = None
+    # True when an org-admin creates the policy and wants it immediately org-adopted
+    is_admin: bool = False
 
 
 class PolicyUpdate(BaseModel):
-    """Schema for updating a policy."""
     name: Optional[str] = Field(None, min_length=1, max_length=255)
     description: Optional[str] = Field(None, min_length=10)
     rego_code: Optional[str] = Field(None, min_length=1)
@@ -29,20 +29,20 @@ class PolicyUpdate(BaseModel):
 
 
 class PolicyGenerateRequest(BaseModel):
-    """Schema for generating a policy with LLM."""
-    description: str = Field(..., min_length=20, description="Detailed policy description")
+    description: str = Field(..., min_length=20)
     provider: str = Field(..., pattern="^(aws|azure|gcp)$")
-    org_id: str = Field(..., description="Organization ID")
-    name: Optional[str] = Field(None, description="Optional policy name")
+    org_id: str
+    name: Optional[str] = None
 
 
 class PolicyResponse(PolicyBase):
-    """Schema for returning policy info (without code)."""
     id: str
     blob_path: str
     blob_version: Optional[str] = None
     enabled: bool
     version: int
+    scope: str
+    adoption_status: str
     created_by: str
     created_at: datetime
     updated_at: datetime
@@ -53,24 +53,52 @@ class PolicyResponse(PolicyBase):
 
 
 class PolicyDetailResponse(PolicyResponse):
-    """Extended response with Rego code included."""
     rego_code: str
 
 
 class PolicyListResponse(BaseModel):
-    """Schema for listing policies."""
     total: int
     policies: List[PolicyResponse]
 
 
-class PolicyApprovalRequest(BaseModel):
-    """Schema for approving/rejecting a generated policy."""
-    approved: bool
-    feedback: Optional[str] = None
+class PolicyValidateRequest(BaseModel):
+    rego_code: str = Field(..., min_length=1)
 
 
 class PolicyValidationResult(BaseModel):
-    """Schema for policy validation results."""
     valid: bool
     errors: List[str] = []
     warnings: List[str] = []
+
+
+# ── Adoption schemas ──────────────────────────────────────────────────────────
+
+class PolicyAdoptionRequestCreate(BaseModel):
+    requester_id: str
+    requester_email: str
+    org_id: str
+
+
+class PolicyAdoptionReviewRequest(BaseModel):
+    approved: bool
+    admin_note: Optional[str] = None
+    reviewer_id: str
+    reviewer_email: str
+
+
+class PolicyAdoptionRequestResponse(BaseModel):
+    id: str
+    policy_id: str
+    policy_name: str
+    requester_id: str
+    requester_email: str
+    org_id: str
+    status: str
+    admin_note: Optional[str] = None
+    created_at: datetime
+    reviewed_at: Optional[datetime] = None
+    reviewed_by: Optional[str] = None
+    member_acknowledged: bool
+
+    class Config:
+        from_attributes = True

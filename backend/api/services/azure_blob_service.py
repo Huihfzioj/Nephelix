@@ -127,19 +127,13 @@ class AzureBlobService:
             logger.error(f"[Azure] Failed to delete policy {blob_path}: {e}")
             raise
 
-    def get_download_url(self, blob_path: str, expiry_hours: int = 24) -> str:
+    def get_download_url(self, blob_path: str, expiry_hours: int = 24) -> Optional[str]:
         """
-        Generate a temporary download URL for a policy file.
-        
-        Args:
-            blob_path: Path to blob
-            expiry_hours: URL validity in hours
-            
-        Returns:
-            Temporary SAS URL for downloading the blob
+        Generate a temporary SAS download URL for a policy file.
+        Returns None if blob storage is not configured.
         """
         if not self.client:
-            raise RuntimeError("Azure Blob Storage not configured")
+            return None
 
         try:
             account_name = self.client.account_name

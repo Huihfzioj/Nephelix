@@ -15,6 +15,7 @@ export interface Notification {
   message: string;
   severity: 'info' | 'warning' | 'error';
   fired_at: string;
+  meta?: { request_id?: string; policy_id?: string };
 }
 
 export const listNotifications = (): Promise<Notification[]> =>

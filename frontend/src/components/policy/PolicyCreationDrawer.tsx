@@ -49,7 +49,6 @@ interface Props {
 // ── Component ────────────────────────────────────────────────────────────────
 const PolicyCreationDrawer: React.FC<Props> = ({ open, onClose, onSave }) => {
   const [mode, setMode]                       = useState<GenMode>(null);
-  const [showTemplates, setShowTemplates]     = useState(false);
   const [policyType, setPolicyType]           = useState<PolicyTypeKey>('compliance');
   const [policyName, setPolicyName]           = useState('');
   const [description, setDescription]         = useState('');
@@ -114,12 +113,6 @@ const PolicyCreationDrawer: React.FC<Props> = ({ open, onClose, onSave }) => {
             <p className="text-xs text-gray-400 mt-0.5">Generate or write a new security policy</p>
           </div>
           <div className="flex items-center gap-2">
-            <button
-              onClick={() => setShowTemplates(s => !s)}
-              className="text-xs font-medium px-3 py-1.5 rounded-lg border border-gray-200 text-gray-500 hover:bg-gray-50 transition-colors"
-            >
-              {showTemplates ? 'Hide Templates' : 'View Templates'}
-            </button>
             <button onClick={handleClose} className="p-2 rounded-lg hover:bg-gray-100 transition-colors">
               <X className="w-4 h-4 text-gray-500" />
             </button>
@@ -128,22 +121,6 @@ const PolicyCreationDrawer: React.FC<Props> = ({ open, onClose, onSave }) => {
 
         {/* Scrollable body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
-
-          {/* Templates grid */}
-          {showTemplates && (
-            <div className="grid grid-cols-2 gap-3">
-              {TEMPLATES.map(t => (
-                <button
-                  key={t.id}
-                  onClick={() => { setCode(t.code); setCustomCode(t.code); setShowTemplates(false); if (!mode) setMode('custom'); }}
-                  className="text-left p-3 rounded-xl border border-gray-200 hover:border-primary-300 hover:bg-primary-50/40 transition-all"
-                >
-                  <p className="text-sm font-semibold text-gray-900">{t.name}</p>
-                  <span className="text-xs text-gray-400 capitalize">{t.category}</span>
-                </button>
-              ))}
-            </div>
-          )}
 
           {/* Mode selection */}
           {!mode && (

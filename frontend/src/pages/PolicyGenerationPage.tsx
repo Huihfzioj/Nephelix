@@ -1,19 +1,33 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Loader2, FileCode, Plus, X, Check, AlertCircle, Send } from 'lucide-react';
+import { Loader2, FileCode, Plus, X, Check, AlertCircle, Send, Building2 } from 'lucide-react';
 import { CodeBlock } from '../components/shared/CodeBlock';
+import {
+  generatePolicy,
+  validatePolicy as apiValidatePolicy,
+  createPolicy,
+  requestAdoption,
+  isAdmin,
+} from '../api/policyApi';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
 type PolicyType = 'iam' | 'resource_tags' | 'encryption' | 'network' | 'compliance' | 'custom';
+type Provider   = 'aws' | 'azure' | 'gcp';
 
 const POLICY_TYPES: { value: PolicyType; label: string }[] = [
-  { value: 'iam',          label: 'IAM Policies'      },
-  { value: 'resource_tags',label: 'Resource Tags'     },
-  { value: 'encryption',   label: 'Encryption Policy' },
-  { value: 'network',      label: 'Network Policy'    },
-  { value: 'compliance',   label: 'Compliance Policy' },
-  { value: 'custom',       label: 'Custom Policy'     },
+  { value: 'iam',           label: 'IAM Policies'      },
+  { value: 'resource_tags', label: 'Resource Tags'     },
+  { value: 'encryption',    label: 'Encryption Policy' },
+  { value: 'network',       label: 'Network Policy'    },
+  { value: 'compliance',    label: 'Compliance Policy' },
+  { value: 'custom',        label: 'Custom Policy'     },
+];
+
+const PROVIDERS: { value: Provider; label: string }[] = [
+  { value: 'aws',   label: 'AWS'   },
+  { value: 'azure', label: 'Azure' },
+  { value: 'gcp',   label: 'GCP'   },
 ];
 
 const TEMPLATES = [
@@ -72,36 +86,10 @@ deny if {
   },
 ];
 
+// ── Shared styles ─────────────────────────────────────────────────────────────
 
-const MOCK_GENERATED = `package generated_policy
-
-import future.keywords.if
-import future.keywords.contains
-
-default allow := false
-
-# Allow only EU region deployments
-allow if {
-  input.region == "eu-west-1"
-  input.encryption_enabled == true
-  input.tags["CostCenter"]
-}
-
-# Deny public access
-deny contains msg if {
-  input.public_access == true
-  msg := "Public access is not allowed"
-}
-
-# Require MFA for sensitive actions
-require_mfa if {
-  input.action in {"s3:DeleteObject", "iam:DeleteRole"}
-}`;
-
-// ── Shared styles (mirror demo's nephele-* classes) ───────────────────────────
-
-const card  = 'bg-white rounded-xl border border-gray-200 shadow-sm p-6';
-const inp   = 'w-full px-3 py-2 text-sm border border-gray-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-primary-400 focus:border-transparent placeholder-gray-400';
+const card      = 'bg-white rounded-xl border border-gray-200 shadow-sm p-6';
+const inp       = 'w-full px-3 py-2 text-sm border border-gray-200 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-primary-400 focus:border-transparent placeholder-gray-400';
 const btnPrimary = 'inline-flex items-center justify-center gap-2 px-6 py-3 rounded-full text-sm font-semibold text-white bg-gradient-to-r from-primary-600 to-primary-500 shadow-md hover:brightness-110 active:scale-95 transition-all disabled:opacity-50';
 
 // ── Page ─────────────────────────────────────────────────────────────────────
@@ -109,51 +97,135 @@ const btnPrimary = 'inline-flex items-center justify-center gap-2 px-6 py-3 roun
 const PolicyGenerationPage: React.FC = () => {
   const navigate = useNavigate();
 
-  // Config state (mirrors demo's useAppStore policyConfig)
   const [policyType,    setPolicyType]    = useState<PolicyType>('iam');
+  const [provider,      setProvider]      = useState<Provider>('aws');
   const [policyName,    setPolicyName]    = useState('');
   const [description,   setDescription]  = useState('');
   const [principalType, setPrincipalType] = useState<'user' | 'role' | 'service'>('user');
   const [effect,        setEffect]        = useState<'allow' | 'deny'>('allow');
   const [conditions,    setConditions]    = useState<{ key: string; value: string }[]>([]);
 
-  // Flow state
-  const [code,                setCode]                = useState(MOCK_GENERATED);
-  const [isGenerating,        setIsGenerating]        = useState(false);
-  const [showTemplates,       setShowTemplates]       = useState(false);
-  const [generatedMode,       setGeneratedMode]       = useState<'llm' | 'custom' | null>(null);
-  const [customCode,          setCustomCode]          = useState('');
-  const [isValidating,        setIsValidating]        = useState(false);
-  const [validationResult,    setValidationResult]    = useState<{ valid: boolean; message: string } | null>(null);
-  const [enabledForUser,      setEnabledForUser]      = useState(false);
-  const [requestedOrg,        setRequestedOrg]        = useState(false);
-  const [orgStatus,           setOrgStatus]           = useState<'pending' | 'approved' | 'rejected' | null>(null);
+  const [code,             setCode]             = useState('');
+  const [isGenerating,     setIsGenerating]     = useState(false);
+  const [generateError,    setGenerateError]    = useState<string | null>(null);
+  const [generatedMode,    setGeneratedMode]    = useState<'llm' | 'custom' | null>(null);
+  const [customCode,       setCustomCode]       = useState('');
+  const [isValidating,     setIsValidating]     = useState(false);
+  const [validationResult, setValidationResult] = useState<{ valid: boolean; message: string; warnings?: string[] } | null>(null);
+  const [isSaving,         setIsSaving]         = useState(false);
+  const [saveError,        setSaveError]        = useState<string | null>(null);
+  const [savedPolicyId,    setSavedPolicyId]    = useState<string | null>(null);
+  const [adoptionStatus,   setAdoptionStatus]   = useState<'idle' | 'requesting' | 'done'>('idle');
+  const [adoptionError,    setAdoptionError]    = useState<string | null>(null);
 
-  const handleGenerate = () => {
+  const userIsAdmin = isAdmin();
+
+  const activeCode = generatedMode === 'custom' ? customCode : code;
+
+  const handleGenerate = async () => {
+    if (!description.trim() || description.trim().length < 20) {
+      setGenerateError('Description must be at least 20 characters to generate a policy.');
+      return;
+    }
     setIsGenerating(true);
-    setTimeout(() => { setCode(MOCK_GENERATED); setIsGenerating(false); }, 1500);
+    setGenerateError(null);
+    try {
+      const result = await generatePolicy({
+        description: description.trim(),
+        provider,
+        name: policyName.trim() || undefined,
+      });
+      setCode(result.rego_code);
+    } catch (err) {
+      setGenerateError(err instanceof Error ? err.message : 'Policy generation failed');
+    } finally {
+      setIsGenerating(false);
+    }
   };
 
-  const handleGenerateWithLLM = () => { setGeneratedMode('llm'); handleGenerate(); };
+  const handleGenerateWithLLM = () => { setGeneratedMode('llm'); };
   const handleCustomPolicy    = () => { setGeneratedMode('custom'); };
 
-  const validatePolicy = () => {
+  const handleValidate = async () => {
+    const codeToValidate = generatedMode === 'custom' ? customCode : code;
+    if (!codeToValidate.trim()) return;
     setIsValidating(true);
-    setTimeout(() => {
-      setValidationResult({ valid: true, message: 'Policy validation passed. All syntax and security checks completed successfully.' });
+    try {
+      const result = await apiValidatePolicy(codeToValidate);
+      const errorMsg  = result.errors.join('; ');
+      const warnMsg   = result.warnings.join('; ');
+      setValidationResult({
+        valid: result.valid,
+        message: result.valid
+          ? (result.warnings.length
+              ? `Policy is valid with warnings: ${warnMsg}`
+              : 'Policy validation passed. All syntax and security checks completed successfully.')
+          : `Validation failed: ${errorMsg}`,
+        warnings: result.warnings,
+      });
+    } catch (err) {
+      setValidationResult({
+        valid: false,
+        message: err instanceof Error ? err.message : 'Validation request failed',
+      });
+    } finally {
       setIsValidating(false);
-    }, 1500);
+    }
   };
 
-  const requestOrganisationalAdoption = () => {
-    setRequestedOrg(true);
-    setOrgStatus('pending');
-    setTimeout(() => setOrgStatus(Math.random() > 0.3 ? 'approved' : 'rejected'), 3000);
+  const handleSave = async (adoptForOrg = false): Promise<string | null> => {
+    const codeToSave = generatedMode === 'custom' ? customCode : code;
+    if (!codeToSave.trim()) return null;
+    setIsSaving(true);
+    setSaveError(null);
+    try {
+      const saved = await createPolicy({
+        name:        policyName.trim() || `policy-${Date.now()}`,
+        description: description.trim() || 'No description provided',
+        provider,
+        rego_code:   codeToSave,
+        tags:        `type:${policyType},profile:ALL`,
+        is_admin:    adoptForOrg && userIsAdmin,
+      });
+      setSavedPolicyId(saved.id);
+      return saved.id;
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'Failed to save policy');
+      return null;
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleSavePersonal = async () => {
+    const id = await handleSave(false);
+    if (id) navigate('/policies');
+  };
+
+  const handleSaveAndAdoptOrg = async () => {
+    const id = await handleSave(true);
+    if (id) navigate('/policies');
+  };
+
+  const handleSaveAndRequestAdoption = async () => {
+    setAdoptionStatus('requesting');
+    setAdoptionError(null);
+    const id = savedPolicyId ?? await handleSave(false);
+    if (!id) { setAdoptionStatus('idle'); return; }
+    try {
+      await requestAdoption(id);
+      setAdoptionStatus('done');
+    } catch (err) {
+      setAdoptionError(err instanceof Error ? err.message : 'Request failed');
+      setAdoptionStatus('idle');
+    }
   };
 
   const resetFlow = () => {
-    setGeneratedMode(null); setCustomCode(''); setValidationResult(null);
-    setEnabledForUser(false); setRequestedOrg(false); setOrgStatus(null);
+    setGeneratedMode(null); setCustomCode(''); setCode('');
+    setValidationResult(null); setSavedPolicyId(null);
+    setAdoptionStatus('idle'); setAdoptionError(null);
+    setGenerateError(null); setSaveError(null);
   };
 
   return (
@@ -167,12 +239,6 @@ const PolicyGenerationPage: React.FC = () => {
         </div>
         <div className="flex items-center gap-3">
           <button
-            onClick={() => setShowTemplates(s => !s)}
-            className="border border-gray-300 text-gray-600 px-4 py-2 rounded-lg text-sm font-medium hover:bg-gray-50 transition-colors"
-          >
-            {showTemplates ? 'Hide Templates' : 'View Templates'}
-          </button>
-          <button
             onClick={() => navigate('/policies')}
             className="border border-gray-300 text-gray-600 px-4 py-2 rounded-lg text-sm font-medium hover:bg-gray-50 transition-colors"
           >
@@ -180,25 +246,6 @@ const PolicyGenerationPage: React.FC = () => {
           </button>
         </div>
       </div>
-
-      {/* ── Templates ──────────────────────────────────────────────────── */}
-      {showTemplates && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {TEMPLATES.map(t => (
-            <div
-              key={t.id}
-              className={`${card} cursor-pointer hover:shadow-md transition-shadow`}
-              onClick={() => { setCode(t.code); setShowTemplates(false); }}
-            >
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-sm font-semibold text-gray-900">{t.name}</span>
-                <span className="text-xs px-2 py-0.5 rounded-full bg-primary-100 text-primary-700 capitalize font-medium">{t.category}</span>
-              </div>
-              <p className="text-xs text-gray-500">{t.description}</p>
-            </div>
-          ))}
-        </div>
-      )}
 
       {/* ── Mode selection ─────────────────────────────────────────────── */}
       {!generatedMode && (
@@ -248,7 +295,7 @@ const PolicyGenerationPage: React.FC = () => {
                 {generatedMode === 'llm' ? 'Policy Configuration' : 'Custom Policy Editor'}
               </h2>
               <button
-                onClick={() => { setGeneratedMode(null); setCustomCode(''); setValidationResult(null); }}
+                onClick={() => { setGeneratedMode(null); setCustomCode(''); setValidationResult(null); setCode(''); setGenerateError(null); }}
                 className="text-xs text-gray-400 hover:text-gray-700"
               >
                 Change mode
@@ -259,15 +306,37 @@ const PolicyGenerationPage: React.FC = () => {
             {generatedMode === 'llm' && (
               <div className="space-y-4">
 
+                {/* Provider */}
+                <div>
+                  <label className="text-xs font-semibold text-gray-900 uppercase tracking-wider block mb-1.5">Cloud Provider</label>
+                  <div className="flex gap-2">
+                    {PROVIDERS.map((p) => (
+                      <button
+                        key={p.value}
+                        onClick={() => setProvider(p.value)}
+                        className={`flex-1 p-2.5 rounded-lg text-xs font-medium border transition-colors
+                          ${provider === p.value
+                            ? 'border-primary-400 bg-primary-50 text-primary-700'
+                            : 'border-gray-200 text-gray-500 hover:border-gray-400'}`}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
                 {/* Policy type */}
                 <div>
                   <label className="text-xs font-semibold text-gray-900 uppercase tracking-wider block mb-1.5">Policy Type</label>
                   <div className="grid grid-cols-2 gap-2">
-                    {POLICY_TYPES.map(pt => (
+                    {POLICY_TYPES.map((pt) => (
                       <button
                         key={pt.value}
                         onClick={() => setPolicyType(pt.value)}
-                        className={`p-2.5 rounded-lg text-xs font-medium border transition-colors ${policyType === pt.value ? 'border-primary-400 bg-primary-50 text-primary-700' : 'border-gray-200 text-gray-500 hover:border-gray-400'}`}
+                        className={`p-2.5 rounded-lg text-xs font-medium border transition-colors
+                          ${policyType === pt.value
+                            ? 'border-primary-400 bg-primary-50 text-primary-700'
+                            : 'border-gray-200 text-gray-500 hover:border-gray-400'}`}
                       >
                         {pt.label}
                       </button>
@@ -278,13 +347,28 @@ const PolicyGenerationPage: React.FC = () => {
                 {/* Name */}
                 <div>
                   <label className="text-xs font-semibold text-gray-900 uppercase tracking-wider block mb-1.5">Policy Name</label>
-                  <input className={inp} value={policyName} onChange={e => setPolicyName(e.target.value)} placeholder="e.g., S3ReadOnlyAccess" />
+                  <input
+                    className={inp}
+                    value={policyName}
+                    onChange={(e) => setPolicyName(e.target.value)}
+                    placeholder="e.g., S3ReadOnlyAccess"
+                  />
                 </div>
 
                 {/* Description */}
                 <div>
-                  <label className="text-xs font-semibold text-gray-900 uppercase tracking-wider block mb-1.5">Description</label>
-                  <textarea className={`${inp} h-20 resize-none`} value={description} onChange={e => setDescription(e.target.value)} placeholder="Describe the purpose of this policy..." />
+                  <label className="text-xs font-semibold text-gray-900 uppercase tracking-wider block mb-1.5">
+                    Description <span className="text-gray-400 font-normal normal-case">(min 20 chars)</span>
+                  </label>
+                  <textarea
+                    className={`${inp} h-20 resize-none`}
+                    value={description}
+                    onChange={(e) => setDescription(e.target.value)}
+                    placeholder="Describe the purpose and requirements of this policy..."
+                  />
+                  {description.length > 0 && description.length < 20 && (
+                    <p className="text-xs text-warning-600 mt-1">{20 - description.length} more characters needed</p>
+                  )}
                 </div>
 
                 {/* IAM-specific fields */}
@@ -292,7 +376,7 @@ const PolicyGenerationPage: React.FC = () => {
                   <>
                     <div>
                       <label className="text-xs font-semibold text-gray-900 uppercase tracking-wider block mb-1.5">Principal Type</label>
-                      <select className={inp} value={principalType} onChange={e => setPrincipalType(e.target.value as typeof principalType)}>
+                      <select className={inp} value={principalType} onChange={(e) => setPrincipalType(e.target.value as typeof principalType)}>
                         <option value="user">User</option>
                         <option value="role">Role</option>
                         <option value="service">Service</option>
@@ -302,13 +386,16 @@ const PolicyGenerationPage: React.FC = () => {
                     <div>
                       <label className="text-xs font-semibold text-gray-900 uppercase tracking-wider block mb-1.5">Effect</label>
                       <div className="flex gap-2">
-                        {(['allow', 'deny'] as const).map(e => (
+                        {(['allow', 'deny'] as const).map((e) => (
                           <button
                             key={e}
                             onClick={() => setEffect(e)}
-                            className={`flex-1 p-2.5 rounded-lg text-sm font-medium border transition-colors capitalize ${effect === e
-                              ? e === 'allow' ? 'border-success-400 bg-success-50 text-success-700' : 'border-danger-400 bg-danger-50 text-danger-700'
-                              : 'border-gray-200 text-gray-500 hover:border-gray-400'}`}
+                            className={`flex-1 p-2.5 rounded-lg text-sm font-medium border transition-colors capitalize
+                              ${effect === e
+                                ? e === 'allow'
+                                  ? 'border-success-400 bg-success-50 text-success-700'
+                                  : 'border-danger-400 bg-danger-50 text-danger-700'
+                                : 'border-gray-200 text-gray-500 hover:border-gray-400'}`}
                           >
                             {e}
                           </button>
@@ -319,14 +406,27 @@ const PolicyGenerationPage: React.FC = () => {
                     <div>
                       <div className="flex items-center justify-between mb-1.5">
                         <label className="text-xs font-semibold text-gray-900 uppercase tracking-wider">Conditions</label>
-                        <button onClick={() => setConditions(c => [...c, { key: '', value: '' }])} className="text-primary-600 text-xs flex items-center gap-1 hover:underline">
+                        <button
+                          onClick={() => setConditions((c) => [...c, { key: '', value: '' }])}
+                          className="text-primary-600 text-xs flex items-center gap-1 hover:underline"
+                        >
                           <Plus className="w-3 h-3" /> Add
                         </button>
                       </div>
                       {conditions.map((c, i) => (
                         <div key={i} className="flex gap-2 mb-2">
-                          <input className={`${inp} flex-1`} placeholder="Key"   value={c.key}   onChange={e => { const n = [...conditions]; n[i].key   = e.target.value; setConditions(n); }} />
-                          <input className={`${inp} flex-1`} placeholder="Value" value={c.value} onChange={e => { const n = [...conditions]; n[i].value = e.target.value; setConditions(n); }} />
+                          <input
+                            className={`${inp} flex-1`}
+                            placeholder="Key"
+                            value={c.key}
+                            onChange={(e) => { const n = [...conditions]; n[i].key = e.target.value; setConditions(n); }}
+                          />
+                          <input
+                            className={`${inp} flex-1`}
+                            placeholder="Value"
+                            value={c.value}
+                            onChange={(e) => { const n = [...conditions]; n[i].value = e.target.value; setConditions(n); }}
+                          />
                           <button onClick={() => setConditions(conditions.filter((_, j) => j !== i))} className="p-2 hover:bg-gray-100 rounded-lg">
                             <X className="w-4 h-4 text-gray-400" />
                           </button>
@@ -336,8 +436,17 @@ const PolicyGenerationPage: React.FC = () => {
                   </>
                 )}
 
+                {generateError && (
+                  <div className="flex items-start gap-2 text-xs text-danger-700 bg-danger-50 border border-danger-200 rounded-lg p-3">
+                    <AlertCircle className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />
+                    <span>{generateError}</span>
+                  </div>
+                )}
+
                 <button onClick={handleGenerate} disabled={isGenerating} className={`w-full ${btnPrimary}`}>
-                  {isGenerating ? <><Loader2 className="w-4 h-4 animate-spin" /> Generating…</> : <><FileCode className="w-4 h-4" /> Generate Policy</>}
+                  {isGenerating
+                    ? <><Loader2 className="w-4 h-4 animate-spin" /> Generating…</>
+                    : <><FileCode className="w-4 h-4" /> Generate Policy</>}
                 </button>
               </div>
             )}
@@ -349,15 +458,17 @@ const PolicyGenerationPage: React.FC = () => {
                 <textarea
                   className={`${inp} h-80 font-mono text-sm resize-none`}
                   value={customCode}
-                  onChange={e => setCustomCode(e.target.value)}
-                  placeholder="# Write your Rego policy here...&#10;package my_policy&#10;&#10;import future.keywords.if&#10;&#10;default allow := false"
+                  onChange={(e) => setCustomCode(e.target.value)}
+                  placeholder={'# Write your Rego policy here...\npackage my_policy\n\nimport future.keywords.if\n\ndefault allow := false'}
                 />
                 <button
-                  onClick={() => { setCode(customCode); validatePolicy(); }}
-                  disabled={!customCode.trim()}
+                  onClick={handleValidate}
+                  disabled={!customCode.trim() || isValidating}
                   className={`w-full ${btnPrimary}`}
                 >
-                  {isValidating ? <><Loader2 className="w-4 h-4 animate-spin" /> Validating…</> : 'Validate Policy'}
+                  {isValidating
+                    ? <><Loader2 className="w-4 h-4 animate-spin" /> Validating…</>
+                    : 'Validate Policy'}
                 </button>
               </div>
             )}
@@ -369,13 +480,19 @@ const PolicyGenerationPage: React.FC = () => {
               <div className="flex items-center justify-between">
                 <h2 className="text-lg font-bold text-gray-900">Preview</h2>
                 {generatedMode === 'llm' && code && (
-                  <button onClick={validatePolicy} disabled={isValidating} className="text-xs font-medium px-3 py-1.5 rounded-lg border border-success-300 text-success-700 hover:bg-success-50 transition-colors disabled:opacity-50">
-                    {isValidating ? <span className="flex items-center gap-1"><Loader2 className="w-3 h-3 animate-spin" /> Validating…</span> : 'Validate ✓'}
+                  <button
+                    onClick={handleValidate}
+                    disabled={isValidating}
+                    className="text-xs font-medium px-3 py-1.5 rounded-lg border border-success-300 text-success-700 hover:bg-success-50 transition-colors disabled:opacity-50"
+                  >
+                    {isValidating
+                      ? <span className="flex items-center gap-1"><Loader2 className="w-3 h-3 animate-spin" /> Validating…</span>
+                      : 'Validate ✓'}
                   </button>
                 )}
               </div>
               <CodeBlock
-                code={code || '# Policy will appear here after generation'}
+                code={activeCode || '# Policy will appear here after generation'}
                 language="rego"
                 fileName="policy.rego"
                 maxHeight="420px"
@@ -400,64 +517,94 @@ const PolicyGenerationPage: React.FC = () => {
                 </h3>
                 <p className="text-sm text-gray-700">{validationResult.message}</p>
               </div>
+              {!validationResult.valid && (
+                <button
+                  onClick={() => setValidationResult(null)}
+                  className="text-xs text-gray-500 hover:text-gray-700 underline"
+                >
+                  Edit
+                </button>
+              )}
             </div>
           </div>
 
           {validationResult.valid && (
             <div className={card + ' space-y-4'}>
-              <h3 className="text-lg font-semibold text-gray-900">What would you like to do?</h3>
+              <h3 className="text-lg font-semibold text-gray-900">Save policy</h3>
+
+              {/* Adoption-done banner */}
+              {adoptionStatus === 'done' && (
+                <div className="flex items-center gap-2 p-3 bg-primary-50 border border-primary-200 rounded-lg text-sm text-primary-700">
+                  <Send className="w-4 h-4 flex-shrink-0" />
+                  <span>Adoption request sent — the org admin will be notified.</span>
+                </div>
+              )}
+
+              {/* Error banners */}
+              {(saveError || adoptionError) && (
+                <div className="flex items-center gap-2 text-xs text-danger-700 bg-danger-50 border border-danger-200 rounded-lg p-3">
+                  <AlertCircle className="w-3.5 h-3.5 flex-shrink-0" />
+                  <span>{saveError || adoptionError}</span>
+                </div>
+              )}
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {/* Enable for user */}
+                {/* Save as personal */}
                 <button
-                  onClick={() => setEnabledForUser(true)}
-                  className={`p-4 rounded-lg border-2 transition-all text-left ${enabledForUser ? 'border-success-400 bg-success-50' : 'border-gray-200 hover:border-success-300'}`}
+                  onClick={handleSavePersonal}
+                  disabled={isSaving || adoptionStatus === 'done'}
+                  className="p-4 rounded-lg border-2 border-gray-200 hover:border-success-300 transition-all text-left disabled:opacity-50"
                 >
-                  <div className="flex items-center justify-between mb-2">
-                    <h4 className="font-semibold text-gray-900">Enable for Myself</h4>
-                    {enabledForUser && <Check className="w-4 h-4 text-success-600" />}
+                  <div className="flex items-center gap-2 mb-2">
+                    <Check className="w-4 h-4 text-success-600" />
+                    <h4 className="font-semibold text-gray-900">Save as Personal Policy</h4>
                   </div>
-                  <p className="text-xs text-gray-500">Make this policy always enabled for your account</p>
+                  <p className="text-xs text-gray-500">Keep this policy in your own library — only you can see and use it.</p>
                 </button>
 
-                {/* Request org adoption */}
-                <button
-                  onClick={requestOrganisationalAdoption}
-                  disabled={requestedOrg}
-                  className={`p-4 rounded-lg border-2 transition-all text-left ${requestedOrg ? 'border-primary-300 bg-primary-50' : 'border-gray-200 hover:border-primary-300'}`}
-                >
-                  <div className="flex items-center justify-between mb-2">
-                    <h4 className="font-semibold text-gray-900">Request Organisation Adoption</h4>
-                    {orgStatus && (
-                      <span className={`text-xs font-medium px-2 py-1 rounded-full ${
-                        orgStatus === 'approved' ? 'bg-success-100 text-success-700'
-                        : orgStatus === 'rejected' ? 'bg-danger-100 text-danger-700'
-                        : 'bg-primary-100 text-primary-700'}`}>
-                        {orgStatus === 'pending' ? 'Pending Admin Review' : orgStatus.charAt(0).toUpperCase() + orgStatus.slice(1)}
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-xs text-gray-500">Request your organisation admin to approve this policy for everyone</p>
-                  {orgStatus === 'pending' && (
-                    <p className="mt-2 text-xs text-primary-600 flex items-center gap-1.5">
-                      <Send className="w-3 h-3 animate-pulse" /> Request sent — awaiting admin review
+                {/* Admin: adopt immediately / Member: request adoption */}
+                {userIsAdmin ? (
+                  <button
+                    onClick={handleSaveAndAdoptOrg}
+                    disabled={isSaving || adoptionStatus === 'done'}
+                    className="p-4 rounded-lg border-2 border-primary-200 hover:border-primary-400 bg-primary-50 transition-all text-left disabled:opacity-50"
+                  >
+                    <div className="flex items-center gap-2 mb-2">
+                      <Building2 className="w-4 h-4 text-primary-600" />
+                      <h4 className="font-semibold text-gray-900">Save & Adopt for Org</h4>
+                    </div>
+                    <p className="text-xs text-gray-500">Immediately publish this policy org-wide — all members will see it.</p>
+                  </button>
+                ) : (
+                  <button
+                    onClick={handleSaveAndRequestAdoption}
+                    disabled={isSaving || adoptionStatus !== 'idle'}
+                    className={`p-4 rounded-lg border-2 transition-all text-left disabled:opacity-50
+                      ${adoptionStatus === 'done'
+                        ? 'border-primary-300 bg-primary-50'
+                        : 'border-gray-200 hover:border-primary-300'}`}
+                  >
+                    <div className="flex items-center gap-2 mb-2">
+                      {adoptionStatus === 'requesting'
+                        ? <Loader2 className="w-4 h-4 animate-spin text-primary-500" />
+                        : <Send className="w-4 h-4 text-primary-500" />}
+                      <h4 className="font-semibold text-gray-900">Save & Request Org Adoption</h4>
+                    </div>
+                    <p className="text-xs text-gray-500">
+                      {adoptionStatus === 'done'
+                        ? 'Request sent — awaiting admin review.'
+                        : 'Submit to your org admin for approval. You\'ll be notified of the decision.'}
                     </p>
-                  )}
-                </button>
+                  </button>
+                )}
               </div>
 
-              <div className="border-t border-gray-100 pt-4 flex gap-3">
+              <div className="border-t border-gray-100 pt-4">
                 <button
                   onClick={resetFlow}
-                  className="flex-1 px-4 py-2 rounded-lg text-sm font-medium text-gray-500 hover:bg-gray-100 transition-colors"
+                  className="px-4 py-2 rounded-lg text-sm font-medium text-gray-500 hover:bg-gray-100 transition-colors"
                 >
-                  Create Another Policy
-                </button>
-                <button
-                  onClick={() => navigate('/policies')}
-                  className={`flex-1 ${btnPrimary} rounded-lg`}
-                >
-                  Save &amp; Return to Policies
+                  ← Create Another Policy
                 </button>
               </div>
             </div>

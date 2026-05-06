@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 
 import requests
@@ -39,6 +40,20 @@ def _get(token: str, url: str, params: dict | None = None) -> dict:
     )
     r.raise_for_status()
     return r.json()
+
+
+def _activity_log_url(base_url: str, filt: str, select: str) -> str:
+    """
+    Build an Activity Log URL with literal '$filter'/'$select' parameter names.
+    requests percent-encodes '$' → '%24', which the 2015-04-01 API rejects.
+    Constructing the query string manually keeps the '$' unencoded.
+    """
+    qs = (
+        f"api-version={_ALV}"
+        f"&$filter={urllib.parse.quote(filt, safe='')}"
+        f"&$select={urllib.parse.quote(select, safe='')}"
+    )
+    return f"{base_url}?{qs}"
 
 
 def _get_metric(
@@ -163,13 +178,12 @@ def _detect_deallocated_vms(token: str, base: str, timespan: str) -> list[Orphan
         win_start = now - timedelta(days=90)
         filt = (
             f"eventTimestamp ge '{win_start.strftime('%Y-%m-%dT%H:%M:%SZ')}' and "
-            f"resourceType eq 'Microsoft.Compute/virtualMachines' and "
             f"operationName eq 'Microsoft.Compute/virtualMachines/deallocate/action'"
         )
-        url: str | None = f"{base}/providers/microsoft.insights/eventtypes/management/values"
-        params: dict = {"api-version": _ALV, "$filter": filt, "$select": "resourceId,eventTimestamp"}
+        base_log_url = f"{base}/providers/microsoft.insights/eventtypes/management/values"
+        url: str | None = _activity_log_url(base_log_url, filt, "resourceId,eventTimestamp")
         while url:
-            data = _get(token, url, params)
+            data = _get(token, url)
             for ev in data.get("value", []):
                 rid = ev.get("resourceId", "").lower()
                 ts_str = ev.get("eventTimestamp", "")
@@ -180,7 +194,6 @@ def _detect_deallocated_vms(token: str, base: str, timespan: str) -> list[Orphan
                 if rid not in dealloc_times or ts > dealloc_times[rid]:
                     dealloc_times[rid] = ts
             url = data.get("nextLink")
-            params = {}
     except Exception as exc:
         logger.warning("[inventory:azure] activity log dealloc: %s", exc)
 
@@ -400,21 +413,19 @@ def _detect_short_lived_vms(token: str, base: str, now: datetime) -> list[Orphan
     start = now - timedelta(days=90)
     filt = (
         f"eventTimestamp ge '{start.strftime('%Y-%m-%dT%H:%M:%SZ')}' and "
-        f"resourceType eq 'Microsoft.Compute/virtualMachines'"
+        f"resourceProvider eq 'Microsoft.Compute'"
     )
 
     create_times: dict[str, datetime] = {}
     delete_times: dict[str, datetime] = {}
 
     try:
-        url: str | None = f"{base}/providers/microsoft.insights/eventtypes/management/values"
-        params: dict = {
-            "api-version": _ALV,
-            "$filter": filt,
-            "$select": "resourceId,operationName,eventTimestamp",
-        }
+        base_log_url = f"{base}/providers/microsoft.insights/eventtypes/management/values"
+        url: str | None = _activity_log_url(
+            base_log_url, filt, "resourceId,operationName,eventTimestamp"
+        )
         while url:
-            data = _get(token, url, params)
+            data = _get(token, url)
             for ev in data.get("value", []):
                 op  = ev.get("operationName", {}).get("value", "")
                 rid = ev.get("resourceId", "").lower()
@@ -430,7 +441,6 @@ def _detect_short_lived_vms(token: str, base: str, now: datetime) -> list[Orphan
                     if rid not in delete_times or ts > delete_times[rid]:
                         delete_times[rid] = ts
             url = data.get("nextLink")
-            params = {}
     except Exception as exc:
         logger.warning("[inventory:azure] activity log short-lived: %s", exc)
         return []
