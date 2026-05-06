@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
 import {
   LayoutDashboard,
@@ -8,24 +8,29 @@ import {
   DollarSign,
   Layers,
   Clock,
-  CalendarDays,
   ChevronLeft,
   ChevronRight,
   Plus,
   ScrollText,
+  Activity,
+  ListChecks,
+  Database,
 } from 'lucide-react';
+import { listPersonalCloudAccounts } from '../../api/settingsApi';
 
-const NAV_ITEMS = [
-  { title: 'Dashboard',     url: '/dashboard',       icon: LayoutDashboard },
-  { title: 'New Pipeline',  url: '/new-deployment',  icon: Plus            },
-  { title: 'My Policies',   url: '/policies',        icon: ScrollText      },
-  { title: 'Pipelines',     url: '/pipeline',        icon: GitBranch       },
-  { title: 'Security',      url: '/audit',           icon: Shield          },
-  { title: 'Observability', url: '/observability',   icon: Eye             },
-  { title: 'Cost Dashboard',url: '/costs',           icon: DollarSign      },
-  { title: 'Cost Pools',    url: '/pools',           icon: Layers          },
-  { title: 'TTL Policies',  url: '/ttl',             icon: Clock           },
-  { title: 'Bookings',      url: '/bookings',        icon: CalendarDays    },
+const BASE_NAV_ITEMS = [
+  { title: 'Dashboard',     url: '/dashboard',       icon: LayoutDashboard, requiresAwsAccount: false },
+  { title: 'New Pipeline',  url: '/new-deployment',  icon: Plus,            requiresAwsAccount: false },
+  { title: 'My Policies',   url: '/policies',        icon: ScrollText,      requiresAwsAccount: false },
+  { title: 'Pipelines',     url: '/pipeline',        icon: GitBranch,       requiresAwsAccount: false },
+  { title: 'Security',      url: '/audit',           icon: Shield,          requiresAwsAccount: false },
+  { title: 'Observability', url: '/observability',   icon: Eye,             requiresAwsAccount: false },
+  { title: 'Cost Dashboard',url: '/costs',           icon: DollarSign,      requiresAwsAccount: false },
+  { title: 'Cost Pools',    url: '/pools',           icon: Layers,          requiresAwsAccount: false },
+  { title: 'Inventory',     url: '/inventory',       icon: Database,        requiresAwsAccount: false },
+  { title: 'TTL Policies',  url: '/ttl',             icon: Clock,           requiresAwsAccount: true  },
+  { title: 'Anomaly Feed',  url: '/anomalies',       icon: Activity,        requiresAwsAccount: false },
+  { title: 'Opt. Queue',    url: '/optimization',    icon: ListChecks,      requiresAwsAccount: false },
 ];
 
 interface SidebarProps {
@@ -35,6 +40,17 @@ interface SidebarProps {
 
 export const Sidebar: React.FC<SidebarProps> = ({ collapsed, onToggle }) => {
   const location = useLocation();
+  const [hasActiveAws, setHasActiveAws] = useState(false);
+
+  useEffect(() => {
+    listPersonalCloudAccounts()
+      .then((accounts) => {
+        setHasActiveAws(accounts.some((a) => a.cloud_type === 'aws' && a.status === 'active'));
+      })
+      .catch(() => {});
+  }, []);
+
+  const navItems = BASE_NAV_ITEMS.filter((item) => !item.requiresAwsAccount || hasActiveAws);
 
   return (
     <aside
@@ -63,7 +79,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ collapsed, onToggle }) => {
       {/* ── Navigation ─────────────────────────────────────────────── */}
       <nav className="flex-1 py-4 overflow-y-auto">
         <ul className="space-y-1 px-2">
-          {NAV_ITEMS.map((item) => {
+          {navItems.map((item) => {
             // Match exactly for dashboard and new-deployment; prefix match for others
             const isActive =
               item.url === '/dashboard' || item.url === '/new-deployment'

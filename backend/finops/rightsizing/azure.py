@@ -61,17 +61,120 @@ def rightsize_azure(
     win_start = now - timedelta(days=_WINDOW_DAYS)
     timespan  = f"{win_start.strftime('%Y-%m-%dT%H:%M:%SZ')}/{now.strftime('%Y-%m-%dT%H:%M:%SZ')}"
 
-    results: list[RightsizingRecommendation] = []
+    # Monitor-based analysis (CPU/memory metrics)
+    monitor_recs: list[RightsizingRecommendation] = []
     try:
         data = _get(token, f"{base}/providers/Microsoft.Compute/virtualMachines", {"api-version": _CV})
         for vm in data.get("value", []):
             rec = _analyze_vm(token, vm, timespan, subscription_id)
             if rec:
-                results.append(rec)
+                monitor_recs.append(rec)
     except Exception as exc:
         logger.warning("[rightsizing:azure] VM list: %s", exc)
 
-    results.sort(key=lambda r: r.estimated_savings_usd, reverse=True)
+    # Azure Advisor Cost recommendations (Cloud Custodian pattern: query Advisor API directly)
+    advisor_recs = _fetch_advisor_rightsizing(token, subscription_id)
+
+    # Merge: per resource_id keep the recommendation with higher estimated savings
+    merged: dict[str, RightsizingRecommendation] = {}
+    for rec in monitor_recs + advisor_recs:
+        key = rec.resource_id.lower()
+        if key not in merged or rec.estimated_savings_usd > merged[key].estimated_savings_usd:
+            merged[key] = rec
+
+    results = sorted(merged.values(), key=lambda r: r.estimated_savings_usd, reverse=True)
+    return results
+
+
+def _fetch_advisor_rightsizing(token: str, subscription_id: str) -> list[RightsizingRecommendation]:
+    """Query Azure Advisor Cost recommendations for VM rightsizing.
+
+    Azure Advisor applies its own ML analysis across CPU, memory, network, and disk —
+    more comprehensive than manual metric thresholds. Inspired by Cloud Custodian's
+    azure.advisor-recommendation resource (c7n_azure/resources/advisor.py).
+    """
+    results: list[RightsizingRecommendation] = []
+    url = f"{_ARM}/subscriptions/{subscription_id}/providers/Microsoft.Advisor/recommendations"
+    params: dict | None = {"api-version": "2023-01-01", "$filter": "Category eq 'Cost'"}
+
+    while url:
+        try:
+            r = requests.get(
+                url,
+                headers={"Authorization": f"Bearer {token}"},
+                params=params,
+                timeout=30,
+            )
+            r.raise_for_status()
+            body = r.json()
+        except Exception as exc:
+            logger.warning("[rightsizing:azure:advisor] fetch failed: %s", exc)
+            break
+
+        for rec in body.get("value", []):
+            props    = rec.get("properties", {})
+            if props.get("impactedField") != "Microsoft.Compute/virtualMachines":
+                continue
+
+            extended    = props.get("extendedProperties", {})
+            current_sku = extended.get("currentSku", "")
+            target_sku  = extended.get("targetSku", "")
+            if not current_sku or not target_sku:
+                continue
+
+            resource_id = props.get("resourceMetadata", {}).get("resourceId", "")
+            vm_name     = props.get("impactedValue", resource_id.split("/")[-1] if resource_id else "unknown")
+            region      = rec.get("location", "unknown")
+
+            # Advisor reports annual savings; convert to monthly
+            annual_savings  = float(extended.get("annualSavingsAmount", 0))
+            monthly_savings = round(annual_savings / 12, 2)
+            if monthly_savings <= 0:
+                continue
+
+            # Fetch live prices from Azure Retail Prices API for accurate monthly figures
+            current_hr = _fetch_azure_price(current_sku, region)
+            new_hr     = _fetch_azure_price(target_sku, region)
+            if current_hr and new_hr:
+                current_mo = round(current_hr * _HOURS_PER_MONTH, 2)
+                new_mo     = round(new_hr     * _HOURS_PER_MONTH, 2)
+                savings    = round(current_mo - new_mo, 2)
+            else:
+                # Fall back to Advisor's own savings estimate
+                savings    = monthly_savings
+                current_mo = 0.0
+                new_mo     = 0.0
+
+            if savings <= 0:
+                continue
+
+            impact     = props.get("impact", "Medium").lower()
+            confidence = "high" if impact == "high" else "medium"
+            cpu_pct    = float(extended.get("MaxCpuP95", 0))
+
+            results.append(RightsizingRecommendation(
+                resource_id=resource_id,
+                resource_type="azure_vm",
+                name=vm_name,
+                region=region,
+                current_type=current_sku,
+                recommended_type=target_sku,
+                current_monthly_cost_usd=current_mo,
+                estimated_monthly_cost_usd=new_mo,
+                estimated_savings_usd=savings,
+                avg_cpu_pct=cpu_pct,
+                avg_memory_pct=None,
+                confidence=confidence,
+                reason=(
+                    f"Azure Advisor: underutilized VM (p95 CPU {cpu_pct:.1f}%). "
+                    f"Resize {current_sku} → {target_sku}."
+                ),
+            ))
+
+        # Follow pagination
+        url    = body.get("nextLink")
+        params = None  # nextLink already contains all query params
+
     return results
 
 

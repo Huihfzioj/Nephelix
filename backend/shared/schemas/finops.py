@@ -22,11 +22,30 @@ class AnomalyDay(BaseModel):
     z_score: float
 
 
+class ServiceAnomaly(BaseModel):
+    service: str
+    detected_date: str
+    actual_cost_usd: float
+    expected_cost_usd: float
+    deviation_pct: float
+    z_score: float
+
+
 class CostComparison(BaseModel):
     current_period_usd: float
     previous_period_usd: float
     change_pct: float
     trend: str  # "up" | "down" | "flat"
+
+
+class DiscoveredResource(BaseModel):
+    """Every resource found in a cloud account, regardless of health status."""
+    resource_id: str
+    resource_type: str
+    name: str
+    region: str
+    tags: dict[str, str] = Field(default_factory=dict)
+    monthly_cost_usd: float = 0.0
 
 
 class OrphanedResource(BaseModel):
@@ -53,6 +72,7 @@ class CostSummary(BaseModel):
     by_service: list[ServiceCost] = Field(default_factory=list)
     by_region: dict[str, float] = Field(default_factory=dict)
     daily_costs: list[DailyCost] = Field(default_factory=list)
+    daily_by_service: dict[str, list[DailyCost]] = Field(default_factory=dict)
 
 
 class CostRecommendation(BaseModel):
@@ -338,6 +358,7 @@ class FinOpsReport(BaseModel):
     summary: CostSummary
     recommendations: list[CostRecommendation] = Field(default_factory=list)
     anomaly_days: list[AnomalyDay] = Field(default_factory=list)
+    service_anomalies: list[ServiceAnomaly] = Field(default_factory=list)
     orphaned_resources: list[OrphanedResource] = Field(default_factory=list)
     tag_coverage: Optional[TagCoverage] = None
     comparison: Optional[CostComparison] = None

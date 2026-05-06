@@ -15,7 +15,16 @@ export interface ServiceCost { service: string; cost_usd: number; percentage: nu
 export interface AnomalyDay {
   date: string;
   cost_usd: number;
-  z_score: number;   // positive = spike, negative = unexpected drop
+  z_score: number;
+}
+
+export interface ServiceAnomaly {
+  service: string;
+  detected_date: string;
+  actual_cost_usd: number;
+  expected_cost_usd: number;
+  deviation_pct: number;
+  z_score: number;
 }
 
 export interface CostComparison {
@@ -49,6 +58,7 @@ export interface CostSummary {
   by_service: ServiceCost[];
   by_region: Record<string, number>;
   daily_costs: DailyCost[];
+  daily_by_service: Record<string, DailyCost[]>;
 }
 
 export interface CostRecommendation {
@@ -291,6 +301,7 @@ export interface FinOpsReport {
   summary:             CostSummary;
   recommendations:     CostRecommendation[];
   anomaly_days:        AnomalyDay[];
+  service_anomalies:   ServiceAnomaly[];
   orphaned_resources:  OrphanedResource[];
   tag_coverage:        TagCoverage | null;
   comparison:          CostComparison | null;

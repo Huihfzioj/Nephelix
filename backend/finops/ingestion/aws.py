@@ -39,6 +39,7 @@ def fetch_aws_costs(
     # --- aggregate by service ---
     service_totals: dict[str, float] = {}
     daily_map: dict[str, float] = {}
+    svc_daily: dict[str, dict[str, float]] = {}   # service -> date -> cost
 
     for period in response.get("ResultsByTime", []):
         day = period["TimePeriod"]["Start"]
@@ -47,6 +48,7 @@ def fetch_aws_costs(
             svc  = group["Keys"][0]
             cost = float(group["Metrics"]["UnblendedCost"]["Amount"])
             service_totals[svc] = service_totals.get(svc, 0.0) + cost
+            svc_daily.setdefault(svc, {})[day] = cost
             day_total += cost
         daily_map[day] = daily_map.get(day, 0.0) + day_total
 
@@ -68,6 +70,14 @@ def fetch_aws_costs(
         for d, c in sorted(daily_map.items())
     ]
 
+    # Only keep top 10 services by total cost to keep payload small
+    top_svcs = {s.service for s in by_service[:10]}
+    daily_by_service = {
+        svc: [DailyCost(date=d, cost_usd=round(c, 4)) for d, c in sorted(dates.items())]
+        for svc, dates in svc_daily.items()
+        if svc in top_svcs and sum(dates.values()) > 0.01
+    }
+
     logger.info("[finops:aws] fetched %d days, total=$%.2f", days, total)
     return CostSummary(
         period_start=str(start),
@@ -75,4 +85,5 @@ def fetch_aws_costs(
         total_cost_usd=round(total, 4),
         by_service=by_service,
         daily_costs=daily_costs,
+        daily_by_service=daily_by_service,
     )

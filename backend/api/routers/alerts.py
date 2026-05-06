@@ -17,7 +17,13 @@ from backend.api.deps import get_cloud_account_service
 
 router = APIRouter(prefix="/api/v1/alerts", tags=["alerts"])
 
-_VALID_EVENTS = {"budget_exceeded", "anomaly_detected", "orphan_found"}
+_VALID_EVENTS = {
+    "budget_exceeded", "anomaly_detected", "orphan_found", "pool_budget_exceeded",
+}
+
+_DEFAULT_EVENTS = [
+    "budget_exceeded", "anomaly_detected", "orphan_found", "pool_budget_exceeded",
+]
 
 
 # ── request / response models ─────────────────────────────────────────────────
@@ -25,9 +31,7 @@ _VALID_EVENTS = {"budget_exceeded", "anomaly_detected", "orphan_found"}
 class AlertCreate(BaseModel):
     type:        AlertType
     destination: str = Field(..., min_length=3, max_length=512)
-    events:      list[str] = Field(
-        default=["budget_exceeded", "anomaly_detected", "orphan_found"]
-    )
+    events:      list[str] = Field(default=_DEFAULT_EVENTS)
 
 
 class AlertResponse(BaseModel):
@@ -103,6 +107,40 @@ async def toggle_alert(
         return svc.toggle(dest_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.get("/my-destinations")
+async def list_my_destinations(
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    db:      Session   = Depends(get_db),
+):
+    """All alert destinations across every cloud account owned by the current user."""
+    from backend.api.models.cloud import CloudAccount, CloudAccountStatus
+    from backend.api.models.finops import AlertDestination
+    account_ids = [
+        a.id for a in
+        db.query(CloudAccount).filter(
+            CloudAccount.user_id == user_id,
+            CloudAccount.status == CloudAccountStatus.ACTIVE,
+        ).all()
+    ]
+    if not account_ids:
+        return []
+    dests = (
+        db.query(AlertDestination)
+        .filter(AlertDestination.account_id.in_(account_ids), AlertDestination.enabled == True)
+        .all()
+    )
+    return [
+        {
+            "id":          str(d.id),
+            "account_id":  str(d.account_id),
+            "type":        d.type.value,
+            "destination": d.destination,
+            "events":      d.events,
+        }
+        for d in dests
+    ]
 
 
 @router.delete("/{dest_id}", status_code=status.HTTP_204_NO_CONTENT)

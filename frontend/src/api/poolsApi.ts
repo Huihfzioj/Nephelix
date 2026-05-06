@@ -146,3 +146,12 @@ export const assignResource   = (poolId: string, body: AssignmentCreate): Promis
 
 export const removeAssignment = (poolId: string, assignmentId: string): Promise<void> =>
   http.delete(`/pools/${poolId}/assignments/${assignmentId}`).then(() => undefined);
+
+export interface SyncResult {
+  newly_assigned: number;
+  scanned: number;
+  message?: string;
+}
+
+export const syncPoolResources = (poolId: string): Promise<SyncResult> =>
+  http.post(`/pools/${poolId}/sync-resources`).then(r => r.data);

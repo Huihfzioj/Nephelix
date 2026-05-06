@@ -10,7 +10,9 @@ from sqlalchemy.orm import Session
 
 from backend.api.auth.jwt import get_current_user_id
 from backend.api.db.session import get_db
+from backend.api.deps import get_finops_service
 from backend.api.services.pools import PoolService
+from backend.finops.service import FinOpsService
 
 router = APIRouter(prefix="/api/v1/pools", tags=["pools"])
 
@@ -279,3 +281,131 @@ async def remove_assignment(
         svc.remove_assignment(assignment_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+
+
+# ── Unit metrics endpoints ─────────────────────────────────────────────────────
+
+class UnitMetricCreate(BaseModel):
+    name:         str   = Field(..., min_length=1, max_length=128,
+                                description="Metric name, e.g. 'active users'")
+    value:        float = Field(..., gt=0)
+    period_month: str   = Field(..., pattern=r"^\d{4}-\d{2}$",
+                                description="YYYY-MM, e.g. '2026-05'")
+
+
+class UnitMetricResponse(BaseModel):
+    id:           uuid.UUID
+    pool_id:      uuid.UUID
+    name:         str
+    value:        float
+    period_month: str
+    created_at:   datetime
+
+    class Config:
+        from_attributes = True
+
+
+class UnitEconomicsEntry(BaseModel):
+    name:              str
+    period_month:      str
+    metric_value:      float
+    pool_cost_usd:     float
+    cost_per_unit_usd: float
+
+
+@router.get("/{pool_id}/unit-metrics", response_model=list[UnitMetricResponse])
+async def list_unit_metrics(
+    pool_id: uuid.UUID = Path(...),
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    db:      Session   = Depends(get_db),
+):
+    from backend.api.models.actions import UnitMetric
+    return db.query(UnitMetric).filter_by(pool_id=pool_id).order_by(
+        UnitMetric.period_month.desc(), UnitMetric.name
+    ).all()
+
+
+@router.post("/{pool_id}/unit-metrics", response_model=UnitMetricResponse,
+             status_code=status.HTTP_201_CREATED)
+async def upsert_unit_metric(
+    pool_id: uuid.UUID = Path(...),
+    body:    UnitMetricCreate = ...,
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    db:      Session   = Depends(get_db),
+):
+    from backend.api.models.actions import UnitMetric
+    existing = db.query(UnitMetric).filter_by(
+        pool_id=pool_id, name=body.name, period_month=body.period_month
+    ).first()
+    if existing:
+        existing.value = body.value
+        db.commit()
+        db.refresh(existing)
+        return existing
+    row = UnitMetric(pool_id=pool_id, name=body.name, value=body.value,
+                     period_month=body.period_month)
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+@router.delete("/{pool_id}/unit-metrics/{metric_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_unit_metric(
+    pool_id:   uuid.UUID = Path(...),
+    metric_id: uuid.UUID = Path(...),
+    user_id:   uuid.UUID = Depends(get_current_user_id),
+    db:        Session   = Depends(get_db),
+):
+    from backend.api.models.actions import UnitMetric
+    row = db.query(UnitMetric).filter_by(id=metric_id, pool_id=pool_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Unit metric not found")
+    db.delete(row)
+    db.commit()
+
+
+@router.post("/{pool_id}/sync-resources")
+async def sync_pool_resources(
+    pool_id: uuid.UUID      = Path(...),
+    user_id: uuid.UUID      = Depends(get_current_user_id),
+    fo_svc:  FinOpsService  = Depends(get_finops_service),
+):
+    """Scan all relevant cloud accounts and auto-assign resources matching this pool's rules."""
+    try:
+        return fo_svc.sync_pool_resources(pool_id, user_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.get("/{pool_id}/unit-economics", response_model=list[UnitEconomicsEntry])
+async def get_unit_economics(
+    pool_id: uuid.UUID = Path(...),
+    user_id: uuid.UUID = Depends(get_current_user_id),
+    db:      Session   = Depends(get_db),
+    svc:     PoolService = Depends(_get_svc),
+):
+    from backend.api.models.actions import UnitMetric
+    metrics = db.query(UnitMetric).filter_by(pool_id=pool_id).all()
+    if not metrics:
+        return []
+
+    # Get pool cost from latest chargeback report entry
+    try:
+        report = svc.chargeback_report(user_id=user_id)
+        pool_entry = next((e for e in report if str(e["pool_id"]) == str(pool_id)), None)
+        pool_cost = pool_entry["total_cost_usd"] if pool_entry else 0.0
+    except Exception:
+        pool_cost = 0.0
+
+    result = []
+    for m in metrics:
+        cost_per_unit = round(pool_cost / m.value, 4) if m.value > 0 else 0.0
+        result.append(UnitEconomicsEntry(
+            name=m.name,
+            period_month=m.period_month,
+            metric_value=m.value,
+            pool_cost_usd=round(pool_cost, 2),
+            cost_per_unit_usd=cost_per_unit,
+        ))
+    return result

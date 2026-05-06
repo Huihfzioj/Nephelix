@@ -12,7 +12,10 @@ from backend.shared.schemas.finops import RightsizingRecommendation
 
 logger = logging.getLogger(__name__)
 
-_MONITORING_BASE = "https://monitoring.googleapis.com/v3"
+_MONITORING_BASE  = "https://monitoring.googleapis.com/v3"
+_RECOMMENDER_BASE = "https://recommender.googleapis.com/v1"
+_RECOMMENDER_ID   = "google.compute.instance.MachineTypeRecommender"
+
 _WINDOW_DAYS     = 14
 _WINDOW_SECS     = _WINDOW_DAYS * 86400
 _CPU_HIGH_CONF   = 10.0
@@ -93,20 +96,143 @@ def rightsize_gcp(service_account_json: str, project_id: str) -> list[Rightsizin
         logger.warning("[rightsizing:gcp] monitoring CPU: %s", exc)
         return []
 
-    results: list[RightsizingRecommendation] = []
+    # Enumerate all instances and collect zones for the Recommender query
+    monitor_recs: list[RightsizingRecommendation] = []
+    zones_seen: set[str] = set()
     try:
         res = compute.instances().aggregatedList(project=project_id).execute()
         for zone_data in res.get("items", {}).values():
             for inst in zone_data.get("instances", []):
+                zone = inst.get("zone", "").split("/")[-1]
+                if zone:
+                    zones_seen.add(zone)
                 if inst.get("status") != "RUNNING":
                     continue
                 rec = _analyze_instance(inst, cpu_by_id)
                 if rec:
-                    results.append(rec)
+                    monitor_recs.append(rec)
     except Exception as exc:
         logger.warning("[rightsizing:gcp] instance list: %s", exc)
 
-    results.sort(key=lambda r: r.estimated_savings_usd, reverse=True)
+    # GCP Recommender API — machine type rightsizing (Cloud Custodian pattern:
+    # google.compute.instance.MachineTypeRecommender via recommender.googleapis.com)
+    recommender_recs = _fetch_recommender_rightsizing(session, project_id, list(zones_seen))
+
+    # Merge: per resource_id keep the recommendation with higher estimated savings
+    merged: dict[str, RightsizingRecommendation] = {}
+    for rec in monitor_recs + recommender_recs:
+        key = rec.resource_id
+        if key not in merged or rec.estimated_savings_usd > merged[key].estimated_savings_usd:
+            merged[key] = rec
+
+    results = sorted(merged.values(), key=lambda r: r.estimated_savings_usd, reverse=True)
+    return results
+
+
+def _fetch_recommender_rightsizing(
+    session: AuthorizedSession, project_id: str, zones: list[str]
+) -> list[RightsizingRecommendation]:
+    """Query GCP Recommender API for machine type rightsizing recommendations.
+
+    Uses google.compute.instance.MachineTypeRecommender — Google's ML-based
+    analysis across CPU, memory, disk I/O, and network. More comprehensive than
+    manual CPU-only thresholds. Inspired by Cloud Custodian's recommender filter
+    (c7n_gcp/filters/recommender.py).
+    """
+    results: list[RightsizingRecommendation] = []
+
+    for zone in zones:
+        url = (
+            f"{_RECOMMENDER_BASE}/projects/{project_id}"
+            f"/locations/{zone}/recommenders/{_RECOMMENDER_ID}/recommendations"
+        )
+        try:
+            r = session.get(url, params={"filter": "stateInfo.state = ACTIVE"}, timeout=30)
+            if r.status_code in (403, 404):
+                # Recommender API not enabled or no permission for this zone — skip silently
+                continue
+            r.raise_for_status()
+            recs = r.json().get("recommendations", [])
+        except Exception as exc:
+            logger.debug("[rightsizing:gcp:recommender] zone %s: %s", zone, exc)
+            continue
+
+        for rec in recs:
+            if rec.get("recommenderSubtype") != "CHANGE_MACHINE_TYPE":
+                continue
+            if rec.get("stateInfo", {}).get("state") != "ACTIVE":
+                continue
+
+            # Parse operations to find current → recommended machine types
+            ops = (
+                rec.get("content", {})
+                   .get("operationGroups", [{}])[0]
+                   .get("operations", [])
+            )
+            current_type: str | None = None
+            new_type:     str | None = None
+            instance_name: str | None = None
+            resource_ref:  str | None = None
+
+            for op in ops:
+                if op.get("path") != "/machineType":
+                    continue
+                matcher = op.get("valueMatcher", {}).get("matchesPattern", "")
+                if "/machineTypes/" in matcher:
+                    current_type = matcher.split("/machineTypes/")[-1].rstrip("$")
+                val = op.get("value", "")
+                if "/machineTypes/" in val:
+                    new_type = val.split("/machineTypes/")[-1]
+                res_ref = op.get("resource", "")
+                if "/instances/" in res_ref:
+                    instance_name = res_ref.split("/instances/")[-1]
+                    resource_ref  = res_ref
+
+            if not current_type or not new_type or not instance_name:
+                continue
+
+            # Extract monthly savings from costProjection (cost is negative = savings)
+            cost_proj = (
+                rec.get("primaryImpact", {})
+                   .get("costProjection", {})
+                   .get("cost", {})
+            )
+            units = int(cost_proj.get("units", 0) or 0)
+            nanos = int(cost_proj.get("nanos", 0) or 0)
+            cost_delta   = units + nanos / 1e9   # negative means cost reduction
+            savings      = round(-cost_delta, 2)  # flip sign → positive savings
+            if savings <= 0:
+                continue
+
+            # Use price table for monthly cost figures; fall back to savings-derived estimate
+            current_hr = _GCP_PRICES.get(current_type)
+            new_hr     = _GCP_PRICES.get(new_type)
+            if current_hr is not None and new_hr is not None:
+                current_mo = round(current_hr * _HOURS_PER_MONTH, 2)
+                new_mo     = round(new_hr     * _HOURS_PER_MONTH, 2)
+            else:
+                current_mo = round(savings + (new_hr * _HOURS_PER_MONTH if new_hr else 0), 2)
+                new_mo     = round(max(0.0, current_mo - savings), 2)
+
+            results.append(RightsizingRecommendation(
+                resource_id=resource_ref or f"{project_id}/{zone}/{instance_name}",
+                resource_type="gce",
+                name=instance_name,
+                region=zone,
+                current_type=current_type,
+                recommended_type=new_type,
+                current_monthly_cost_usd=current_mo,
+                estimated_monthly_cost_usd=new_mo,
+                estimated_savings_usd=savings,
+                avg_cpu_pct=0.0,  # not surfaced by Recommender API
+                avg_memory_pct=None,
+                confidence="high",  # GCP Recommender is Google's authoritative signal
+                reason=rec.get(
+                    "description",
+                    f"GCP Recommender: change machine type {current_type} → {new_type}",
+                ),
+            ))
+
     return results
 
 

@@ -45,7 +45,7 @@ def get_tag_costs(
                 for group in period.get("Groups", []):
                     raw_key = group["Keys"][0]
                     cost    = float(group["Metrics"]["UnblendedCost"]["Amount"])
-                    if cost <= 0:
+                    if cost < 0:
                         continue
                     # Cost Explorer returns "TagKey$TagValue"; empty after $ = untagged
                     tag_val = raw_key.split("$", 1)[-1] if "$" in raw_key else raw_key

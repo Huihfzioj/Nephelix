@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
-from backend.shared.schemas.finops import OrphanedResource, TagCoverage
+from backend.shared.schemas.finops import DiscoveredResource, OrphanedResource, TagCoverage
 
 logger = logging.getLogger(__name__)
 
@@ -452,3 +452,388 @@ def _parse_stopped_since(reason: str) -> datetime | None:
         except ValueError:
             return None
     return None
+
+
+def _arn_to_type(arn: str) -> str:
+    parts = arn.split(":")
+    if len(parts) < 6:
+        return "other"
+    service  = parts[2]
+    resource = ":".join(parts[5:])
+    if service == "ec2":
+        if resource.startswith("instance/"):   return "ec2_instance"
+        if resource.startswith("volume/"):     return "volume"
+        if resource.startswith("snapshot/"):   return "snapshot"
+    if service == "rds":                       return "rds_instance"
+    if service == "s3":                        return "s3_bucket"
+    if service == "lambda":                    return "lambda_function"
+    if service == "elasticache":               return "elasticache"
+    if service == "cloudfront":                return "cloudfront"
+    if service == "eks":                       return "eks_cluster"
+    return "other"
+
+
+def _tag_dict(tag_list: list[dict]) -> dict[str, str]:
+    return {t["Key"]: t["Value"] for t in tag_list}
+
+
+def list_all_resources_aws(
+    access_key_id: str, secret_access_key: str
+) -> list[DiscoveredResource]:
+    """Return all resources across every region using per-service list calls.
+
+    The Resource Groups Tagging API only returns tagged resources, so we
+    call each service's own API (Komiser pattern) to catch untagged ones too.
+    """
+    regions    = _get_regions(access_key_id, secret_access_key)
+    discovered: list[DiscoveredResource] = []
+
+    def mk(service: str, region: str):
+        return boto3.client(
+            service,
+            aws_access_key_id=access_key_id,
+            aws_secret_access_key=secret_access_key,
+            region_name=region,
+        )
+
+    # ── S3 (global, no region loop) ───────────────────────────────────────────
+    try:
+        s3 = mk("s3", "us-east-1")
+        for bucket in s3.list_buckets().get("Buckets", []):
+            name = bucket["Name"]
+            tags: dict[str, str] = {}
+            try:
+                tags = _tag_dict(
+                    s3.get_bucket_tagging(Bucket=name).get("TagSet", [])
+                )
+            except Exception:
+                pass
+            discovered.append(DiscoveredResource(
+                resource_id=f"arn:aws:s3:::{name}",
+                resource_type="s3_bucket",
+                name=name,
+                region="global",
+                tags=tags,
+                monthly_cost_usd=0.0,
+            ))
+    except Exception as exc:
+        logger.warning("[aws] list S3 buckets: %s", exc)
+
+    for region in regions:
+        # ── EC2 instances ─────────────────────────────────────────────────────
+        try:
+            ec2 = mk("ec2", region)
+            paginator = ec2.get_paginator("describe_instances")
+            for page in paginator.paginate():
+                for reservation in page.get("Reservations", []):
+                    for inst in reservation.get("Instances", []):
+                        tags = _tag_dict(inst.get("Tags", []))
+                        discovered.append(DiscoveredResource(
+                            resource_id=inst["InstanceId"],
+                            resource_type="ec2_instance",
+                            name=tags.get("Name", inst["InstanceId"]),
+                            region=region,
+                            tags=tags,
+                            monthly_cost_usd=0.0,
+                        ))
+        except Exception as exc:
+            logger.warning("[aws] list EC2 %s: %s", region, exc)
+
+        # ── EBS volumes ───────────────────────────────────────────────────────
+        try:
+            ec2 = mk("ec2", region)
+            paginator = ec2.get_paginator("describe_volumes")
+            for page in paginator.paginate():
+                for vol in page.get("Volumes", []):
+                    tags = _tag_dict(vol.get("Tags", []))
+                    discovered.append(DiscoveredResource(
+                        resource_id=vol["VolumeId"],
+                        resource_type="volume",
+                        name=tags.get("Name", vol["VolumeId"]),
+                        region=region,
+                        tags=tags,
+                        monthly_cost_usd=0.0,
+                    ))
+        except Exception as exc:
+            logger.warning("[aws] list EBS %s: %s", region, exc)
+
+        # ── RDS instances ─────────────────────────────────────────────────────
+        try:
+            rds = mk("rds", region)
+            paginator = rds.get_paginator("describe_db_instances")
+            for page in paginator.paginate():
+                for db in page.get("DBInstances", []):
+                    arn  = db["DBInstanceArn"]
+                    tags: dict[str, str] = {}
+                    try:
+                        tags = _tag_dict(
+                            rds.list_tags_for_resource(ResourceName=arn).get("TagList", [])
+                        )
+                    except Exception:
+                        pass
+                    discovered.append(DiscoveredResource(
+                        resource_id=arn,
+                        resource_type="rds_instance",
+                        name=db["DBInstanceIdentifier"],
+                        region=region,
+                        tags=tags,
+                        monthly_cost_usd=0.0,
+                    ))
+        except Exception as exc:
+            logger.warning("[aws] list RDS %s: %s", region, exc)
+
+        # ── Lambda functions ──────────────────────────────────────────────────
+        try:
+            lmb = mk("lambda", region)
+            paginator = lmb.get_paginator("list_functions")
+            for page in paginator.paginate():
+                for fn in page.get("Functions", []):
+                    arn  = fn["FunctionArn"]
+                    tags: dict[str, str] = {}
+                    try:
+                        tags = lmb.list_tags(Resource=arn).get("Tags", {})
+                    except Exception:
+                        pass
+                    discovered.append(DiscoveredResource(
+                        resource_id=arn,
+                        resource_type="lambda_function",
+                        name=fn["FunctionName"],
+                        region=region,
+                        tags=tags,
+                        monthly_cost_usd=0.0,
+                    ))
+        except Exception as exc:
+            logger.warning("[aws] list Lambda %s: %s", region, exc)
+
+        # ── EKS clusters ──────────────────────────────────────────────────────
+        try:
+            eks = mk("eks", region)
+            for name in eks.list_clusters().get("clusters", []):
+                cluster = eks.describe_cluster(name=name).get("cluster", {})
+                discovered.append(DiscoveredResource(
+                    resource_id=cluster.get("arn", name),
+                    resource_type="eks_cluster",
+                    name=name,
+                    region=region,
+                    tags=cluster.get("tags", {}),
+                    monthly_cost_usd=0.0,
+                ))
+        except Exception as exc:
+            logger.warning("[aws] list EKS %s: %s", region, exc)
+
+        # ── ElastiCache clusters ──────────────────────────────────────────────
+        try:
+            ec = mk("elasticache", region)
+            paginator = ec.get_paginator("describe_cache_clusters")
+            for page in paginator.paginate():
+                for cluster in page.get("CacheClusters", []):
+                    discovered.append(DiscoveredResource(
+                        resource_id=cluster["CacheClusterId"],
+                        resource_type="elasticache",
+                        name=cluster["CacheClusterId"],
+                        region=region,
+                        tags={},
+                        monthly_cost_usd=0.0,
+                    ))
+        except Exception as exc:
+            logger.warning("[aws] list ElastiCache %s: %s", region, exc)
+
+        # ── NAT Gateways ──────────────────────────────────────────────────────
+        try:
+            ec2 = mk("ec2", region)
+            pager = ec2.get_paginator("describe_nat_gateways")
+            for page in pager.paginate(Filter=[{"Name": "state", "Values": ["available", "pending"]}]):
+                for ngw in page.get("NatGateways", []):
+                    tags = _tag_dict(ngw.get("Tags", []))
+                    discovered.append(DiscoveredResource(
+                        resource_id=ngw["NatGatewayId"],
+                        resource_type="nat_gateway",
+                        name=tags.get("Name", ngw["NatGatewayId"]),
+                        region=region,
+                        tags=tags,
+                        monthly_cost_usd=0.0,
+                    ))
+        except Exception as exc:
+            logger.warning("[aws] list NAT gateways %s: %s", region, exc)
+
+        # ── ECS clusters ──────────────────────────────────────────────────────
+        try:
+            ecs = mk("ecs", region)
+            arns = ecs.list_clusters().get("clusterArns", [])
+            if arns:
+                for cluster in ecs.describe_clusters(clusters=arns).get("clusters", []):
+                    tags_raw = ecs.list_tags_for_resource(
+                        resourceArn=cluster["clusterArn"]
+                    ).get("tags", [])
+                    tags = {t["key"]: t["value"] for t in tags_raw}
+                    discovered.append(DiscoveredResource(
+                        resource_id=cluster["clusterArn"],
+                        resource_type="ecs_cluster",
+                        name=cluster["clusterName"],
+                        region=region,
+                        tags=tags,
+                        monthly_cost_usd=0.0,
+                    ))
+        except Exception as exc:
+            logger.warning("[aws] list ECS %s: %s", region, exc)
+
+        # ── DynamoDB tables ───────────────────────────────────────────────────
+        try:
+            ddb = mk("dynamodb", region)
+            pager = ddb.get_paginator("list_tables")
+            for page in pager.paginate():
+                for table_name in page.get("TableNames", []):
+                    arn = f"arn:aws:dynamodb:{region}:*:table/{table_name}"
+                    tags: dict[str, str] = {}
+                    try:
+                        desc = ddb.describe_table(TableName=table_name).get("Table", {})
+                        arn  = desc.get("TableArn", arn)
+                        tags = _tag_dict(
+                            ddb.list_tags_of_resource(ResourceArn=arn).get("Tags", [])
+                        )
+                    except Exception:
+                        pass
+                    discovered.append(DiscoveredResource(
+                        resource_id=arn,
+                        resource_type="dynamodb_table",
+                        name=table_name,
+                        region=region,
+                        tags=tags,
+                        monthly_cost_usd=0.0,
+                    ))
+        except Exception as exc:
+            logger.warning("[aws] list DynamoDB %s: %s", region, exc)
+
+        # ── SQS queues ────────────────────────────────────────────────────────
+        try:
+            sqs = mk("sqs", region)
+            pager = sqs.get_paginator("list_queues")
+            for page in pager.paginate():
+                for url in page.get("QueueUrls", []):
+                    name = url.split("/")[-1]
+                    discovered.append(DiscoveredResource(
+                        resource_id=url,
+                        resource_type="sqs_queue",
+                        name=name,
+                        region=region,
+                        tags={},
+                        monthly_cost_usd=0.0,
+                    ))
+        except Exception as exc:
+            logger.warning("[aws] list SQS %s: %s", region, exc)
+
+        # ── SNS topics ────────────────────────────────────────────────────────
+        try:
+            sns = mk("sns", region)
+            pager = sns.get_paginator("list_topics")
+            for page in pager.paginate():
+                for topic in page.get("Topics", []):
+                    arn  = topic["TopicArn"]
+                    name = arn.split(":")[-1]
+                    tags: dict[str, str] = {}
+                    try:
+                        raw = sns.list_tags_for_resource(ResourceArn=arn).get("Tags", [])
+                        tags = {t["Key"]: t["Value"] for t in raw}
+                    except Exception:
+                        pass
+                    discovered.append(DiscoveredResource(
+                        resource_id=arn,
+                        resource_type="sns_topic",
+                        name=name,
+                        region=region,
+                        tags=tags,
+                        monthly_cost_usd=0.0,
+                    ))
+        except Exception as exc:
+            logger.warning("[aws] list SNS %s: %s", region, exc)
+
+        # ── API Gateway REST APIs ─────────────────────────────────────────────
+        try:
+            apigw = mk("apigateway", region)
+            pager = apigw.get_paginator("get_rest_apis")
+            for page in pager.paginate():
+                for api in page.get("items", []):
+                    discovered.append(DiscoveredResource(
+                        resource_id=f"arn:aws:apigateway:{region}::/restapis/{api['id']}",
+                        resource_type="api_gateway",
+                        name=api["name"],
+                        region=region,
+                        tags=api.get("tags", {}),
+                        monthly_cost_usd=0.0,
+                    ))
+        except Exception as exc:
+            logger.warning("[aws] list API Gateway %s: %s", region, exc)
+
+        # ── CloudWatch Log Groups ─────────────────────────────────────────────
+        try:
+            logs = mk("logs", region)
+            pager = logs.get_paginator("describe_log_groups")
+            for page in pager.paginate():
+                for lg in page.get("logGroups", []):
+                    discovered.append(DiscoveredResource(
+                        resource_id=lg.get("arn", lg["logGroupName"]),
+                        resource_type="cloudwatch_log_group",
+                        name=lg["logGroupName"],
+                        region=region,
+                        tags={},
+                        monthly_cost_usd=0.0,
+                    ))
+        except Exception as exc:
+            logger.warning("[aws] list CloudWatch Log Groups %s: %s", region, exc)
+
+        # ── Redshift clusters ─────────────────────────────────────────────────
+        try:
+            rs = mk("redshift", region)
+            pager = rs.get_paginator("describe_clusters")
+            for page in pager.paginate():
+                for cluster in page.get("Clusters", []):
+                    tags = {t["Key"]: t["Value"] for t in cluster.get("Tags", [])}
+                    discovered.append(DiscoveredResource(
+                        resource_id=cluster["ClusterIdentifier"],
+                        resource_type="redshift_cluster",
+                        name=cluster["ClusterIdentifier"],
+                        region=region,
+                        tags=tags,
+                        monthly_cost_usd=0.0,
+                    ))
+        except Exception as exc:
+            logger.warning("[aws] list Redshift %s: %s", region, exc)
+
+        # ── CloudFront distributions (global, only hits once) ─────────────────
+        if region == regions[0]:
+            try:
+                cf = mk("cloudfront", region)
+                paginator = cf.get_paginator("list_distributions")
+                for page in paginator.paginate():
+                    for dist in page.get("DistributionList", {}).get("Items", []):
+                        discovered.append(DiscoveredResource(
+                            resource_id=dist["ARN"],
+                            resource_type="cloudfront",
+                            name=dist.get("Comment") or dist["Id"],
+                            region="global",
+                            tags={},
+                            monthly_cost_usd=0.0,
+                        ))
+            except Exception as exc:
+                logger.warning("[aws] list CloudFront: %s", exc)
+
+        # ── Route53 hosted zones (global, only hits once) ─────────────────────
+        if region == regions[0]:
+            try:
+                r53 = mk("route53", "us-east-1")
+                pager = r53.get_paginator("list_hosted_zones")
+                for page in pager.paginate():
+                    for zone in page.get("HostedZones", []):
+                        discovered.append(DiscoveredResource(
+                            resource_id=zone["Id"],
+                            resource_type="route53_zone",
+                            name=zone["Name"].rstrip("."),
+                            region="global",
+                            tags={},
+                            monthly_cost_usd=0.0,
+                        ))
+            except Exception as exc:
+                logger.warning("[aws] list Route53: %s", exc)
+
+    logger.info("[aws] discovered %d resources across %d regions", len(discovered), len(regions))
+    return discovered

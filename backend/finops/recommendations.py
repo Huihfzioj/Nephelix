@@ -6,6 +6,7 @@ from typing import Optional
 
 from backend.shared.schemas.finops import (
     AnomalyDay, CostComparison, CostForecast, CostRecommendation, CostSummary,
+    ServiceAnomaly,
 )
 
 _TRANSFER_KEYWORDS = {"bandwidth", "data transfer", "egress", "network transfer", "content delivery"}
@@ -32,6 +33,33 @@ def detect_anomaly_days(
             z = round((d.cost_usd - mean) / stdev, 2) if stdev > 1e-9 else 0.0
             anomalies.append(AnomalyDay(date=d.date, cost_usd=d.cost_usd, z_score=z))
     return anomalies
+
+
+def detect_service_anomalies(
+    daily_by_service: dict[str, list],
+    threshold_pct: float = 50.0,
+) -> list[ServiceAnomaly]:
+    """Detect anomalous days per service using the same z-score/deviation algorithm."""
+    results: list[ServiceAnomaly] = []
+    for svc, daily in daily_by_service.items():
+        if len(daily) < 3:
+            continue
+        anomaly_days = detect_anomaly_days(daily, threshold_pct)
+        if not anomaly_days:
+            continue
+        costs = [d.cost_usd for d in daily]
+        mean = statistics.mean(costs)
+        for a in anomaly_days:
+            deviation_pct = round((a.cost_usd - mean) / mean * 100, 1) if mean > 0 else 0.0
+            results.append(ServiceAnomaly(
+                service=svc,
+                detected_date=a.date,
+                actual_cost_usd=a.cost_usd,
+                expected_cost_usd=round(mean, 2),
+                deviation_pct=deviation_pct,
+                z_score=a.z_score,
+            ))
+    return sorted(results, key=lambda x: x.deviation_pct, reverse=True)
 
 
 def generate_comparison(summary: CostSummary) -> Optional[CostComparison]:

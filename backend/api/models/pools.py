@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import Column, DateTime, Float, ForeignKey, Integer, String
+from sqlalchemy import Column, DateTime, Float, ForeignKey, Integer, JSON, String
 from sqlalchemy.dialects.postgresql import UUID
 
 from backend.api.models.user import Base
@@ -60,3 +60,4 @@ class ResourcePoolAssignment(Base):
                               default=lambda: datetime.now(timezone.utc))
     assigned_by      = Column(String(64), nullable=False, default="manual")
     cost_usd         = Column(Float, nullable=True)
+    tags             = Column(JSON, nullable=False, default=dict)

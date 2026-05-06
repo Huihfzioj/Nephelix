@@ -74,6 +74,7 @@ def fetch_azure_costs(
     service_totals: dict[str, float] = {}
     region_totals:  dict[str, float] = {}
     daily_map:      dict[str, float] = {}
+    svc_daily:      dict[str, dict[str, float]] = {}   # service -> date -> cost
 
     for row in data["properties"]["rows"]:
         cost     = float(row[idx_cost])
@@ -85,6 +86,7 @@ def fetch_azure_costs(
         service_totals[service] = service_totals.get(service, 0.0) + cost
         region_totals[region]   = region_totals.get(region, 0.0) + cost
         daily_map[day]          = daily_map.get(day, 0.0) + cost
+        svc_daily.setdefault(service, {})[day] = svc_daily.get(service, {}).get(day, 0.0) + cost
 
     total = sum(service_totals.values())
 
@@ -104,6 +106,13 @@ def fetch_azure_costs(
         for d, c in sorted(daily_map.items())
     ]
 
+    top_svcs = {s.service for s in by_service[:10]}
+    daily_by_service = {
+        svc: [DailyCost(date=d, cost_usd=round(c, 4)) for d, c in sorted(dates.items())]
+        for svc, dates in svc_daily.items()
+        if svc in top_svcs and sum(dates.values()) > 0.01
+    }
+
     logger.info("[finops:azure] fetched %d days, total=$%.2f", days, total)
     return CostSummary(
         period_start=str(start),
@@ -112,4 +121,5 @@ def fetch_azure_costs(
         by_service=by_service,
         by_region={r: round(c, 4) for r, c in region_totals.items()},
         daily_costs=daily_costs,
+        daily_by_service=daily_by_service,
     )

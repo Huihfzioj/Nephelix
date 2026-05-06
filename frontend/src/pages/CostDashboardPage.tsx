@@ -28,6 +28,7 @@ const REC_ICONS: Record<string, React.ReactNode> = {
   budget_alert:         <AlertTriangle className="w-4 h-4 text-danger-500" />,
   cost_spike:           <AlertTriangle className="w-4 h-4 text-danger-400" />,
   idle_service:         <Info          className="w-4 h-4 text-warning-500" />,
+  hybrid_benefit:       <Tag           className="w-4 h-4 text-primary-500" />,
   top_spender:          <DollarSign    className="w-4 h-4 text-primary-500" />,
   reserved_hint:        <CheckCircle   className="w-4 h-4 text-success-500" />,
   data_transfer:        <TrendingUp    className="w-4 h-4 text-warning-500" />,
@@ -41,10 +42,25 @@ const CONFIDENCE_BADGE: Record<string, string> = {
 };
 
 const ORPHAN_ICONS: Record<string, string> = {
-  volume:           '💾',
-  ip:               '🌐',
-  stopped_instance: '⏸️',
-  snapshot:         '📸',
+  volume:               '💾',
+  ip:                   '🌐',
+  stopped_instance:     '⏸️',
+  idle_instance:        '😴',
+  snapshot:             '📸',
+  abandoned_lb:         '⚖️',
+  image:                '🖼️',
+  short_lived_instance: '⚡',
+};
+
+const ORPHAN_TYPE_LABEL: Record<string, string> = {
+  volume:               'Unattached volumes',
+  ip:                   'Unassociated IPs',
+  stopped_instance:     'Stopped instances',
+  idle_instance:        'Idle instances',
+  snapshot:             'Obsolete snapshots',
+  abandoned_lb:         'Abandoned load balancers',
+  image:                'Obsolete images / AMIs',
+  short_lived_instance: 'Short-lived instances',
 };
 
 const PIE_COLORS = [
@@ -86,6 +102,78 @@ const ServicePieChart: React.FC<{ services: finopsApi.ServiceCost[] }> = ({ serv
             <span className="truncate text-gray-600 flex-1">{svc.service}</span>
             <span className="font-medium text-gray-800">{fmt(svc.cost_usd)}</span>
             <span className="text-gray-400 w-8 text-right">{svc.percentage.toFixed(0)}%</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+};
+
+// ── Service cost trend chart ──────────────────────────────────────────────────
+
+const SVC_LINE_COLORS = ['#3b82f6','#10b981','#f59e0b','#ef4444','#8b5cf6'];
+
+const ServiceTrendChart: React.FC<{
+  dailyByService: Record<string, finopsApi.DailyCost[]>;
+  byService:      finopsApi.ServiceCost[];
+}> = ({ dailyByService, byService }) => {
+  const topServices = byService
+    .filter(s => (dailyByService[s.service]?.length ?? 0) > 1)
+    .slice(0, 5);
+  if (topServices.length === 0) return null;
+
+  const allDates = [...new Set(
+    Object.values(dailyByService).flat().map(d => d.date)
+  )].sort();
+  if (allDates.length < 2) return null;
+
+  const W = 500; const H = 120;
+  const PL = 48; const PB = 20; const PT = 8; const PR = 16;
+  const plotW = W - PL - PR; const plotH = H - PT - PB;
+
+  const costMap: Record<string, Record<string, number>> = {};
+  for (const s of topServices) {
+    costMap[s.service] = {};
+    for (const d of (dailyByService[s.service] ?? [])) costMap[s.service][d.date] = d.cost_usd;
+  }
+  const maxCost = Math.max(
+    ...topServices.flatMap(s => allDates.map(d => costMap[s.service][d] ?? 0)), 0.01
+  );
+  const xOf = (i: number) => PL + (i / (allDates.length - 1)) * plotW;
+  const yOf = (v: number) => PT + plotH - (v / maxCost) * plotH;
+  const yLabels = [0, 0.5, 1].map(f => ({ v: maxCost * f, y: yOf(maxCost * f) }));
+
+  return (
+    <div>
+      <svg viewBox={`0 0 ${W} ${H}`} className="w-full" style={{ height: 130 }}>
+        {yLabels.map(({ v, y }, li) => (
+          <g key={li}>
+            <line x1={PL} y1={y} x2={W - PR} y2={y} stroke="#f3f4f6" strokeWidth="1"/>
+            <text x={PL - 4} y={y + 3} textAnchor="end" fontSize="8" fill="#9ca3af">
+              {v >= 1000 ? `$${(v / 1000).toFixed(1)}k` : v >= 1 ? `$${v.toFixed(0)}` : v > 0 ? `$${v.toFixed(2)}` : '$0'}
+            </text>
+          </g>
+        ))}
+        {topServices.map((svc, si) => {
+          const color  = SVC_LINE_COLORS[si % SVC_LINE_COLORS.length];
+          const points = allDates.map((d, i) =>
+            `${xOf(i).toFixed(1)},${yOf(costMap[svc.service][d] ?? 0).toFixed(1)}`
+          ).join(' ');
+          return <polyline key={svc.service} points={points} fill="none"
+            stroke={color} strokeWidth="1.5" strokeLinejoin="round"/>;
+        })}
+        {[0, Math.floor(allDates.length / 2), allDates.length - 1].map((i, xi) => (
+          <text key={`x-${xi}`} x={xOf(i)} y={H - 4} textAnchor="middle" fontSize="8" fill="#9ca3af">
+            {allDates[i]?.slice(5)}
+          </text>
+        ))}
+      </svg>
+      <div className="flex flex-wrap gap-x-4 gap-y-1 mt-2">
+        {topServices.map((svc, si) => (
+          <div key={svc.service} className="flex items-center gap-1.5 text-xs text-gray-600">
+            <span className="inline-block w-4 h-0.5 rounded flex-shrink-0"
+              style={{ backgroundColor: SVC_LINE_COLORS[si % SVC_LINE_COLORS.length] }}/>
+            <span className="truncate max-w-[120px]">{svc.service}</span>
           </div>
         ))}
       </div>
@@ -172,31 +260,105 @@ const TagCoverageCard: React.FC<{ coverage: finopsApi.TagCoverage }> = ({ covera
 // ── Orphaned resources ────────────────────────────────────────────────────────
 
 const OrphanPanel: React.FC<{ orphans: finopsApi.OrphanedResource[] }> = ({ orphans }) => {
-  const totalWaste = orphans.reduce((s,o)=>s+o.estimated_monthly_cost_usd, 0);
-  return (
-    <div className="card-base p-5">
-      <div className="flex items-center justify-between mb-4">
-        <h3 className="text-sm font-semibold text-gray-700">Orphaned resources</h3>
-        <span className="text-xs text-danger-600 font-semibold">
-          {fmt(totalWaste)}/mo wasted
-        </span>
+  const [openGroups, setOpenGroups] = React.useState<Set<string>>(new Set());
+
+  const totalWaste = orphans.reduce((s, o) => s + o.estimated_monthly_cost_usd, 0);
+
+  // Group by resource_type, ordered by group waste desc
+  const groups: { type: string; items: finopsApi.OrphanedResource[]; subtotal: number }[] =
+    Object.entries(
+      orphans.reduce<Record<string, finopsApi.OrphanedResource[]>>((acc, o) => {
+        (acc[o.resource_type] ??= []).push(o);
+        return acc;
+      }, {})
+    )
+      .map(([type, items]) => ({
+        type,
+        items,
+        subtotal: items.reduce((s, o) => s + o.estimated_monthly_cost_usd, 0),
+      }))
+      .sort((a, b) => b.subtotal - a.subtotal);
+
+  const toggleGroup = (type: string) =>
+    setOpenGroups(prev => {
+      const next = new Set(prev);
+      next.has(type) ? next.delete(type) : next.add(type);
+      return next;
+    });
+
+  if (orphans.length === 0) {
+    return (
+      <div className="card-base p-5">
+        <h3 className="text-sm font-semibold text-gray-700 mb-4">Waste &amp; Orphaned Resources</h3>
+        <div className="flex items-center gap-3 py-4 text-sm text-gray-500">
+          <CheckCircle className="w-5 h-5 text-green-500 flex-shrink-0" />
+          No orphaned or idle resources detected
+        </div>
       </div>
-      <div className="space-y-2">
-        {orphans.map((o, i) => (
-          <div key={i} className="flex items-start gap-3 py-2 border-b border-gray-50 last:border-0">
-            <span className="text-base flex-shrink-0">{ORPHAN_ICONS[o.resource_type] ?? '🔧'}</span>
-            <div className="flex-1 min-w-0">
-              <p className="text-sm font-medium text-gray-800 truncate">{o.name}</p>
-              <p className="text-xs text-gray-400">{o.reason}</p>
-              <p className="text-xs text-gray-400">{o.region}</p>
+    );
+  }
+
+  return (
+    <div className="card-base overflow-hidden">
+      {/* Header */}
+      <div className="flex items-center justify-between px-5 py-4 border-b border-gray-100">
+        <h3 className="text-sm font-semibold text-gray-700">Waste &amp; Orphaned Resources</h3>
+        <div className="flex items-center gap-3">
+          <span className="text-xs text-gray-400">{orphans.length} resources</span>
+          <span className="text-xs font-semibold text-danger-600 bg-danger-50 px-2 py-0.5 rounded-full">
+            {fmt(totalWaste)}/mo wasted
+          </span>
+        </div>
+      </div>
+
+      {/* Groups */}
+      <div className="divide-y divide-gray-50">
+        {groups.map(({ type, items, subtotal }) => {
+          const isOpen = openGroups.has(type);
+          const icon   = ORPHAN_ICONS[type] ?? '🔧';
+          const label  = ORPHAN_TYPE_LABEL[type] ?? type.replace(/_/g, ' ');
+          return (
+            <div key={type}>
+              {/* Group header row */}
+              <button
+                onClick={() => toggleGroup(type)}
+                className="w-full flex items-center gap-3 px-5 py-3 hover:bg-gray-50 transition-colors text-left"
+              >
+                <span className="text-base flex-shrink-0">{icon}</span>
+                <span className="flex-1 text-sm font-medium text-gray-800">{label}</span>
+                <span className="text-xs text-gray-400 mr-2">{items.length}×</span>
+                {subtotal > 0 && (
+                  <span className="text-xs font-semibold text-danger-600 w-20 text-right flex-shrink-0">
+                    {fmt(subtotal)}/mo
+                  </span>
+                )}
+                {isOpen
+                  ? <ChevronUp   className="w-3.5 h-3.5 text-gray-400 flex-shrink-0 ml-1" />
+                  : <ChevronDown className="w-3.5 h-3.5 text-gray-400 flex-shrink-0 ml-1" />}
+              </button>
+
+              {/* Item list */}
+              {isOpen && (
+                <div className="bg-gray-50 divide-y divide-gray-100">
+                  {items.map((o, i) => (
+                    <div key={i} className="flex items-start gap-3 px-8 py-2.5">
+                      <div className="flex-1 min-w-0">
+                        <p className="text-sm font-medium text-gray-800 truncate">{o.name}</p>
+                        <p className="text-xs text-gray-400 truncate">{o.reason}</p>
+                        <p className="text-xs text-gray-400">{o.region}</p>
+                      </div>
+                      {o.estimated_monthly_cost_usd > 0 && (
+                        <span className="text-xs font-semibold text-danger-500 flex-shrink-0 mt-0.5">
+                          {fmt(o.estimated_monthly_cost_usd)}/mo
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
-            {o.estimated_monthly_cost_usd > 0 && (
-              <span className="text-sm font-semibold text-danger-600 flex-shrink-0">
-                {fmt(o.estimated_monthly_cost_usd)}/mo
-              </span>
-            )}
-          </div>
-        ))}
+          );
+        })}
       </div>
     </div>
   );
@@ -293,25 +455,30 @@ const RightsizingPanel: React.FC<{ recs: finopsApi.RightsizingRecommendation[] }
 
 const RISPPanel: React.FC<{ risp: finopsApi.RISPAnalysis | null; cloudType: string }> = ({ risp, cloudType }) => {
   const [tab, setTab] = useState<'coverage' | 'ri' | 'sp' | 'gen' | 'offers' | 'expiry'>('coverage');
+  const isAzure = cloudType === 'azure';
 
   const tabs: { key: typeof tab; label: string }[] = [
-    { key: 'coverage', label: 'RI Coverage' },
-    { key: 'ri',       label: 'RI Breakeven' },
+    { key: 'coverage', label: isAzure ? 'Reservation Coverage' : 'RI Coverage' },
+    { key: 'ri',       label: isAzure ? 'Reservation Savings'  : 'RI Breakeven' },
     { key: 'sp',       label: 'Savings Plans' },
     { key: 'gen',      label: 'Gen Upgrades' },
     { key: 'offers',   label: 'Offer Breakdown' },
-    { key: 'expiry',   label: 'Expiring RIs' },
+    { key: 'expiry',   label: isAzure ? 'Expiring Reservations' : 'Expiring RIs' },
   ];
 
   if (!risp) {
     return (
       <div className="card-base p-5">
-        <h3 className="text-sm font-semibold text-gray-700 mb-4">Reserved Instances & Savings Plans</h3>
+        <h3 className="text-sm font-semibold text-gray-700 mb-4">
+          {isAzure ? 'Azure Reservations & Savings Plans' : 'Reserved Instances & Savings Plans'}
+        </h3>
         <div className="text-center py-8 text-gray-400">
           <Info className="w-8 h-8 mx-auto mb-2 text-gray-300"/>
           {cloudType === 'aws'
             ? <p className="text-sm text-gray-500">RI/SP data not available — Cost Explorer may need to be enabled in your AWS account.</p>
-            : <p className="text-sm text-gray-500">Reserved Instance & Savings Plan analysis is only available for AWS accounts.</p>
+            : cloudType === 'azure'
+            ? <p className="text-sm text-gray-500">Reservation analysis unavailable — ensure the service principal has Compute Reader and Cost Management Reader roles.</p>
+            : <p className="text-sm text-gray-500">Reserved Instance & Savings Plan analysis is available for AWS and Azure accounts.</p>
           }
         </div>
       </div>
@@ -320,7 +487,9 @@ const RISPPanel: React.FC<{ risp: finopsApi.RISPAnalysis | null; cloudType: stri
 
   return (
     <div className="card-base p-5">
-      <h3 className="text-sm font-semibold text-gray-700 mb-4">Reserved Instances & Savings Plans</h3>
+      <h3 className="text-sm font-semibold text-gray-700 mb-4">
+        {isAzure ? 'Azure Reservations & Savings Plans' : 'Reserved Instances & Savings Plans'}
+      </h3>
 
       {/* tabs */}
       <div className="flex gap-1 mb-4 bg-gray-100 rounded-lg p-1">
@@ -340,7 +509,7 @@ const RISPPanel: React.FC<{ risp: finopsApi.RISPAnalysis | null; cloudType: stri
             <div className="space-y-4">
               <div className="grid grid-cols-3 gap-3">
                 <div className="bg-gray-50 rounded-lg p-3 text-center">
-                  <p className="text-xs text-gray-500 mb-1">RI Coverage</p>
+                  <p className="text-xs text-gray-500 mb-1">{isAzure ? 'Reservation Coverage' : 'RI Coverage'}</p>
                   <p className="text-xl font-bold text-primary-600">{risp.ri_coverage.coverage_pct.toFixed(1)}%</p>
                 </div>
                 <div className="bg-gray-50 rounded-lg p-3 text-center">
@@ -354,7 +523,7 @@ const RISPPanel: React.FC<{ risp: finopsApi.RISPAnalysis | null; cloudType: stri
               </div>
               {risp.ri_underutilized.length > 0 && (
                 <div>
-                  <p className="text-xs font-medium text-gray-600 mb-2">Underutilized RIs</p>
+                  <p className="text-xs font-medium text-gray-600 mb-2">{isAzure ? 'Underutilized Reservations' : 'Underutilized RIs'}</p>
                   <table className="w-full text-xs">
                     <thead><tr className="text-gray-400 border-b border-gray-100">
                       <th className="text-left pb-1">Instance</th>
@@ -413,7 +582,12 @@ const RISPPanel: React.FC<{ risp: finopsApi.RISPAnalysis | null; cloudType: stri
               </tbody>
             </table>
           ) : (
-            <p className="text-sm text-gray-400">No RI recommendations available.</p>
+            <p className="text-sm text-gray-400">No {isAzure ? 'reservation' : 'RI'} recommendations available.</p>
+          )}
+          {isAzure && risp.ri_breakeven.length > 0 && (
+            <p className="text-xs text-gray-400 mt-2">
+              Per-meter analysis based on your current VM inventory. Savings assume 1-year no-upfront Azure Reservation (~32% vs on-demand).
+            </p>
           )}
         </div>
       )}
@@ -1387,8 +1561,8 @@ const BudgetBar: React.FC<{ spent: number; budget: number }> = ({ spent, budget 
 
 const ReportView: React.FC<{ report: finopsApi.FinOpsReport; accountId: string; orgId: string | null }> = ({ report, accountId, orgId }) => {
   const [expanded, setExpanded] = useState<string | null>(null);
-  const { summary, recommendations, forecast, anomaly_days, comparison,
-          budget_usd, orphaned_resources, tag_coverage } = report;
+  const { summary, recommendations, forecast, anomaly_days, service_anomalies,
+          comparison, budget_usd, orphaned_resources, tag_coverage } = report;
 
   const TrendIcon = forecast?.trend === 'increasing'
     ? <TrendingUp   className="w-4 h-4 text-danger-500"/>
@@ -1448,6 +1622,42 @@ const ReportView: React.FC<{ report: finopsApi.FinOpsReport; accountId: string; 
         </div>
       )}
 
+      {/* service anomaly panel */}
+      {(service_anomalies ?? []).length > 0 && (
+        <div className="card-base p-4">
+          <div className="flex items-center gap-2 mb-3">
+            <AlertTriangle className="w-4 h-4 text-warning-500"/>
+            <h3 className="text-sm font-semibold text-gray-700">Service anomalies</h3>
+            <span className="ml-auto text-xs bg-warning-100 text-warning-700 px-2 py-0.5 rounded-full font-medium">
+              {service_anomalies.length} service{service_anomalies.length > 1 ? 's' : ''}
+            </span>
+          </div>
+          <div className="space-y-2">
+            {service_anomalies.map((a, i) => (
+              <div key={i} className="flex items-center gap-3 px-3 py-2 bg-warning-50 rounded-lg border border-warning-100">
+                <div className="flex-1 min-w-0">
+                  <p className="text-sm font-medium text-gray-800 truncate">{a.service}</p>
+                  <p className="text-xs text-gray-400">{a.detected_date}</p>
+                </div>
+                <div className="text-right flex-shrink-0">
+                  <p className="text-sm font-semibold text-gray-800">{fmt(a.actual_cost_usd)}</p>
+                  <p className="text-xs text-gray-400">exp. {fmt(a.expected_cost_usd)}</p>
+                </div>
+                <span className={`text-xs font-bold px-2 py-1 rounded flex-shrink-0 ${
+                  a.deviation_pct >= 100 ? 'bg-danger-100 text-danger-700' : 'bg-warning-100 text-warning-700'
+                }`}>
+                  +{a.deviation_pct.toFixed(0)}%
+                </span>
+              </div>
+            ))}
+          </div>
+          <p className="text-xs text-gray-400 mt-3">
+            Each row is a day where that service's spend exceeded its rolling-mean threshold.
+            z-scores: {service_anomalies.map(a => `${a.service.split('/').pop()} z=${a.z_score > 0 ? '+' : ''}${a.z_score.toFixed(1)}`).join(' · ')}.
+          </p>
+        </div>
+      )}
+
       {/* charts */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div className="card-base p-5">
@@ -1477,6 +1687,17 @@ const ReportView: React.FC<{ report: finopsApi.FinOpsReport; accountId: string; 
         </div>
       </div>
 
+      {/* service cost trends */}
+      {Object.keys(summary.daily_by_service ?? {}).length > 0 && (
+        <div className="card-base p-5">
+          <h3 className="text-sm font-semibold text-gray-700 mb-4">Service cost trends (top 5)</h3>
+          <ServiceTrendChart
+            dailyByService={summary.daily_by_service}
+            byService={summary.by_service}
+          />
+        </div>
+      )}
+
       {/* region breakdown */}
       {Object.keys(summary.by_region).length > 0 && (
         <div className="card-base p-5">
@@ -1486,7 +1707,7 @@ const ReportView: React.FC<{ report: finopsApi.FinOpsReport; accountId: string; 
       )}
 
       {/* orphaned resources */}
-      {orphaned_resources.length > 0 && <OrphanPanel orphans={orphaned_resources}/>}
+      <OrphanPanel orphans={orphaned_resources}/>
 
       {/* recommendations */}
       {recommendations.length > 0 && (
@@ -1674,7 +1895,7 @@ const AccountCard: React.FC<{
 
 // ── Anomaly config panel ───────────────────────────────────────────────────────
 
-const AnomalyConfigPanel: React.FC<{ accountId: string; orgId: string | null }> = ({ accountId, orgId }) => {
+const AnomalyConfigPanel: React.FC<{ accountId: string; orgId: string | null }> = ({ accountId }) => {
   const [open,      setOpen]      = useState(false);
   const [threshold, setThreshold] = useState('50');
   const [lookback,  setLookback]  = useState('7');
@@ -1857,7 +2078,7 @@ const CostDashboardPage: React.FC = () => {
           </div>
 
           {reportError && <div className="alert alert-error text-sm">{reportError}</div>}
-          {report && selected && <ReportView report={report} accountId={selected.id} orgId={selected.org_id ?? orgId}/>}
+          {report && selected && <ReportView report={report} accountId={selected.id} orgId={selected.org_id}/>}
           {!report && !loadingReport && !reportError && (
             <div className="card-base p-10 text-center">
               <DollarSign className="w-8 h-8 text-gray-200 mx-auto mb-2"/>

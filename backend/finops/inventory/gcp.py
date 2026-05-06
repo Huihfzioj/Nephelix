@@ -8,7 +8,7 @@ from google.auth.transport.requests import AuthorizedSession
 from google.oauth2 import service_account
 from googleapiclient import discovery
 
-from backend.shared.schemas.finops import OrphanedResource, TagCoverage
+from backend.shared.schemas.finops import DiscoveredResource, OrphanedResource, TagCoverage
 
 logger = logging.getLogger(__name__)
 
@@ -560,3 +560,231 @@ def get_tag_coverage_gcp(service_account_json: str, project_id: str) -> TagCover
         coverage_pct=round(tagged / total * 100, 1) if total else 100.0,
         untagged_sample=untagged_sample,
     )
+
+
+def list_all_resources_gcp(
+    service_account_json: str, project_id: str
+) -> list[DiscoveredResource]:
+    """Return all discoverable resources in a GCP project (Komiser pattern)."""
+    discovered: list[DiscoveredResource] = []
+    creds   = _build_creds(service_account_json)
+    compute = _build_compute(service_account_json)
+
+    # ── Compute: VM instances ─────────────────────────────────────────────────
+    try:
+        result = compute.instances().aggregatedList(project=project_id).execute()
+        for zone_scope in result.get("items", {}).values():
+            for inst in zone_scope.get("instances", []):
+                discovered.append(DiscoveredResource(
+                    resource_id=inst["selfLink"],
+                    resource_type="gce_instance",
+                    name=inst["name"],
+                    region=inst.get("zone", "").split("/")[-1],
+                    tags=inst.get("labels", {}),
+                    monthly_cost_usd=0.0,
+                ))
+        logger.info("[gcp] instances → %d", sum(
+            len(s.get("instances", [])) for s in result.get("items", {}).values()
+        ))
+    except Exception as exc:
+        logger.warning("[gcp] list instances: %s", exc)
+
+    # ── Compute: Persistent disks ─────────────────────────────────────────────
+    try:
+        result = compute.disks().aggregatedList(project=project_id).execute()
+        for zone_scope in result.get("items", {}).values():
+            for disk in zone_scope.get("disks", []):
+                discovered.append(DiscoveredResource(
+                    resource_id=disk["selfLink"],
+                    resource_type="volume",
+                    name=disk["name"],
+                    region=disk.get("zone", "").split("/")[-1],
+                    tags=disk.get("labels", {}),
+                    monthly_cost_usd=0.0,
+                ))
+    except Exception as exc:
+        logger.warning("[gcp] list disks: %s", exc)
+
+    # ── Compute: Snapshots ────────────────────────────────────────────────────
+    try:
+        result = compute.snapshots().list(project=project_id).execute()
+        for snap in result.get("items", []):
+            discovered.append(DiscoveredResource(
+                resource_id=snap["selfLink"],
+                resource_type="snapshot",
+                name=snap["name"],
+                region="global",
+                tags=snap.get("labels", {}),
+                monthly_cost_usd=0.0,
+            ))
+    except Exception as exc:
+        logger.warning("[gcp] list snapshots: %s", exc)
+
+    # ── GCS buckets ───────────────────────────────────────────────────────────
+    try:
+        storage = discovery.build("storage", "v1", credentials=creds, cache_discovery=False)
+        req = storage.buckets().list(project=project_id)
+        while req:
+            result = req.execute()
+            for bucket in result.get("items", []):
+                discovered.append(DiscoveredResource(
+                    resource_id=f"//storage.googleapis.com/{bucket['name']}",
+                    resource_type="gcs_bucket",
+                    name=bucket["name"],
+                    region=bucket.get("location", ""),
+                    tags=bucket.get("labels", {}),
+                    monthly_cost_usd=0.0,
+                ))
+            req = storage.buckets().list_next(req, result)
+    except Exception as exc:
+        logger.warning("[gcp] list buckets: %s", exc)
+
+    # ── GKE clusters ──────────────────────────────────────────────────────────
+    try:
+        container = discovery.build("container", "v1", credentials=creds, cache_discovery=False)
+        result = container.projects().locations().clusters().list(
+            parent=f"projects/{project_id}/locations/-"
+        ).execute()
+        for cluster in result.get("clusters", []):
+            discovered.append(DiscoveredResource(
+                resource_id=cluster.get("selfLink", cluster["name"]),
+                resource_type="gke_cluster",
+                name=cluster["name"],
+                region=cluster.get("location", ""),
+                tags=cluster.get("resourceLabels", {}),
+                monthly_cost_usd=0.0,
+            ))
+    except Exception as exc:
+        logger.warning("[gcp] list GKE: %s", exc)
+
+    # ── Cloud SQL instances ───────────────────────────────────────────────────
+    try:
+        sqladmin = discovery.build("sqladmin", "v1", credentials=creds, cache_discovery=False)
+        result   = sqladmin.instances().list(project=project_id).execute()
+        for inst in result.get("items", []):
+            discovered.append(DiscoveredResource(
+                resource_id=f"//cloudsql.googleapis.com/projects/{project_id}/instances/{inst['name']}",
+                resource_type="cloud_sql",
+                name=inst["name"],
+                region=inst.get("region", ""),
+                tags=inst.get("userLabels", {}),
+                monthly_cost_usd=0.0,
+            ))
+    except Exception as exc:
+        logger.warning("[gcp] list Cloud SQL: %s", exc)
+
+    # ── Cloud Functions (v2) ──────────────────────────────────────────────────
+    try:
+        functions = discovery.build(
+            "cloudfunctions", "v2", credentials=creds, cache_discovery=False
+        )
+        result = functions.projects().locations().functions().list(
+            parent=f"projects/{project_id}/locations/-"
+        ).execute()
+        for fn in result.get("functions", []):
+            name = fn["name"].split("/")[-1]
+            region = fn["name"].split("/")[3] if "/locations/" in fn["name"] else ""
+            discovered.append(DiscoveredResource(
+                resource_id=fn["name"],
+                resource_type="cloud_function",
+                name=name,
+                region=region,
+                tags=fn.get("labels", {}),
+                monthly_cost_usd=0.0,
+            ))
+    except Exception as exc:
+        logger.warning("[gcp] list Cloud Functions: %s", exc)
+
+    # ── BigQuery datasets ─────────────────────────────────────────────────────
+    try:
+        bq  = discovery.build("bigquery", "v2", credentials=creds, cache_discovery=False)
+        req = bq.datasets().list(projectId=project_id)
+        while req:
+            result = req.execute()
+            for ds in result.get("datasets", []):
+                ds_id    = ds["datasetReference"]["datasetId"]
+                location = ds.get("location", "")
+                discovered.append(DiscoveredResource(
+                    resource_id=(
+                        f"//bigquery.googleapis.com/projects/{project_id}/datasets/{ds_id}"
+                    ),
+                    resource_type="bigquery_dataset",
+                    name=ds_id,
+                    region=location,
+                    tags=ds.get("labels", {}),
+                    monthly_cost_usd=0.0,
+                ))
+            req = bq.datasets().list_next(req, result)
+    except Exception as exc:
+        logger.warning("[gcp] list BigQuery datasets: %s", exc)
+
+    # ── Pub/Sub topics ────────────────────────────────────────────────────────
+    try:
+        pubsub = discovery.build("pubsub", "v1", credentials=creds, cache_discovery=False)
+        req = pubsub.projects().topics().list(project=f"projects/{project_id}")
+        while req:
+            result = req.execute()
+            for topic in result.get("topics", []):
+                name = topic["name"].split("/")[-1]
+                discovered.append(DiscoveredResource(
+                    resource_id=topic["name"],
+                    resource_type="pubsub_topic",
+                    name=name,
+                    region="global",
+                    tags=topic.get("labels", {}),
+                    monthly_cost_usd=0.0,
+                ))
+            req = pubsub.projects().topics().list_next(req, result)
+    except Exception as exc:
+        logger.warning("[gcp] list Pub/Sub topics: %s", exc)
+
+    # ── Cloud Run services ────────────────────────────────────────────────────
+    try:
+        run = discovery.build("run", "v2", credentials=creds, cache_discovery=False)
+        req = run.projects().locations().services().list(
+            parent=f"projects/{project_id}/locations/-"
+        )
+        while req:
+            result = req.execute()
+            for svc in result.get("services", []):
+                name   = svc["name"].split("/")[-1]
+                region = svc["name"].split("/")[3] if "/locations/" in svc["name"] else ""
+                discovered.append(DiscoveredResource(
+                    resource_id=svc["name"],
+                    resource_type="cloud_run",
+                    name=name,
+                    region=region,
+                    tags=svc.get("labels", {}),
+                    monthly_cost_usd=0.0,
+                ))
+            req = run.projects().locations().services().list_next(req, result)
+    except Exception as exc:
+        logger.warning("[gcp] list Cloud Run services: %s", exc)
+
+    # ── Artifact Registry repositories ────────────────────────────────────────
+    try:
+        ar  = discovery.build(
+            "artifactregistry", "v1", credentials=creds, cache_discovery=False
+        )
+        req = ar.projects().locations().repositories().list(
+            parent=f"projects/{project_id}/locations/-"
+        )
+        while req:
+            result = req.execute()
+            for repo in result.get("repositories", []):
+                name   = repo["name"].split("/")[-1]
+                region = repo["name"].split("/")[3] if "/locations/" in repo["name"] else ""
+                discovered.append(DiscoveredResource(
+                    resource_id=repo["name"],
+                    resource_type="artifact_registry",
+                    name=name,
+                    region=region,
+                    tags=repo.get("labels", {}),
+                    monthly_cost_usd=0.0,
+                ))
+            req = ar.projects().locations().repositories().list_next(req, result)
+    except Exception as exc:
+        logger.warning("[gcp] list Artifact Registry repos: %s", exc)
+
+    logger.info("[gcp] discovered %d resources in project %s", len(discovered), project_id)
+    return discovered

@@ -12,9 +12,12 @@ import IaCViewerPage from './pages/IaCViewerPage';
 import CostDashboardPage from './pages/CostDashboardPage';
 import PoolsPage from './pages/PoolsPage';
 import TTLPoliciesPage from './pages/TTLPoliciesPage';
-import ResourceBookingPage from './pages/ResourceBookingPage';
+import AnomalyFeedPage from './pages/AnomalyFeedPage';
+import OptimizationActionsPage from './pages/OptimizationActionsPage';
+import ActivityLogPage from './pages/ActivityLogPage';
 import ObservabilityPage from './pages/ObservabilityPage';
 import SettingsPage from './pages/SettingsPage';
+import InventoryPage from './pages/InventoryPage';
 import './App.css';
 
 function App() {
@@ -37,9 +40,12 @@ function App() {
           <Route path="/costs" element={<CostDashboardPage />} />
           <Route path="/pools" element={<PoolsPage />} />
           <Route path="/ttl" element={<TTLPoliciesPage />} />
-          <Route path="/bookings" element={<ResourceBookingPage />} />
+          <Route path="/anomalies" element={<AnomalyFeedPage />} />
+          <Route path="/optimization" element={<OptimizationActionsPage />} />
+          <Route path="/activity" element={<ActivityLogPage />} />
           <Route path="/observability/:runId" element={<ObservabilityPage />} />
           <Route path="/settings" element={<SettingsPage />} />
+          <Route path="/inventory" element={<InventoryPage />} />
         </Route>
 
         {/* Fallback */}

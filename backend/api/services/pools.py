@@ -134,6 +134,7 @@ class PoolService:
         resource_name: Optional[str] = None,
         cost_usd: Optional[float] = None,
         assigned_by: str = "manual",
+        tags: Optional[dict] = None,
     ) -> ResourcePoolAssignment:
         self.db.query(ResourcePoolAssignment).filter_by(
             cloud_account_id=cloud_account_id,
@@ -148,6 +149,7 @@ class PoolService:
             resource_name=resource_name,
             cost_usd=cost_usd,
             assigned_by=assigned_by,
+            tags=tags or {},
         )
         self.db.add(assignment)
         self.db.commit()

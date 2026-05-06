@@ -53,7 +53,8 @@ def init_db():
         import backend.api.models.cloud   # registers CloudAccount
         import backend.api.models.finops   # registers PowerSchedule, AlertDestination, AnomalyConfig, TTLPolicy
         import backend.api.models.pools    # registers Pool, PoolAssignmentRule, ResourcePoolAssignment
-        import backend.api.models.booking  # registers ShareableResource, ResourceBooking
+        import backend.api.models.actions  # registers CostAnomaly, ServiceCostAnomaly, RecommendationAction, ActionAuditLog, UnitMetric
+        import backend.api.models.views    # registers SavedView, ResourceCountAlert
         from backend.api.models.user import Base as AppBase
         AppBase.metadata.create_all(bind=engine)
     except Exception:
@@ -83,7 +84,7 @@ def _run_migrations() -> None:
             account_id  UUID NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
             type        VARCHAR(16) NOT NULL,
             destination VARCHAR(512) NOT NULL,
-            events      JSONB NOT NULL DEFAULT '["budget_exceeded","anomaly_detected","orphan_found"]',
+            events      JSONB NOT NULL DEFAULT '["budget_exceeded","anomaly_detected","orphan_found","pool_budget_exceeded"]',
             enabled     BOOLEAN NOT NULL DEFAULT TRUE,
             created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )""",
@@ -137,27 +138,6 @@ def _run_migrations() -> None:
             lookback_days INTEGER NOT NULL DEFAULT 7,
             updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )""",
-        # ── Resource booking (shareable resources) ───────────────────────
-        """CREATE TABLE IF NOT EXISTS shareable_resources (
-            id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-            cloud_account_id UUID NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
-            resource_id      VARCHAR(512) NOT NULL,
-            resource_type    VARCHAR(64) NOT NULL,
-            name             VARCHAR(256) NOT NULL,
-            description      TEXT,
-            created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        )""",
-        """CREATE TABLE IF NOT EXISTS resource_bookings (
-            id                    UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-            shareable_resource_id UUID NOT NULL REFERENCES shareable_resources(id) ON DELETE CASCADE,
-            booked_by_user_id     UUID NOT NULL,
-            title                 VARCHAR(256) NOT NULL,
-            notes                 TEXT,
-            start_time            TIMESTAMPTZ NOT NULL,
-            end_time              TIMESTAMPTZ NOT NULL,
-            status                VARCHAR(16) NOT NULL DEFAULT 'active',
-            created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        )""",
         # ── TTL / auto-cleanup policies ───────────────────────────────────
         """CREATE TABLE IF NOT EXISTS ttl_policies (
             id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -170,6 +150,104 @@ def _run_migrations() -> None:
             tag_filter_val VARCHAR(128),
             enabled        BOOLEAN NOT NULL DEFAULT TRUE,
             created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""",
+        # ── Persisted cost anomalies with snooze/FP status ───────────────
+        """CREATE TABLE IF NOT EXISTS cost_anomalies (
+            id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            cloud_account_id  UUID NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+            detected_date     VARCHAR(10) NOT NULL,
+            actual_cost_usd   FLOAT NOT NULL,
+            expected_cost_usd FLOAT NOT NULL,
+            deviation_pct     FLOAT NOT NULL,
+            status            VARCHAR(16) NOT NULL DEFAULT 'active',
+            snooze_until      TIMESTAMPTZ,
+            notes             TEXT,
+            created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            UNIQUE(cloud_account_id, detected_date)
+        )""",
+        # ── Per-service anomaly detection ────────────────────────────────
+        """CREATE TABLE IF NOT EXISTS service_cost_anomalies (
+            id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            cloud_account_id  UUID NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+            detected_date     VARCHAR(10) NOT NULL,
+            service_name      VARCHAR(200) NOT NULL,
+            actual_cost_usd   FLOAT NOT NULL,
+            expected_cost_usd FLOAT NOT NULL,
+            deviation_pct     FLOAT NOT NULL,
+            z_score           FLOAT NOT NULL DEFAULT 0.0,
+            status            VARCHAR(16) NOT NULL DEFAULT 'active',
+            created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            UNIQUE(cloud_account_id, detected_date, service_name)
+        )""",
+        # ── Human-in-the-loop recommendation approval queue ──────────────
+        """CREATE TABLE IF NOT EXISTS recommendation_actions (
+            id                    UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            cloud_account_id      UUID NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+            recommendation_type   VARCHAR(64) NOT NULL,
+            resource_id           VARCHAR(512),
+            resource_type         VARCHAR(64),
+            title                 VARCHAR(256) NOT NULL,
+            description           TEXT,
+            potential_savings_usd FLOAT,
+            status                VARCHAR(16) NOT NULL DEFAULT 'pending',
+            snooze_until          TIMESTAMPTZ,
+            reviewed_by           UUID,
+            reviewed_at           TIMESTAMPTZ,
+            created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""",
+        # ── Immutable audit trail ─────────────────────────────────────────
+        """CREATE TABLE IF NOT EXISTS action_audit_log (
+            id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            performed_by UUID NOT NULL,
+            action_type  VARCHAR(64) NOT NULL,
+            entity_type  VARCHAR(64) NOT NULL,
+            entity_id    VARCHAR(128),
+            details      JSONB,
+            created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""",
+        # ── Unit metrics for cost-per-unit economics ──────────────────────
+        """CREATE TABLE IF NOT EXISTS unit_metrics (
+            id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            pool_id      UUID NOT NULL REFERENCES pools(id) ON DELETE CASCADE,
+            name         VARCHAR(128) NOT NULL,
+            value        FLOAT NOT NULL,
+            period_month VARCHAR(7) NOT NULL,
+            created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            UNIQUE(pool_id, name, period_month)
+        )""",
+        # ── Resource tags cache ───────────────────────────────────────────
+        "ALTER TABLE resource_pool_assignments ADD COLUMN IF NOT EXISTS tags JSONB DEFAULT '{}'",
+        # ── Saved inventory views ─────────────────────────────────────────
+        """CREATE TABLE IF NOT EXISTS saved_views (
+            id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id     UUID,
+            org_id      UUID,
+            name        VARCHAR(128) NOT NULL,
+            description VARCHAR(512),
+            filters     JSONB NOT NULL DEFAULT '[]',
+            created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""",
+        # ── Resource count alerts ─────────────────────────────────────────
+        """CREATE TABLE IF NOT EXISTS resource_count_alerts (
+            id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id       UUID,
+            org_id        UUID,
+            name          VARCHAR(128) NOT NULL,
+            resource_type VARCHAR(64),
+            cloud_type    VARCHAR(32),
+            pool_id       UUID,
+            threshold     INTEGER NOT NULL,
+            operator      VARCHAR(4) NOT NULL DEFAULT 'gt',
+            destination   VARCHAR(512) NOT NULL,
+            dest_type     VARCHAR(16) NOT NULL DEFAULT 'email',
+            enabled       BOOLEAN NOT NULL DEFAULT TRUE,
+            last_count    INTEGER,
+            last_checked  TIMESTAMPTZ,
+            last_fired    TIMESTAMPTZ,
+            created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )""",
     ]
     try:
