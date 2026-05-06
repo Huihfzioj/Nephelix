@@ -12,8 +12,8 @@
     "test:ui": "vitest --ui"
   },
   "dependencies": {
-    "@types/react-syntax-highlighter": "^15.5.13",
-    "axios": "^1.6.0",
+    "@xyflow/react": "^12.10.2",
+    "axios": "^1.15.2",
     "date-fns": "^2.30.0",
     "lucide-react": "^1.8.0",
     "react": "^18.2.0",
@@ -21,6 +21,7 @@
     "react-router-dom": "^6.20.0",
     "react-syntax-highlighter": "^16.1.1",
     "recharts": "^2.10.0",
+    "tailwindcss-animate": "^1.0.7",
     "zustand": "^4.4.0"
   },
   "devDependencies": {
@@ -28,11 +29,12 @@
     "@testing-library/react": "^14.1.2",
     "@testing-library/user-event": "^14.5.1",
     "@types/node": "^20.10.0",
+    "@types/react-syntax-highlighter": "^15.5.13",
     "@types/react": "^18.2.37",
     "@types/react-dom": "^18.2.15",
     "@vitejs/plugin-react": "^4.2.1",
     "autoprefixer": "^10.4.16",
-    "postcss": "^8.4.31",
+    "postcss": "^8.5.10",
     "tailwindcss": "^3.3.0",
     "typescript": "^5.2.2",
     "vite": "^5.0.2",

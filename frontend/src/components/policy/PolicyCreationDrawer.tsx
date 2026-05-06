@@ -15,12 +15,6 @@ const POLICY_TYPES: { value: PolicyTypeKey; label: string; icon: React.ReactNode
   { value: 'custom',     label: 'Custom',     icon: <Settings className="w-4 h-4" /> },
 ];
 
-const TEMPLATES = [
-  { id: 't1', name: 'Read-Only S3 Access', category: 'common',   code: 'package s3\ndefault allow = false\nallow { input.action == "s3:GetObject" }' },
-  { id: 't2', name: 'Enforce Encryption',  category: 'security', code: 'package encryption\ndefault deny = false\ndeny { not input.encryption_enabled }' },
-  { id: 't3', name: 'Cost Tags Required',  category: 'cost',     code: 'package tags\ndefault deny = false\ndeny { not input.tags["CostCenter"] }' },
-  { id: 't4', name: 'Network Isolation',   category: 'security', code: 'package network\ndefault deny = false\ndeny { input.public_access }' },
-];
 
 const MOCK_GENERATED = `package generated_policy
 
@@ -62,7 +56,7 @@ const PolicyCreationDrawer: React.FC<Props> = ({ open, onClose, onSave }) => {
   const [orgStatus, setOrgStatus]             = useState<'pending' | 'approved' | 'rejected' | null>(null);
 
   const reset = () => {
-    setMode(null); setShowTemplates(false); setPolicyType('compliance');
+    setMode(null); setPolicyType('compliance');
     setPolicyName(''); setDescription(''); setConditions([]);
     setCustomCode(''); setCode(''); setIsGenerating(false); setIsValidating(false);
     setValidationResult(null); setEnabledForUser(false); setOrgStatus(null);

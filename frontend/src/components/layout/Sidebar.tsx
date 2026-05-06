@@ -20,7 +20,7 @@ import { listPersonalCloudAccounts } from '../../api/settingsApi';
 
 const BASE_NAV_ITEMS = [
   { title: 'Dashboard',     url: '/dashboard',       icon: LayoutDashboard, requiresAwsAccount: false },
-  { title: 'New Pipeline',  url: '/new-deployment',  icon: Plus,            requiresAwsAccount: false },
+  { title: 'New Pipeline',  url: '/pipeline/start',  icon: Plus,            requiresAwsAccount: false },
   { title: 'My Policies',   url: '/policies',        icon: ScrollText,      requiresAwsAccount: false },
   { title: 'Pipelines',     url: '/pipeline',        icon: GitBranch,       requiresAwsAccount: false },
   { title: 'Security',      url: '/audit',           icon: Shield,          requiresAwsAccount: false },
@@ -82,7 +82,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ collapsed, onToggle }) => {
           {navItems.map((item) => {
             // Match exactly for dashboard and new-deployment; prefix match for others
             const isActive =
-              item.url === '/dashboard' || item.url === '/new-deployment'
+              item.url === '/dashboard' || item.url === '/pipeline/start'
                 ? location.pathname === item.url
                 : location.pathname.startsWith(item.url);
 

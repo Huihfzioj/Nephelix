@@ -7,6 +7,15 @@ import MyPoliciesPage from './pages/MyPoliciesPage';
 import PolicyGenerationPage from './pages/PolicyGenerationPage';
 import NewDeploymentPage from './pages/NewDeploymentPage';
 import PipelineStatusPage from './pages/PipelineStatusPage';
+import PipelineMonitorPage from './pages/PipelineMonitorPage';
+import PipelineStep1 from './pages/pipeline/PipelineStep1';
+import PipelineStep2 from './pages/pipeline/PipelineStep2';
+import PipelineStep3 from './pages/pipeline/PipelineStep3';
+import PipelineStep4 from './pages/pipeline/PipelineStep4';
+import PipelineStep5 from './pages/pipeline/PipelineStep5';
+import PipelineStep6 from './pages/pipeline/PipelineStep6';
+import PipelineStep7 from './pages/pipeline/PipelineStep7';
+import PipelineStep8 from './pages/pipeline/PipelineStep8';
 import AuditReportPage from './pages/AuditReportPage';
 import IaCViewerPage from './pages/IaCViewerPage';
 import CostDashboardPage from './pages/CostDashboardPage';
@@ -34,6 +43,16 @@ function App() {
           <Route path="/policies" element={<MyPoliciesPage />} />
           <Route path="/policy-generation" element={<PolicyGenerationPage />} />
           <Route path="/new-deployment" element={<NewDeploymentPage />} />
+          {/* Pipeline steps */}
+          <Route path="/pipeline/start" element={<PipelineStep1 />} />
+          <Route path="/pipeline/source-analysis" element={<PipelineStep2 />} />
+          <Route path="/pipeline/architecture" element={<PipelineStep3 />} />
+          <Route path="/pipeline/terraform" element={<PipelineStep4 />} />
+          <Route path="/pipeline/iac-security" element={<PipelineStep5 />} />
+          <Route path="/pipeline/approval" element={<PipelineStep6 />} />
+          <Route path="/pipeline/deployment" element={<PipelineStep7 />} />
+          <Route path="/pipeline/post-deploy" element={<PipelineStep8 />} />
+          <Route path="/pipeline" element={<PipelineMonitorPage />} />
           <Route path="/pipeline/:runId" element={<PipelineStatusPage />} />
           <Route path="/audit/:runId" element={<AuditReportPage />} />
           <Route path="/iac/:runId" element={<IaCViewerPage />} />

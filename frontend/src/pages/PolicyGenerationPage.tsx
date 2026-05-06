@@ -30,61 +30,6 @@ const PROVIDERS: { value: Provider; label: string }[] = [
   { value: 'gcp',   label: 'GCP'   },
 ];
 
-const TEMPLATES = [
-  {
-    id: 'pt1', name: 'Read-Only S3 Access', category: 'common',
-    description: 'Grants read-only access to a specific S3 bucket',
-    code: `package s3_read_only
-
-import future.keywords.if
-
-default allow := false
-
-allow if {
-  input.action == "s3:GetObject"
-  startswith(input.resource, "arn:aws:s3:::bucket-name")
-}`,
-  },
-  {
-    id: 'pt2', name: 'Enforce Encryption', category: 'security',
-    description: 'Denies unencrypted uploads to S3',
-    code: `package enforce_encryption
-
-import future.keywords.if
-
-default deny := false
-
-deny if {
-  not input.encryption_enabled
-}`,
-  },
-  {
-    id: 'pt3', name: 'Cost Optimisation Tags', category: 'cost',
-    description: 'Requires cost allocation tags on all resources',
-    code: `package cost_tags
-
-import future.keywords.if
-
-default deny := false
-
-deny if {
-  not input.tags["CostCenter"]
-}`,
-  },
-  {
-    id: 'pt4', name: 'Network Isolation', category: 'security',
-    description: 'Restricts resource creation to specific VPCs',
-    code: `package network_isolation
-
-import future.keywords.if
-
-default deny := false
-
-deny if {
-  input.public_access == true
-}`,
-  },
-];
 
 // ── Shared styles ─────────────────────────────────────────────────────────────
 

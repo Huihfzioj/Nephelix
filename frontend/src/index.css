@@ -1,6 +1,78 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+/* ── Nephele design-system CSS variables ──────────────────────────────── */
+@layer base {
+  :root {
+    --background: 200 20% 97%;
+    --foreground: 199 46% 16%;
+    --card: 0 0% 100%;
+    --card-foreground: 199 46% 16%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 199 46% 16%;
+    --primary: 197 100% 61%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 204 60% 58%;
+    --secondary-foreground: 0 0% 100%;
+    --muted: 200 20% 95%;
+    --muted-foreground: 199 46% 40%;
+    --accent: 193 100% 38%;
+    --accent-foreground: 0 0% 100%;
+    --destructive: 0 64% 50%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 199 20% 88%;
+    --input: 199 20% 88%;
+    --ring: 197 100% 61%;
+    --radius: 0.5rem;
+  }
+}
+
+/* ── Nephele utility classes ──────────────────────────────────────────── */
+@layer components {
+  .nephele-card {
+    @apply rounded-2xl border p-6;
+    background: hsla(0, 0%, 100%, 0.95);
+    border-color: hsla(199, 46%, 16%, 0.1);
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.08);
+  }
+  .nephele-glass {
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    backdrop-filter: blur(10px);
+  }
+  .nephele-gradient-cta {
+    background: linear-gradient(180deg, #38CAFF 0%, #009FC3 100%);
+  }
+  .nephele-gradient-text {
+    background: linear-gradient(135deg, #38CAFF, #009FC3);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+  .nephele-badge {
+    @apply inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs font-semibold;
+  }
+  .nephele-input {
+    @apply rounded-lg border px-4 py-3 text-sm transition-colors outline-none;
+    background: rgba(0, 0, 0, 0.02);
+    border-color: rgba(0, 50, 100, 0.1);
+  }
+  .nephele-input:focus {
+    border-color: #4DA6D6;
+    background: rgba(77, 166, 214, 0.05);
+  }
+}
+
+/* React Flow overrides */
+.react-flow__node {
+  border: none !important;
+  box-shadow: none !important;
+}
+.react-flow__edge-path {
+  stroke-width: 2;
+}
 
 @layer base {
   * {
