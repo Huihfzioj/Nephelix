@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { login, register, saveToken, saveUser, DEMO_CREDENTIALS } from '../store/authStore';
+import { login, register, saveToken, saveUser } from '../store/authStore';
 import '../styles/AuthPage.css';
 
 // VITE_API_URL is already the full base (e.g. http://localhost:8000/api/v1)
@@ -61,12 +61,6 @@ export default function AuthPage() {
   const handleRegisterChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const { name, value } = e.target;
     setRegisterData((prev) => ({ ...prev, [name]: value }));
-    setError('');
-  };
-
-  /** Fill the login form with a demo account with one click. */
-  const fillDemo = (email: string, password: string) => {
-    setLoginData({ email, password });
     setError('');
   };
 
@@ -139,29 +133,6 @@ export default function AuthPage() {
               style={{ display: 'block', margin: '0 auto 0.25rem', height: '80px' }}
             />
             <h1 style={{ marginTop: 0 }}>Nephelix</h1>
-          </div>
-
-          {/* ── Demo credentials hint ─────────────────────────────────── */}
-          <div className="demo-accounts">
-            <p className="demo-accounts__title">Default demo accounts</p>
-            <div className="demo-accounts__grid">
-              {DEMO_CREDENTIALS.map((cred) => (
-                <button
-                  key={cred.role}
-                  type="button"
-                  className={`demo-account-card demo-account-card--${cred.role}`}
-                  onClick={() => {
-                    setActiveTab('login');
-                    fillDemo(cred.email, cred.password);
-                  }}
-                  title={`Sign in as ${cred.label}`}
-                >
-                  <span className="demo-account-card__badge">{cred.label}</span>
-                  <span className="demo-account-card__email">{cred.email}</span>
-                  <span className="demo-account-card__pwd">{cred.password}</span>
-                </button>
-              ))}
-            </div>
           </div>
 
           {/* ── Tabs ─────────────────────────────────────────────────── */}

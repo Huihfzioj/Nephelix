@@ -62,6 +62,7 @@ const PolicyGenerationPage: React.FC = () => {
   const [savedPolicyId,    setSavedPolicyId]    = useState<string | null>(null);
   const [adoptionStatus,   setAdoptionStatus]   = useState<'idle' | 'requesting' | 'done'>('idle');
   const [adoptionError,    setAdoptionError]    = useState<string | null>(null);
+  const [orgPolicyMode,    setOrgPolicyMode]    = useState<'optional' | 'mandatory'>('optional');
 
   const userIsAdmin = isAdmin();
 
@@ -124,12 +125,17 @@ const PolicyGenerationPage: React.FC = () => {
     setIsSaving(true);
     setSaveError(null);
     try {
+      const orgTagSuffix = adoptForOrg && userIsAdmin
+        ? (orgPolicyMode === 'mandatory'
+          ? ',mandatory:true,canDisable:false'
+          : ',mandatory:false,canDisable:true')
+        : '';
       const saved = await createPolicy({
         name:        policyName.trim() || `policy-${Date.now()}`,
         description: description.trim() || 'No description provided',
         provider,
         rego_code:   codeToSave,
-        tags:        `type:${policyType},profile:ALL`,
+        tags:        `type:${policyType},profile:ALL${orgTagSuffix}`,
         is_admin:    adoptForOrg && userIsAdmin,
       });
       setSavedPolicyId(saved.id);
@@ -494,6 +500,31 @@ const PolicyGenerationPage: React.FC = () => {
               )}
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {userIsAdmin && (
+                  <div className="md:col-span-2">
+                    <p className="text-xs font-semibold text-gray-500 mb-2">Org policy enforcement</p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <button
+                        onClick={() => setOrgPolicyMode('optional')}
+                        className={`p-3 rounded-lg border text-left transition-all ${orgPolicyMode === 'optional'
+                          ? 'border-primary-300 bg-primary-50'
+                          : 'border-gray-200 hover:border-primary-300'}`}
+                      >
+                        <p className="text-sm font-semibold text-gray-900">Optional</p>
+                        <p className="text-xs text-gray-500">Members can disable it in their pipeline.</p>
+                      </button>
+                      <button
+                        onClick={() => setOrgPolicyMode('mandatory')}
+                        className={`p-3 rounded-lg border text-left transition-all ${orgPolicyMode === 'mandatory'
+                          ? 'border-primary-300 bg-primary-50'
+                          : 'border-gray-200 hover:border-primary-300'}`}
+                      >
+                        <p className="text-sm font-semibold text-gray-900">Mandatory</p>
+                        <p className="text-xs text-gray-500">Always enforced for all pipelines.</p>
+                      </button>
+                    </div>
+                  </div>
+                )}
                 {/* Save as personal */}
                 <button
                   onClick={handleSavePersonal}

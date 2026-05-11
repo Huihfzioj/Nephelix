@@ -84,6 +84,7 @@ class PolicyAdoptionReviewRequest(BaseModel):
     admin_note: Optional[str] = None
     reviewer_id: str
     reviewer_email: str
+    org_policy_mode: Optional[str] = Field(None, pattern="^(mandatory|optional)$")
 
 
 class PolicyAdoptionRequestResponse(BaseModel):

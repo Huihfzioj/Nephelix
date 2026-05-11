@@ -51,6 +51,13 @@ export const Sidebar: React.FC<SidebarProps> = ({ collapsed, onToggle }) => {
   }, []);
 
   const navItems = BASE_NAV_ITEMS.filter((item) => !item.requiresAwsAccount || hasActiveAws);
+  const activeItem = [...navItems]
+    .sort((a, b) => b.url.length - a.url.length)
+    .find((item) => (
+      item.url === '/dashboard'
+        ? location.pathname === item.url
+        : location.pathname === item.url || location.pathname.startsWith(`${item.url}/`)
+    ));
 
   return (
     <aside
@@ -80,11 +87,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ collapsed, onToggle }) => {
       <nav className="flex-1 py-4 overflow-y-auto">
         <ul className="space-y-1 px-2">
           {navItems.map((item) => {
-            // Match exactly for dashboard and new-deployment; prefix match for others
-            const isActive =
-              item.url === '/dashboard' || item.url === '/pipeline/start'
-                ? location.pathname === item.url
-                : location.pathname.startsWith(item.url);
+            const isActive = activeItem?.url === item.url;
 
             return (
               <li key={item.url}>

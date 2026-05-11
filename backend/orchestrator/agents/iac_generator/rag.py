@@ -51,25 +51,72 @@ class NaiveRAGRetriever:
             f"[RAG_IaC_Generator] loaded collection {COLLECTION_NAME}"
         )
 
-    def retrieve(self, architecture: ArchitectureReport, cloud: CloudSelection | None, n_resources: int = 6, n_modules: int = 3) -> RAGContext:
-        provider = cloud.recommended if cloud else "aws"
-        query = self.build_query(architecture, provider)
-        logger.info(f"[RAG_IaC_Generator] query: {query}")
-        resources = self.retrieve_resources(query, provider, n_resources)
-        modules = self.retrieve_modules(query, provider, n_modules)
+    def retrieve(self, architecture: ArchitectureReport, cloud: CloudSelection | None, n_modules: int = 4) -> RAGContext:
+        provider = str(cloud.recommended).lower() if cloud else "aws"
+        seen: set[str] = set()
+        all_resources: list[ResourceResult] = []
+
+        # ── 1. Per external service (the highest-value lookups) ───────────────
+        # Each external service gets its own focused query so the KB entry for
+        # e.g. azurerm_redis_cache is guaranteed to surface when redis is present,
+        # regardless of what the rest of the architecture looks like.
+        for ext_svc in (architecture.external_services or []):
+            svc_query = (
+                f"{ext_svc.type.value} {ext_svc.name} managed service {provider}"
+            )
+            for r in self.retrieve_resources(svc_query, provider, n=2):
+                if r.resource not in seen:
+                    seen.add(r.resource)
+                    all_resources.append(r)
+
+        # ── 2. Cluster / compute layer ────────────────────────────────────────
+        arch_type = getattr(architecture.architecture_type, "value", str(architecture.architecture_type))
+        cluster_query = f"{arch_type} container workload deployment {provider}"
+        for r in self.retrieve_resources(cluster_query, provider, n=3):
+            if r.resource not in seen:
+                seen.add(r.resource)
+                all_resources.append(r)
+
+        # ── 3. Networking boilerplate ─────────────────────────────────────────
+        net_query = f"virtual network vpc vnet subnet {provider}"
+        for r in self.retrieve_resources(net_query, provider, n=2):
+            if r.resource not in seen:
+                seen.add(r.resource)
+                all_resources.append(r)
+
+        # ── 4. Modules (cluster-level) ────────────────────────────────────────
+        modules = self.retrieve_modules(cluster_query, provider, n_modules)
+
+        summary_query = self._summary_query(architecture, provider)
         logger.info(
-            f"[RAG_IaC_Generator] retrieved {len(resources)} resources, {len(modules)} modules for provider = {provider}"
+            "[RAG_IaC_Generator] provider=%s ext_svcs=%d resources=%d modules=%d | query=%r",
+            provider,
+            len(architecture.external_services or []),
+            len(all_resources),
+            len(modules),
+            summary_query,
         )
         return RAGContext(
-            query=query,
+            query=summary_query,
             provider=provider,
-            resources=resources,
-            modules=modules
+            resources=all_resources,
+            modules=modules,
         )
-    
+
+    def _summary_query(self, architecture: ArchitectureReport, provider: str) -> str:
+        """Human-readable summary used only for logging."""
+        parts = []
+        if architecture.primary_language:
+            parts.append(architecture.primary_language)
+        arch_type = getattr(architecture.architecture_type, "value", str(architecture.architecture_type))
+        parts.append(arch_type)
+        if architecture.external_services:
+            parts.append("with " + ", ".join(s.name for s in architecture.external_services))
+        parts.append(f"on {provider}")
+        return " ".join(parts)
+
     def format_for_prompt(self, context: RAGContext) -> str:
         sections = []
-
         if context.resources:
             sections.append(self.format_resources(context.resources))
         if context.modules:
@@ -77,32 +124,6 @@ class NaiveRAGRetriever:
         if not sections:
             return "No relevant documentation found."
         return "\n".join(sections)
-    
-    def build_query(self, architecture: ArchitectureReport, provider: str) -> str:
-        parts = []
-
-        if architecture.primary_language:
-            parts.append(architecture.primary_language)
-        
-        framework = architecture.frameworks.get(architecture.primary_language, "")
-        if framework:
-            parts.append(framework)
-
-        if architecture.architecture_type:
-            parts.append(architecture.architecture_type)
-
-        parts.append("application")
-
-        if architecture.external_services:
-            service_names = [s.name for s in architecture.external_services]
-            parts.append(f"with {'and'.join(service_names)}")
-
-        if architecture.exposed_ports:
-            parts.append(f"on port {architecture.exposed_ports[0]}")
-
-        parts.append(f"deployed on {provider}")
-
-        return " ".join(parts)
     
     def retrieve_resources(self, query: str, provider: str, n: int) -> list[ResourceResult]:
         try:

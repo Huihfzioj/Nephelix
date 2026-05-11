@@ -147,6 +147,11 @@ class NodeAffinitySpec(BaseModel):
 
 #-----------Agent outputs-----------
 
+class NodeSize(str, Enum):
+    SMALL  = "small"   # Azure: Standard_B2s  | AWS: t3.small   | GCP: e2-small
+    MEDIUM = "medium"  # Azure: Standard_D4s_v3 | AWS: t3.medium | GCP: e2-medium
+    LARGE  = "large"   # Azure: Standard_D8s_v3 | AWS: t3.large  | GCP: e2-standard-4
+
 class PipelineConfig(BaseModel):
     """User-defined at pipeline invocation"""
     enable_transformation : bool = False # only runs if True and monolith
@@ -156,6 +161,11 @@ class PipelineConfig(BaseModel):
     preferred_cloud : Optional[CloudProvider] = None
     policy_profile : str = "standard" # strict | standard | minimal
     custom_policies:  list[str]        = Field(default_factory=list)
+    # Cloud deployment parameters
+    cloud_region:         str      = ""               # e.g. "eastus", "us-east-1", "europe-west1"
+    node_size:            NodeSize = NodeSize.MEDIUM
+    high_availability:    bool     = False            # multi-AZ, min 3 replicas, PDB
+    use_managed_services: bool     = True             # redis→ElastiCache/Azure Cache, postgres→RDS/Azure SQL etc.
 
 class ArchitectureReport(BaseModel):
     """Output of the code analyzer agent"""
@@ -222,6 +232,140 @@ class ArchitectureReport(BaseModel):
     hpa_target_memory_percent: int = 70
     hpa_min_replicas: int = 1
     hpa_max_replicas: int = 10
+
+    # Kubernetes manifests bundled with the repo (populated by code_intelligence
+    # when has_kubernetes_manifests=True so the iac_generator can use them
+    # verbatim instead of synthesising new ones).
+    has_kubernetes_manifests: bool = False
+    kubernetes_manifests: dict[str, str] = Field(default_factory=dict)
+
+    # Kompose-generated K8s manifests (populated when docker-compose.yml exists
+    # and no Helm/K8s manifests are already present — a structural skeleton,
+    # not deployable as-is; iac_generator must layer policy on top).
+    kompose_manifests: dict[str, str] = Field(default_factory=dict)
+    # Names of services whose kompose manifests still contain placeholder values
+    # we seeded to make kompose parse (e.g. unset ${VAR} → 'placeholder' or
+    # '8080').  These need operator input or registry lookup before deployment.
+    kompose_unresolved: list[str] = Field(default_factory=list)
+    # Source-of-truth indicator for downstream agents:
+    #   "existing_k8s"  → use kubernetes_manifests directly
+    #   "kompose"       → use kompose_manifests with hardening overlay
+    #   "synthesise"    → no manifests; generate from architecture_report
+    manifest_source: str = "synthesise"
+
+    def to_prompt_str(self) -> str:
+        """Compact markdown representation for LLM prompts.
+
+        Includes only populated, IaC-relevant fields. Omits empty collections,
+        default-value-only objects, and internal-only fields (kompose_manifests,
+        raw dependencies, etc.).
+        """
+        lines: list[str] = []
+
+        # ── Overview ──────────────────────────────────────────────────────────
+        lines.append("## Architecture Overview")
+        lines.append(f"- Type: {getattr(self.architecture_type, 'value', self.architecture_type)}")
+        if self.primary_language:
+            lines.append(f"- Primary language: {self.primary_language}")
+        if self.languages:
+            lines.append(f"- Languages: {', '.join(self.languages)}")
+        flags = []
+        if self.has_dockerfile:   flags.append("Dockerfile")
+        if self.has_compose:      flags.append("docker-compose")
+        if self.has_helm_chart:   flags.append("Helm")
+        if self.has_terraform:    flags.append("Terraform")
+        if flags:
+            lines.append(f"- Existing IaC: {', '.join(flags)}")
+        if self.ci_cd_platform:
+            lines.append(f"- CI/CD: {self.ci_cd_platform}")
+        if self.container_registry:
+            lines.append(f"- Container registry: {self.container_registry}")
+        if self.api_gateway_enabled:
+            lines.append(f"- API gateway: {self.api_gateway_type or 'enabled'}")
+
+        # ── Services ──────────────────────────────────────────────────────────
+        if self.services:
+            lines.append(f"\n## Services ({len(self.services)})")
+            # Build workload profile lookup
+            wp = {p.service_name: p for p in (self.services_workload_profiles or [])}
+            header = "| service | language | framework | ports | replicas | cpu | memory |"
+            sep    = "|---------|----------|-----------|-------|----------|-----|--------|"
+            lines += [header, sep]
+            for svc in self.services:
+                p = wp.get(svc.name)
+                replicas = p.recommended_replicas if p else 1
+                cpu      = p.recommended_cpu      if p else "0.25"
+                mem      = p.recommended_memory   if p else "256Mi"
+                ports    = ", ".join(str(x) for x in svc.exposed_ports) if svc.exposed_ports else "-"
+                fw       = svc.framework or "-"
+                lines.append(
+                    f"| {svc.name} | {svc.language or '?'} | {fw} "
+                    f"| {ports} | {replicas} | {cpu} | {mem} |"
+                )
+
+        # ── External services ─────────────────────────────────────────────────
+        if self.external_services:
+            lines.append("\n## External Services (provision as managed resources)")
+            lines.append("| name | type |")
+            lines.append("|------|------|")
+            for ext in self.external_services:
+                lines.append(f"| {ext.name} | {getattr(ext.type, 'value', ext.type)} |")
+
+        # ── Service dependencies ───────────────────────────────────────────────
+        if self.services_edges:
+            lines.append("\n## Service Dependencies")
+            for e in self.services_edges:
+                critical = " *(critical)*" if e.is_critical else ""
+                lines.append(
+                    f"- {e.service_from} → {e.service_to}"
+                    f" [{e.protocol}, {e.communication_pattern}]{critical}"
+                )
+
+        # ── Storage ───────────────────────────────────────────────────────────
+        if self.storage_specs:
+            lines.append("\n## Storage Requirements")
+            lines.append("| service | mount_path | size | access_mode |")
+            lines.append("|---------|------------|------|-------------|")
+            for s in self.storage_specs:
+                lines.append(f"| {s.service_name} | {s.mount_path} | {s.size} | {s.access_mode} |")
+
+        # ── Ingress ───────────────────────────────────────────────────────────
+        if self.ingress_routes:
+            lines.append("\n## Ingress Routes")
+            lines.append("| path | service | port | protocols |")
+            lines.append("|------|---------|------|-----------|")
+            for r in self.ingress_routes:
+                lines.append(
+                    f"| {r.path} | {r.service_name} | {r.service_port}"
+                    f" | {', '.join(r.protocols)} |"
+                )
+
+        # ── Config / env vars ─────────────────────────────────────────────────
+        if self.config_specs:
+            lines.append("\n## Service Configuration (env vars / mounted files)")
+            for cs in self.config_specs:
+                ev_count = len(cs.env_vars)
+                mf_count = len(cs.keys)
+                parts = []
+                if ev_count: parts.append(f"{ev_count} env vars")
+                if mf_count: parts.append(f"{mf_count} mounted files")
+                if parts:
+                    lines.append(f"- {cs.name}: {', '.join(parts)}")
+
+        if self.required_env_vars:
+            lines.append(f"\n**Required env vars:** {', '.join(self.required_env_vars[:20])}"
+                         + (" …" if len(self.required_env_vars) > 20 else ""))
+
+        # ── HPA ───────────────────────────────────────────────────────────────
+        if self.enable_hpa:
+            lines.append(
+                f"\n## Auto-scaling (HPA)\n"
+                f"- Target CPU: {self.hpa_target_cpu_percent}%,"
+                f" Memory: {self.hpa_target_memory_percent}%\n"
+                f"- Replicas: {self.hpa_min_replicas}–{self.hpa_max_replicas}"
+            )
+
+        return "\n".join(lines)
 
 class TransformationReport(BaseModel):
     """Output of transformation Agent"""

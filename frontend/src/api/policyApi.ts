@@ -158,6 +158,7 @@ export async function reviewAdoptionRequest(
   requestId: string,
   approved: boolean,
   adminNote?: string,
+  orgPolicyMode?: 'mandatory' | 'optional',
 ): Promise<PolicyAdoptionRequestResponse> {
   const { userId } = getAuthIds();
   const email = getCurrentUserEmail();
@@ -168,6 +169,7 @@ export async function reviewAdoptionRequest(
       admin_note:    adminNote ?? null,
       reviewer_id:   userId ?? '',
       reviewer_email: email,
+      org_policy_mode: orgPolicyMode ?? null,
     },
   );
   return data;
@@ -228,11 +230,17 @@ export async function createPolicy(
 export async function listPolicies(opts?: {
   orgId?: string;
   createdBy?: string;
+  provider?: string;
+  enabledOnly?: boolean;
 }): Promise<PolicyResponse[]> {
   const { orgId: authOrgId } = getAuthIds();
   const orgId = opts?.orgId ?? authOrgId ?? 'org_demo';
-  const params: Record<string, unknown> = { org_id: orgId, enabled_only: false };
+  const params: Record<string, unknown> = {
+    org_id: orgId,
+    enabled_only: opts?.enabledOnly ?? false,
+  };
   if (opts?.createdBy) params.created_by = opts.createdBy;
+  if (opts?.provider) params.provider = opts.provider;
   const { data } = await http.get<{ total: number; policies: PolicyResponse[] }>(
     '/policies/',
     { params }
@@ -247,6 +255,14 @@ export async function getPolicy(policyId: string): Promise<PolicyDetailResponse>
 
 export async function togglePolicy(policyId: string, enabled: boolean): Promise<PolicyResponse> {
   const { data } = await http.put<PolicyResponse>(`/policies/${policyId}`, { enabled });
+  return data;
+}
+
+export async function updatePolicy(
+  policyId: string,
+  payload: Partial<Pick<PolicyCreate, 'name' | 'description' | 'rego_code' | 'tags'>> & { enabled?: boolean },
+): Promise<PolicyResponse> {
+  const { data } = await http.put<PolicyResponse>(`/policies/${policyId}`, payload);
   return data;
 }
 

@@ -30,6 +30,41 @@ from backend.shared.schemas.policy_schema import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/policies", tags=["policies"])
+# ── Tag helpers ──────────────────────────────────────────────────────────────
+
+def _parse_tags(raw: Optional[str]) -> dict[str, str]:
+    if not raw:
+        return {}
+    tags: dict[str, str] = {}
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if ":" in item:
+            key, value = item.split(":", 1)
+            tags[key.strip()] = value.strip()
+        else:
+            tags[item] = ""
+    return tags
+
+
+def _serialize_tags(tags: dict[str, str]) -> str:
+    return ",".join(
+        f"{key}:{value}" if value != "" else key
+        for key, value in tags.items()
+    )
+
+
+def _apply_org_policy_mode(raw: Optional[str], mode: str) -> str:
+    tags = _parse_tags(raw)
+    if mode == "mandatory":
+        tags["mandatory"] = "true"
+        tags["canDisable"] = "false"
+    elif mode == "optional":
+        tags["mandatory"] = "false"
+        tags["canDisable"] = "true"
+    return _serialize_tags(tags)
+
 
 
 # ── OPA binary detection ──────────────────────────────────────────────────────
@@ -340,6 +375,8 @@ async def review_adoption_request(
         if body.approved:
             policy.scope           = "org"
             policy.adoption_status = "org_adopted"
+            if body.org_policy_mode:
+                policy.tags = _apply_org_policy_mode(policy.tags, body.org_policy_mode)
         else:
             policy.adoption_status = "rejected"
 

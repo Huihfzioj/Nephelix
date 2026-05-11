@@ -9,6 +9,7 @@ import { CodeBlock } from '../components/shared/CodeBlock';
 import {
   listPolicies, getPolicy, togglePolicy, deletePolicy,
   requestAdoption, listAdoptionRequests, reviewAdoptionRequest, acknowledgeRejection,
+  updatePolicy,
   getAuthIds, isAdmin,
   type PolicyResponse, type PolicyAdoptionRequestResponse,
 } from '../api/policyApi';
@@ -32,6 +33,8 @@ interface ManagedPolicy {
   createdBy: 'organization' | 'user';
   adoptionStatus: AdoptionStatus;
   rawCreatedBy: string;
+  rawTags: string;
+  orgPolicyMode?: 'optional' | 'mandatory';
 }
 
 const PROFILES: PolicyProfile[] = ['ALL', 'STRICT', 'STANDARD', 'MINIMAL'];
@@ -48,11 +51,42 @@ function parseTags(raw: string | undefined): Record<string, string> {
   );
 }
 
+function getOrgPolicyMode(tags: Record<string, string>): 'optional' | 'mandatory' {
+  if (
+    tags.mandatory === 'true' ||
+    tags.required === 'true' ||
+    tags.canDisable === 'false' ||
+    tags.disableable === 'false'
+  ) {
+    return 'mandatory';
+  }
+  return 'optional';
+}
+
+function serializeTags(tags: Record<string, string>): string {
+  return Object.entries(tags)
+    .map(([key, value]) => (value ? `${key}:${value}` : key))
+    .join(',');
+}
+
+function applyOrgPolicyMode(raw: string, mode: 'optional' | 'mandatory'): string {
+  const tags = parseTags(raw);
+  if (mode === 'mandatory') {
+    tags.mandatory = 'true';
+    tags.canDisable = 'false';
+  } else {
+    tags.mandatory = 'false';
+    tags.canDisable = 'true';
+  }
+  return serializeTags(tags);
+}
+
 function mapPolicy(p: PolicyResponse): ManagedPolicy {
   const tags = parseTags(p.tags);
   const validTypes: PolicyType[]    = ['compliance', 'network', 'encryption', 'custom'];
   const validProfiles: PolicyProfile[] = ['ALL', 'STRICT', 'STANDARD', 'MINIMAL'];
   const status = (p.adoption_status ?? 'none') as AdoptionStatus;
+  const isOrg = status === 'org_adopted' || p.scope === 'org';
   return {
     id: p.id,
     name: p.name,
@@ -64,9 +98,11 @@ function mapPolicy(p: PolicyResponse): ManagedPolicy {
     enabled: p.enabled,
     version: String(p.version),
     lastUpdated: p.updated_at ? p.updated_at.slice(0, 10) : '',
-    createdBy: status === 'org_adopted' || p.scope === 'org' ? 'organization' : 'user',
+    createdBy: isOrg ? 'organization' : 'user',
     adoptionStatus: status,
     rawCreatedBy: p.created_by,
+    rawTags: p.tags ?? '',
+    orgPolicyMode: isOrg ? getOrgPolicyMode(tags) : undefined,
   };
 }
 
@@ -107,7 +143,9 @@ const MyPoliciesPage: React.FC = () => {
   const [requestingId, setRequestingId]           = useState<string | null>(null);
   const [reviewingId, setReviewingId]             = useState<string | null>(null);
   const [adminNote, setAdminNote]                 = useState<Record<string, string>>({});
+  const [reviewModes, setReviewModes]             = useState<Record<string, 'optional' | 'mandatory'>>({});
   const [acknowledgingId, setAcknowledgingId]     = useState<string | null>(null);
+  const [updatingOrgModeId, setUpdatingOrgModeId] = useState<string | null>(null);
 
   const currentIsAdmin  = isAdmin();
   const { userId, orgId } = getAuthIds();
@@ -199,6 +237,26 @@ const MyPoliciesPage: React.FC = () => {
     }
   };
 
+  const handleOrgModeChange = async (id: string, mode: 'optional' | 'mandatory') => {
+    const policy = policies.find((p) => p.id === id);
+    if (!policy || policy.createdBy !== 'organization') return;
+    setUpdatingOrgModeId(id);
+    const nextTags = applyOrgPolicyMode(policy.rawTags, mode);
+    try {
+      await updatePolicy(id, { tags: nextTags });
+      setPolicies((prev) => prev.map((p) =>
+        p.id === id ? { ...p, rawTags: nextTags, orgPolicyMode: mode } : p
+      ));
+      if (selected?.id === id) {
+        setSelected((s) => s ? { ...s, rawTags: nextTags, orgPolicyMode: mode } : s);
+      }
+    } catch {
+      // non-fatal
+    } finally {
+      setUpdatingOrgModeId(null);
+    }
+  };
+
   const handleRequestAdoption = async (id: string) => {
     setRequestingId(id);
     try {
@@ -214,7 +272,12 @@ const MyPoliciesPage: React.FC = () => {
   const handleReview = async (requestId: string, approved: boolean) => {
     setReviewingId(requestId);
     try {
-      await reviewAdoptionRequest(requestId, approved, adminNote[requestId]);
+      await reviewAdoptionRequest(
+        requestId,
+        approved,
+        adminNote[requestId],
+        reviewModes[requestId] ?? 'optional',
+      );
       const req = adoptionRequests.find((r) => r.id === requestId);
       if (req) {
         setPolicies((prev) => prev.map((p) =>
@@ -345,6 +408,28 @@ const MyPoliciesPage: React.FC = () => {
                     onChange={(e) => setAdminNote((n) => ({ ...n, [req.id]: e.target.value }))}
                     className="w-full text-xs px-2 py-1.5 border border-gray-200 rounded-lg bg-white focus:outline-none focus:ring-1 focus:ring-primary-400 placeholder-gray-400"
                   />
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      onClick={() => setReviewModes((m) => ({ ...m, [req.id]: 'optional' }))}
+                      className={`text-xs px-2 py-1.5 rounded-lg border text-left transition-all ${
+                        (reviewModes[req.id] ?? 'optional') === 'optional'
+                          ? 'border-primary-300 bg-primary-50'
+                          : 'border-gray-200 hover:border-primary-300'}`}
+                    >
+                      <p className="font-semibold text-gray-900">Optional</p>
+                      <p className="text-gray-500">Members can disable it.</p>
+                    </button>
+                    <button
+                      onClick={() => setReviewModes((m) => ({ ...m, [req.id]: 'mandatory' }))}
+                      className={`text-xs px-2 py-1.5 rounded-lg border text-left transition-all ${
+                        (reviewModes[req.id] ?? 'optional') === 'mandatory'
+                          ? 'border-primary-300 bg-primary-50'
+                          : 'border-gray-200 hover:border-primary-300'}`}
+                    >
+                      <p className="font-semibold text-gray-900">Mandatory</p>
+                      <p className="text-gray-500">Always enforced.</p>
+                    </button>
+                  </div>
                   <div className="flex gap-2">
                     <button
                       onClick={() => handleReview(req.id, true)}
@@ -426,6 +511,7 @@ const MyPoliciesPage: React.FC = () => {
                         : 'bg-gray-100 text-gray-600'}`}>
                       {policy.createdBy === 'organization' ? 'Org' : 'User'}
                     </span>
+
 
                     {/* Request / Adopt for org button */}
                     {policy.createdBy === 'user' && policy.adoptionStatus === 'none' && (
@@ -515,7 +601,43 @@ const MyPoliciesPage: React.FC = () => {
                 <span className={`font-semibold ${selected.enabled ? 'text-success-600' : 'text-gray-400'}`}>
                   {selected.enabled ? '● Active' : '○ Disabled'}
                 </span>
+                {currentIsAdmin && selected.createdBy === 'organization' && selected.orgPolicyMode && (
+                  <span className="font-semibold text-primary-600">{selected.orgPolicyMode === 'mandatory' ? 'Mandatory' : 'Optional'}</span>
+                )}
               </div>
+
+              {currentIsAdmin && selected.createdBy === 'organization' && selected.orgPolicyMode && (
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-gray-100 bg-gray-50 px-3 py-2">
+                  <div>
+                    <p className="text-xs font-semibold text-gray-700">Org enforcement</p>
+                    <p className="text-xs text-gray-400">Choose whether this policy is mandatory or optional.</p>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <button
+                      onClick={() => handleOrgModeChange(selected.id, 'mandatory')}
+                      disabled={updatingOrgModeId === selected.id}
+                      className={`text-[10px] px-2 py-0.5 rounded-full border font-semibold transition-colors ${
+                        selected.orgPolicyMode === 'mandatory'
+                          ? 'border-primary-400 bg-primary-50 text-primary-700'
+                          : 'border-gray-200 text-gray-500 hover:border-primary-300'}`}
+                      title="Make policy mandatory"
+                    >
+                      Mandatory
+                    </button>
+                    <button
+                      onClick={() => handleOrgModeChange(selected.id, 'optional')}
+                      disabled={updatingOrgModeId === selected.id}
+                      className={`text-[10px] px-2 py-0.5 rounded-full border font-semibold transition-colors ${
+                        selected.orgPolicyMode === 'optional'
+                          ? 'border-primary-400 bg-primary-50 text-primary-700'
+                          : 'border-gray-200 text-gray-500 hover:border-primary-300'}`}
+                      title="Make policy optional"
+                    >
+                      Optional
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* Rejection handling */}
               {selected.adoptionStatus === 'rejected' && selected.createdBy === 'user' && (
