@@ -147,8 +147,9 @@ const PipelineStep1: React.FC = () => {
         }
       }
 
-      const orgPolicies = policies.filter(isOrgPolicy);
-      const personalPolicies = policies.filter((policy) => !isOrgPolicy(policy));
+      const providerPolicies = policies.filter((policy) => policy.provider === cloudPref);
+      const orgPolicies = providerPolicies.filter(isOrgPolicy);
+      const personalPolicies = providerPolicies.filter((policy) => !isOrgPolicy(policy));
 
       setObligatoryPolicies(
         orgPolicies
