@@ -25,7 +25,7 @@ const COLORS = [
 const CLOUD_TYPES = ['aws', 'azure', 'gcp', 'kubernetes'];
 
 function fmt(n: number) {
-  return n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
+  return n.toLocaleString('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
 // ── Budget bar ────────────────────────────────────────────────────────────────
