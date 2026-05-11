@@ -25,7 +25,7 @@ const COLORS = [
 const CLOUD_TYPES = ['aws', 'azure', 'gcp', 'kubernetes'];
 
 function fmt(n: number) {
-  return n.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
+  return n.toLocaleString('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
 // ── Budget bar ────────────────────────────────────────────────────────────────
@@ -824,7 +824,7 @@ interface PoolTreeItemProps {
   pool: Pool;
   children: Pool[];
   allPools: Pool[];
-  chargeback: ChargebackEntry | undefined;
+  chargebackMap: Record<string, ChargebackEntry>;
   selected: string | null;
   onSelect: (id: string) => void;
   onDelete: (id: string) => void;
@@ -832,11 +832,12 @@ interface PoolTreeItemProps {
 }
 
 function PoolTreeItem({
-  pool, children, allPools, chargeback, selected, onSelect, onDelete, depth,
+  pool, children, allPools, chargebackMap, selected, onSelect, onDelete, depth,
 }: PoolTreeItemProps) {
   const [expanded, setExpanded] = useState(true);
   const hasChildren = children.length > 0;
   const isSelected = selected === pool.id;
+  const chargeback = chargebackMap[pool.id];
 
   return (
     <div>
@@ -881,7 +882,7 @@ function PoolTreeItem({
               pool={child}
               children={allPools.filter(p => p.parent_id === child.id)}
               allPools={allPools}
-              chargeback={chargeback}
+              chargebackMap={chargebackMap}
               selected={selected}
               onSelect={onSelect}
               onDelete={onDelete}
@@ -937,7 +938,10 @@ export default function PoolsPage() {
 
   const topLevel = pools.filter(p => !p.parent_id);
   const cbMap    = Object.fromEntries(chargeback.map(c => [c.pool_id, c]));
-  const total    = chargeback.reduce((s, c) => s + c.total_cost_usd, 0);
+  const topLevelIds = new Set(topLevel.map(p => p.id));
+  const total    = chargeback
+    .filter(c => topLevelIds.has(c.pool_id))
+    .reduce((s, c) => s + c.total_cost_usd, 0);
   const selectedPool = pools.find(p => p.id === selected) ?? null;
 
   if (loading) {
@@ -1042,7 +1046,7 @@ export default function PoolsPage() {
                     pool={pool}
                     children={pools.filter(p => p.parent_id === pool.id)}
                     allPools={pools}
-                    chargeback={cbMap[pool.id]}
+                    chargebackMap={cbMap}
                     selected={selected}
                     onSelect={setSelected}
                     onDelete={handleDelete}
