@@ -125,6 +125,26 @@ export interface PolicyAdoptionRequestResponse {
   member_acknowledged: boolean;
 }
 
+export async function adoptPolicyForOrg(
+  policyId: string,
+  orgPolicyMode?: 'mandatory' | 'optional',
+): Promise<PolicyResponse> {
+  const { data } = await http.post<PolicyResponse>(
+    `/policies/${policyId}/adopt-org`,
+    { org_policy_mode: orgPolicyMode ?? null },
+  );
+  return data;
+}
+
+export async function makePolicyPersonal(
+  policyId: string,
+): Promise<PolicyResponse> {
+  const { data } = await http.post<PolicyResponse>(
+    `/policies/${policyId}/make-personal`,
+  );
+  return data;
+}
+
 // ── Adoption API ──────────────────────────────────────────────────────────────
 
 export async function requestAdoption(

@@ -9,6 +9,8 @@ import { CodeBlock } from '../components/shared/CodeBlock';
 import {
   listPolicies, getPolicy, togglePolicy, deletePolicy,
   requestAdoption, listAdoptionRequests, reviewAdoptionRequest, acknowledgeRejection,
+  adoptPolicyForOrg,
+  makePolicyPersonal,
   updatePolicy,
   getAuthIds, isAdmin,
   type PolicyResponse, type PolicyAdoptionRequestResponse,
@@ -146,6 +148,7 @@ const MyPoliciesPage: React.FC = () => {
   const [reviewModes, setReviewModes]             = useState<Record<string, 'optional' | 'mandatory'>>({});
   const [acknowledgingId, setAcknowledgingId]     = useState<string | null>(null);
   const [updatingOrgModeId, setUpdatingOrgModeId] = useState<string | null>(null);
+  const [convertingId, setConvertingId]           = useState<string | null>(null);
 
   const currentIsAdmin  = isAdmin();
   const { userId, orgId } = getAuthIds();
@@ -257,14 +260,44 @@ const MyPoliciesPage: React.FC = () => {
     }
   };
 
+  const handleMakePersonal = async (id: string) => {
+    setConvertingId(id);
+    try {
+      await makePolicyPersonal(id);
+      setPolicies((prev) => prev.map((p) =>
+        p.id === id
+          ? { ...p, adoptionStatus: 'none', createdBy: 'user', orgPolicyMode: undefined, rawTags: '' }
+          : p
+      ));
+      if (selected?.id === id) {
+        setSelected((s) => s
+          ? { ...s, adoptionStatus: 'none', createdBy: 'user', orgPolicyMode: undefined, rawTags: '' }
+          : s
+        );
+      }
+    } catch { /* non-fatal */ }
+    finally { setConvertingId(null); }
+  };
+
   const handleRequestAdoption = async (id: string) => {
     setRequestingId(id);
     try {
-      await requestAdoption(id);
-      setPolicies((prev) => prev.map((p) =>
-        p.id === id ? { ...p, adoptionStatus: 'pending' } : p
-      ));
-      if (selected?.id === id) setSelected((s) => s ? { ...s, adoptionStatus: 'pending' } : s);
+      if (currentIsAdmin) {
+        const adopted = await adoptPolicyForOrg(id);
+        const updated = mapPolicy(adopted);
+        setPolicies((prev) => prev.map((p) =>
+          p.id === id ? { ...p, ...updated, regoCode: p.regoCode } : p
+        ));
+        if (selected?.id === id) {
+          setSelected((s) => s ? { ...s, ...updated, regoCode: s.regoCode } : s);
+        }
+      } else {
+        await requestAdoption(id);
+        setPolicies((prev) => prev.map((p) =>
+          p.id === id ? { ...p, adoptionStatus: 'pending' } : p
+        ));
+        if (selected?.id === id) setSelected((s) => s ? { ...s, adoptionStatus: 'pending' } : s);
+      }
     } catch { /* non-fatal */ }
     finally { setRequestingId(null); }
   };
@@ -456,10 +489,10 @@ const MyPoliciesPage: React.FC = () => {
       )}
 
       {/* Main grid */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+      <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
 
         {/* Policy list */}
-        <div className="lg:col-span-2 space-y-3">
+        <div className="lg:col-span-2 space-y-2">
           {loading ? (
             <div className="card-base text-center py-12">
               <Loader2 className="w-6 h-6 text-primary-400 animate-spin mx-auto mb-3" />
@@ -477,7 +510,7 @@ const MyPoliciesPage: React.FC = () => {
               <div key={policy.id} role="button" tabIndex={0}
                 onClick={() => handleSelect(policy)}
                 onKeyDown={(e) => e.key === 'Enter' && handleSelect(policy)}
-                className={`card-base p-4 cursor-pointer transition-all focus:outline-none focus:ring-2 focus:ring-primary-400
+                className={`card-base p-3 cursor-pointer transition-all focus:outline-none focus:ring-2 focus:ring-primary-400
                   ${selected?.id === policy.id
                     ? 'border-l-4 border-primary-500 bg-primary-50'
                     : 'hover:border-l-4 hover:border-gray-200 hover:shadow-md'}`}
@@ -580,7 +613,7 @@ const MyPoliciesPage: React.FC = () => {
         </div>
 
         {/* Detail panel */}
-        <div className="card-base sticky top-20 self-start">
+        <div className="card-base sticky top-20 self-start lg:col-span-2">
           {selected ? (
             <div className="space-y-4">
               {/* Header */}
@@ -588,9 +621,9 @@ const MyPoliciesPage: React.FC = () => {
                 <div className={`w-10 h-10 rounded-lg flex items-center justify-center flex-shrink-0 ${TYPE_COLORS[selected.type]}`}>
                   {TYPE_ICONS[selected.type]}
                 </div>
-                <div>
-                  <h3 className="font-semibold text-gray-900 leading-tight">{selected.name}</h3>
-                  <p className="text-xs text-gray-400 mt-0.5">{selected.description}</p>
+                <div className="min-w-0">
+                  <h3 className="font-semibold text-gray-900 leading-tight break-words">{selected.name}</h3>
+                  <p className="text-xs text-gray-400 mt-0.5 break-words">{selected.description}</p>
                 </div>
               </div>
 
@@ -605,6 +638,22 @@ const MyPoliciesPage: React.FC = () => {
                   <span className="font-semibold text-primary-600">{selected.orgPolicyMode === 'mandatory' ? 'Mandatory' : 'Optional'}</span>
                 )}
               </div>
+
+              {currentIsAdmin && selected.createdBy === 'organization' && (
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-gray-100 bg-gray-50 px-3 py-2">
+                  <div>
+                    <p className="text-xs font-semibold text-gray-700">Ownership</p>
+                    <p className="text-xs text-gray-400">Convert this org policy back to personal.</p>
+                  </div>
+                  <button
+                    onClick={() => handleMakePersonal(selected.id)}
+                    disabled={convertingId === selected.id}
+                    className="text-xs px-3 py-1.5 rounded-lg bg-gray-100 text-gray-700 font-semibold hover:bg-gray-200 disabled:opacity-50"
+                  >
+                    {convertingId === selected.id ? 'Converting…' : 'Make Personal'}
+                  </button>
+                </div>
+              )}
 
               {currentIsAdmin && selected.createdBy === 'organization' && selected.orgPolicyMode && (
                 <div className="flex items-center justify-between gap-3 rounded-lg border border-gray-100 bg-gray-50 px-3 py-2">
