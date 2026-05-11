@@ -421,8 +421,8 @@ async def adopt_org_policy(
 
         policy.scope = "org"
         policy.adoption_status = "org_adopted"
-        if body.org_policy_mode:
-            policy.tags = _apply_org_policy_mode(policy.tags, body.org_policy_mode)
+        org_mode = body.org_policy_mode or "optional"
+        policy.tags = _apply_org_policy_mode(policy.tags, org_mode)
 
         db.commit()
         db.refresh(policy)

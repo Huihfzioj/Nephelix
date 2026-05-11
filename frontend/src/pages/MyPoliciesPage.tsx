@@ -266,12 +266,12 @@ const MyPoliciesPage: React.FC = () => {
       await makePolicyPersonal(id);
       setPolicies((prev) => prev.map((p) =>
         p.id === id
-          ? { ...p, adoptionStatus: 'none', createdBy: 'user', orgPolicyMode: undefined }
+          ? { ...p, adoptionStatus: 'none', createdBy: 'user', orgPolicyMode: undefined, rawTags: '' }
           : p
       ));
       if (selected?.id === id) {
         setSelected((s) => s
-          ? { ...s, adoptionStatus: 'none', createdBy: 'user', orgPolicyMode: undefined }
+          ? { ...s, adoptionStatus: 'none', createdBy: 'user', orgPolicyMode: undefined, rawTags: '' }
           : s
         );
       }
@@ -283,14 +283,13 @@ const MyPoliciesPage: React.FC = () => {
     setRequestingId(id);
     try {
       if (currentIsAdmin) {
-        await adoptPolicyForOrg(id);
+        const adopted = await adoptPolicyForOrg(id);
+        const updated = mapPolicy(adopted);
         setPolicies((prev) => prev.map((p) =>
-          p.id === id
-            ? { ...p, adoptionStatus: 'org_adopted', createdBy: 'organization' }
-            : p
+          p.id === id ? { ...p, ...updated, regoCode: p.regoCode } : p
         ));
         if (selected?.id === id) {
-          setSelected((s) => s ? { ...s, adoptionStatus: 'org_adopted', createdBy: 'organization' } : s);
+          setSelected((s) => s ? { ...s, ...updated, regoCode: s.regoCode } : s);
         }
       } else {
         await requestAdoption(id);
@@ -490,10 +489,10 @@ const MyPoliciesPage: React.FC = () => {
       )}
 
       {/* Main grid */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+      <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
 
         {/* Policy list */}
-        <div className="lg:col-span-2 space-y-3">
+        <div className="lg:col-span-2 space-y-2">
           {loading ? (
             <div className="card-base text-center py-12">
               <Loader2 className="w-6 h-6 text-primary-400 animate-spin mx-auto mb-3" />
@@ -511,7 +510,7 @@ const MyPoliciesPage: React.FC = () => {
               <div key={policy.id} role="button" tabIndex={0}
                 onClick={() => handleSelect(policy)}
                 onKeyDown={(e) => e.key === 'Enter' && handleSelect(policy)}
-                className={`card-base p-4 cursor-pointer transition-all focus:outline-none focus:ring-2 focus:ring-primary-400
+                className={`card-base p-3 cursor-pointer transition-all focus:outline-none focus:ring-2 focus:ring-primary-400
                   ${selected?.id === policy.id
                     ? 'border-l-4 border-primary-500 bg-primary-50'
                     : 'hover:border-l-4 hover:border-gray-200 hover:shadow-md'}`}
@@ -614,7 +613,7 @@ const MyPoliciesPage: React.FC = () => {
         </div>
 
         {/* Detail panel */}
-        <div className="card-base sticky top-20 self-start">
+        <div className="card-base sticky top-20 self-start lg:col-span-2">
           {selected ? (
             <div className="space-y-4">
               {/* Header */}
@@ -622,9 +621,9 @@ const MyPoliciesPage: React.FC = () => {
                 <div className={`w-10 h-10 rounded-lg flex items-center justify-center flex-shrink-0 ${TYPE_COLORS[selected.type]}`}>
                   {TYPE_ICONS[selected.type]}
                 </div>
-                <div>
-                  <h3 className="font-semibold text-gray-900 leading-tight">{selected.name}</h3>
-                  <p className="text-xs text-gray-400 mt-0.5">{selected.description}</p>
+                <div className="min-w-0">
+                  <h3 className="font-semibold text-gray-900 leading-tight break-words">{selected.name}</h3>
+                  <p className="text-xs text-gray-400 mt-0.5 break-words">{selected.description}</p>
                 </div>
               </div>
 
