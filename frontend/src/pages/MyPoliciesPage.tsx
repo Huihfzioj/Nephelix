@@ -9,6 +9,8 @@ import { CodeBlock } from '../components/shared/CodeBlock';
 import {
   listPolicies, getPolicy, togglePolicy, deletePolicy,
   requestAdoption, listAdoptionRequests, reviewAdoptionRequest, acknowledgeRejection,
+  adoptPolicyForOrg,
+  makePolicyPersonal,
   updatePolicy,
   getAuthIds, isAdmin,
   type PolicyResponse, type PolicyAdoptionRequestResponse,
@@ -146,6 +148,7 @@ const MyPoliciesPage: React.FC = () => {
   const [reviewModes, setReviewModes]             = useState<Record<string, 'optional' | 'mandatory'>>({});
   const [acknowledgingId, setAcknowledgingId]     = useState<string | null>(null);
   const [updatingOrgModeId, setUpdatingOrgModeId] = useState<string | null>(null);
+  const [convertingId, setConvertingId]           = useState<string | null>(null);
 
   const currentIsAdmin  = isAdmin();
   const { userId, orgId } = getAuthIds();
@@ -257,14 +260,45 @@ const MyPoliciesPage: React.FC = () => {
     }
   };
 
+  const handleMakePersonal = async (id: string) => {
+    setConvertingId(id);
+    try {
+      await makePolicyPersonal(id);
+      setPolicies((prev) => prev.map((p) =>
+        p.id === id
+          ? { ...p, adoptionStatus: 'none', createdBy: 'user', orgPolicyMode: undefined }
+          : p
+      ));
+      if (selected?.id === id) {
+        setSelected((s) => s
+          ? { ...s, adoptionStatus: 'none', createdBy: 'user', orgPolicyMode: undefined }
+          : s
+        );
+      }
+    } catch { /* non-fatal */ }
+    finally { setConvertingId(null); }
+  };
+
   const handleRequestAdoption = async (id: string) => {
     setRequestingId(id);
     try {
-      await requestAdoption(id);
-      setPolicies((prev) => prev.map((p) =>
-        p.id === id ? { ...p, adoptionStatus: 'pending' } : p
-      ));
-      if (selected?.id === id) setSelected((s) => s ? { ...s, adoptionStatus: 'pending' } : s);
+      if (currentIsAdmin) {
+        await adoptPolicyForOrg(id);
+        setPolicies((prev) => prev.map((p) =>
+          p.id === id
+            ? { ...p, adoptionStatus: 'org_adopted', createdBy: 'organization' }
+            : p
+        ));
+        if (selected?.id === id) {
+          setSelected((s) => s ? { ...s, adoptionStatus: 'org_adopted', createdBy: 'organization' } : s);
+        }
+      } else {
+        await requestAdoption(id);
+        setPolicies((prev) => prev.map((p) =>
+          p.id === id ? { ...p, adoptionStatus: 'pending' } : p
+        ));
+        if (selected?.id === id) setSelected((s) => s ? { ...s, adoptionStatus: 'pending' } : s);
+      }
     } catch { /* non-fatal */ }
     finally { setRequestingId(null); }
   };
@@ -605,6 +639,22 @@ const MyPoliciesPage: React.FC = () => {
                   <span className="font-semibold text-primary-600">{selected.orgPolicyMode === 'mandatory' ? 'Mandatory' : 'Optional'}</span>
                 )}
               </div>
+
+              {currentIsAdmin && selected.createdBy === 'organization' && (
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-gray-100 bg-gray-50 px-3 py-2">
+                  <div>
+                    <p className="text-xs font-semibold text-gray-700">Ownership</p>
+                    <p className="text-xs text-gray-400">Convert this org policy back to personal.</p>
+                  </div>
+                  <button
+                    onClick={() => handleMakePersonal(selected.id)}
+                    disabled={convertingId === selected.id}
+                    className="text-xs px-3 py-1.5 rounded-lg bg-gray-100 text-gray-700 font-semibold hover:bg-gray-200 disabled:opacity-50"
+                  >
+                    {convertingId === selected.id ? 'Converting…' : 'Make Personal'}
+                  </button>
+                </div>
+              )}
 
               {currentIsAdmin && selected.createdBy === 'organization' && selected.orgPolicyMode && (
                 <div className="flex items-center justify-between gap-3 rounded-lg border border-gray-100 bg-gray-50 px-3 py-2">

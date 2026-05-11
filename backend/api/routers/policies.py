@@ -25,6 +25,7 @@ from backend.shared.schemas.policy_schema import (
     PolicyAdoptionRequestCreate,
     PolicyAdoptionRequestResponse,
     PolicyAdoptionReviewRequest,
+    PolicyOrgAdoptRequest,
 )
 
 logger = logging.getLogger(__name__)
@@ -63,6 +64,13 @@ def _apply_org_policy_mode(raw: Optional[str], mode: str) -> str:
     elif mode == "optional":
         tags["mandatory"] = "false"
         tags["canDisable"] = "true"
+    return _serialize_tags(tags)
+
+
+def _clear_org_policy_mode(raw: Optional[str]) -> str:
+    tags = _parse_tags(raw)
+    for key in ("mandatory", "canDisable", "required", "disableable"):
+        tags.pop(key, None)
     return _serialize_tags(tags)
 
 
@@ -394,6 +402,76 @@ async def review_adoption_request(
     except Exception as e:
         db.rollback()
         logger.error(f"[Policy] Review adoption request failed: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/{policy_id}/adopt-org", response_model=PolicyResponse)
+async def adopt_org_policy(
+    policy_id: str,
+    body: PolicyOrgAdoptRequest,
+    db: Session = Depends(get_db),
+):
+    """Admin: adopt a policy directly for the org (no pending request)."""
+    try:
+        policy = db.query(Policy).filter(Policy.id == policy_id).first()
+        if not policy:
+            raise HTTPException(status_code=404, detail="Policy not found")
+        if policy.adoption_status == "org_adopted":
+            raise HTTPException(status_code=409, detail="Policy already org-adopted")
+
+        policy.scope = "org"
+        policy.adoption_status = "org_adopted"
+        if body.org_policy_mode:
+            policy.tags = _apply_org_policy_mode(policy.tags, body.org_policy_mode)
+
+        db.commit()
+        db.refresh(policy)
+
+        logger.info("[Policy] Direct org adoption: %s", policy_id)
+        return PolicyResponse(
+            **policy.__dict__,
+            download_url=_safe_download_url(policy.blob_path),
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        db.rollback()
+        logger.error(f"[Policy] Direct org adoption failed: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/{policy_id}/make-personal", response_model=PolicyResponse)
+async def make_policy_personal(
+    policy_id: str,
+    db: Session = Depends(get_db),
+):
+    """Admin: convert an org policy into a personal policy (no org adoption)."""
+    try:
+        policy = db.query(Policy).filter(Policy.id == policy_id).first()
+        if not policy:
+            raise HTTPException(status_code=404, detail="Policy not found")
+        if policy.scope != "org" and policy.adoption_status != "org_adopted":
+            raise HTTPException(status_code=409, detail="Policy is not org-scoped")
+
+        policy.scope = "user"
+        policy.adoption_status = "none"
+        policy.tags = _clear_org_policy_mode(policy.tags)
+
+        db.commit()
+        db.refresh(policy)
+
+        logger.info("[Policy] Converted to personal: %s", policy_id)
+        return PolicyResponse(
+            **policy.__dict__,
+            download_url=_safe_download_url(policy.blob_path),
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        db.rollback()
+        logger.error(f"[Policy] Convert to personal failed: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
 
