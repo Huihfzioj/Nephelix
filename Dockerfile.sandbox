@@ -3,7 +3,6 @@ FROM alpine:3.19
 RUN apk add --no-cache \
     git curl bash jq \
     python3 py3-pip \
-    openjdk17-jre-headless \
     gcompat libc6-compat
 
 RUN pip3 install --no-cache-dir semgrep --break-system-packages
