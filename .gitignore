@@ -6,3 +6,8 @@ __pycache__/
 *.json
 tfplan
 */node_modules/
+debug_output/
+frontend/public/
+frontend/src/assets/
+output.txt
+frontend/dist/
