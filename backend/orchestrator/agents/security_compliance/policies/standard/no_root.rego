@@ -1,6 +1,6 @@
 # backend/orchestrator/agents/iac_security/policies/standard/no_root.rego
 
-package helexia
+package nephelix
 
 import future.keywords.in
 

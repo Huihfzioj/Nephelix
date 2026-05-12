@@ -1,33 +1,22 @@
 FROM alpine:3.19
 
-# ── Base tools ────────────────────────────────────────────────────────────────
 RUN apk add --no-cache \
     git curl bash jq \
     python3 py3-pip \
     gcompat libc6-compat
 
-# ── Semgrep (pip only) ────────────────────────────────────────────────────
 RUN pip3 install --no-cache-dir semgrep --break-system-packages
 
-# ── Trivy ─────────────────────────────────────────────────────────────────────
 RUN curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
     | sh -s -- -b /usr/local/bin
 
-# ── Syft ──────────────────────────────────────────────────────────────────
 RUN curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh \
     | sh -s -- -b /usr/local/bin
 
-# ── Pre-cache Trivy DB to avoid network calls at runtime ──────────────────
-RUN mkdir -p /root/.cache/trivy && \
-    trivy image --download-db-only 2>&1 | grep -E "(Downloaded|latest|already)" || true
+RUN curl -L https://github.com/kubernetes/kompose/releases/download/v1.35.0/kompose-linux-amd64 \
+    -o /usr/local/bin/kompose && chmod +x /usr/local/bin/kompose
 
-# ── Pre-cache Semgrep rules to avoid 10min timeout at runtime ────────────
-RUN mkdir -p /root/.cache/semgrep && \
-    semgrep scan --config=p/secrets /tmp --json --metrics=off 2>/dev/null && \
-    semgrep scan --config=p/owasp-top-ten /tmp --json --metrics=off 2>/dev/null || true
-
-# ── Verify installs ───────────────────────────────────────────────────────
-RUN trivy --version && semgrep --version && syft --version
+RUN trivy --version && semgrep --version && syft --version && kompose version
 
 WORKDIR /repo
 CMD ["sleep", "infinity"]

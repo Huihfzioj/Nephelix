@@ -10,7 +10,6 @@ class ArchitectureType(str, Enum):
     MICROSERVICES = "microservices"
     SERVERLESS = "serverless"
     STATIC = "static"
-    LIBRARY = "library"
     UNKNOWN = "unknown"
 
 class DeploymentStatus(str, Enum):
@@ -34,6 +33,30 @@ class ExternalServiceType(str, Enum):
     STORAGE = "storage"
     EMAIL = "email"
     SEARCH = "search"
+    MONITORING = "monitoring"
+    TRACING = "tracing"
+
+class WorkloadType(str, Enum):
+    """Classification of service workload characteristics"""
+    CPU_BOUND = "cpu_bound"  # Heavy computation, AI/ML, crypto, compression
+    IO_BOUND = "io_bound"    # Network/database heavy, API aggregation
+    MEMORY_BOUND = "memory_bound"  # Caching, session storage, in-memory processing
+    BALANCED = "balanced"  # Typical API service, mixed workload
+
+class ServiceWorkloadProfile(BaseModel):
+    """Characterization of a service's computational and resource profile"""
+    service_name: str
+    workload_type: WorkloadType = WorkloadType.BALANCED
+    estimated_qps: float = 0.0  # Queries per second at peak
+    in_degree: int = 0  # How many other services depend on this
+    out_degree: int = 0  # How many services this depends on
+    criticality_score: float = 0.0  # 0-1, higher = more critical to system
+    is_bottleneck: bool = False  # Likely bottleneck based on load
+    is_hot_path: bool = False  # On critical request path
+    recommended_replicas: int = 1
+    recommended_cpu: str = "0.25"
+    recommended_memory: str = "256Mi"
+    notes: str = ""
 
 class ExternalService(BaseModel):
     """An external dependency the app connects to at runtime
@@ -41,6 +64,20 @@ class ExternalService(BaseModel):
     type: ExternalServiceType
     name: str
     version: str = ""
+
+class ServiceEdge(BaseModel):
+    """Communication edge between two services in a microservices architecture"""
+    service_from: str  # Source service name
+    service_to: str    # Target service name
+    protocol: str      # "http", "grpc", "kafka", "rabbitmq", "redis", etc.
+    frequency_per_sec: float = 0.0
+    data_size_kb: float = 0.0
+    is_critical: bool = False  # If this service fails, whole system fails
+    communication_pattern: str = "sync_http"  # "sync_http", "async_queue", "event_stream", "rpc", "cache"
+    avg_latency_ms: float = 0.0  # Expected average latency
+    p99_latency_ms: float = 0.0  # 99th percentile latency (burst/worst case)
+    request_size_kb: float = 0.0  # Average request payload size
+    response_size_kb: float = 0.0  # Average response payload size
 
 class ServiceInfo(BaseModel):
     """Represents one deployable unit inside the repo.
@@ -55,7 +92,65 @@ class ServiceInfo(BaseModel):
     build_output_dir: str = ""
     exposed_ports: list[int] = Field(default_factory=list)
     dependencies: dict[str, str] = Field(default_factory=dict)
+
+class StorageSpec(BaseModel):
+    """Persistent storage requirements for a service"""
+    service_name: str
+    mount_path: str  # /data, /var/lib/postgresql, etc.
+    size: str = "10Gi"  # Storage size (1Gi, 100Gi, etc.)
+    storage_class: str = "standard"  # Storage class name
+    access_mode: str = "ReadWriteOnce"  # ReadWriteOnce, ReadWriteMany, ReadOnlyMany
+    retention_on_delete: bool = False  # Keep PVC after pod deletion
+
+class ConfigSpec(BaseModel):
+    """ConfigMap/Secret configuration for a service"""
+    name: str  # Config name
+    type: str = "configmap"  # "configmap" or "secret"
+    keys: dict[str, str] = Field(default_factory=dict)  # key: value pairs
+    mount_path: Optional[str] = None  # If mounted as volume, where to mount
+    env_vars: dict[str, str] = Field(default_factory=dict)  # Env vars to inject from this config
+
+class IngressRoute(BaseModel):
+    """API gateway/ingress routing rule"""
+    path: str  # /api, /graphql, / etc.
+    service_name: str  # Service to route to
+    service_port: int  # Service port
+    protocols: list[str] = Field(default_factory=lambda: ["http"])  # ["http", "https", "grpc"]
+    tls_enabled: bool = False
+    auth_required: bool = False
+    rate_limit_rps: Optional[float] = None  # Requests per second
+
+class DatabaseInitSpec(BaseModel):
+    """Database initialization configuration"""
+    db_service_name: str  # postgres, mysql, mongodb name from external_services
+    init_script_path: str = ""  # Path to init script in repo (migrations/, schema.sql, etc.)
+    init_script_content: str = ""  # Inline initialization script
+    run_on_startup: bool = True  # Run init job on first deployment
+    idempotent: bool = True  # Safe to run multiple times
+
+class SecuritySpec(BaseModel):
+    """TLS, mTLS, and security policies"""
+    tls_enabled: bool = False
+    mtls_enabled: bool = False  # Service-to-service mutual TLS
+    certificate_secret: str = ""  # K8s secret name for cert
+    certificate_issuer: str = ""  # cert-manager issuer name
+    network_policies: list[str] = Field(default_factory=list)  # Ingress/egress rules
+
+class NodeAffinitySpec(BaseModel):
+    """Pod scheduling and node affinity"""
+    service_name: str
+    node_pool: str = ""  # Node pool name/label (e.g., "compute-optimized", "memory-optimized")
+    zone_spread: bool = False  # Spread across availability zones
+    data_locality: bool = False  # Co-locate with persistent data
+    gpu_required: bool = False  # Requires GPU node
+    preferred_az: list[str] = Field(default_factory=list)  # ["us-east-1a", "us-east-1b"]
+
 #-----------Agent outputs-----------
+
+class NodeSize(str, Enum):
+    SMALL  = "small"   # Azure: Standard_B2s  | AWS: t3.small   | GCP: e2-small
+    MEDIUM = "medium"  # Azure: Standard_D4s_v3 | AWS: t3.medium | GCP: e2-medium
+    LARGE  = "large"   # Azure: Standard_D8s_v3 | AWS: t3.large  | GCP: e2-standard-4
 
 class PipelineConfig(BaseModel):
     """User-defined at pipeline invocation"""
@@ -67,6 +162,11 @@ class PipelineConfig(BaseModel):
     preferred_cloud : Optional[CloudProvider] = None
     policy_profile : str = "standard" # strict | standard | minimal
     custom_policies:  list[str]        = Field(default_factory=list)
+    # Cloud deployment parameters
+    cloud_region:         str      = ""               # e.g. "eastus", "us-east-1", "europe-west1"
+    node_size:            NodeSize = NodeSize.MEDIUM
+    high_availability:    bool     = False            # multi-AZ, min 3 replicas, PDB
+    use_managed_services: bool     = True             # redis→ElastiCache/Azure Cache, postgres→RDS/Azure SQL etc.
 
 class ArchitectureReport(BaseModel):
     """Output of the code analyzer agent"""
@@ -77,6 +177,8 @@ class ArchitectureReport(BaseModel):
     runtime_versions: dict[str, str] = Field(default_factory=dict)
     architecture_type: ArchitectureType = ArchitectureType.UNKNOWN
     services: list[ServiceInfo] = Field(default_factory=list)
+    services_edges: list[ServiceEdge] = Field(default_factory=list)  # Inter-service communication
+    services_workload_profiles: list[ServiceWorkloadProfile] = Field(default_factory=list)  # Workload & criticality analysis
     dependencies: dict[str, Any] = Field(default_factory=dict)  # dependency name : version or nested structure
     required_env_vars: list[str] = Field(default_factory=list)
     Optional_env_vars: list[str] = Field(default_factory=list)
@@ -108,6 +210,163 @@ class ArchitectureReport(BaseModel):
     compose_path:      str       = ""
     healthcheck_path:  str       = ""
     volume_mounts:     list[str] = Field(default_factory=list)
+
+    # IaC-specific enhancements (for Terraform/K8s generation)
+    storage_specs: list[StorageSpec] = Field(default_factory=list)  # Persistent storage for each service
+    config_specs: list[ConfigSpec] = Field(default_factory=list)  # ConfigMaps and Secrets
+    ingress_routes: list[IngressRoute] = Field(default_factory=list)  # API gateway routing
+    security_specs: SecuritySpec = Field(default_factory=SecuritySpec)  # TLS, mTLS, network policies
+    node_affinity_specs: list[NodeAffinitySpec] = Field(default_factory=list)  # Pod scheduling
+
+    # Container registry info
+    container_registry: str = ""  # e.g., nephelixacr.azurecr.io
+    image_pull_policy: str = "IfNotPresent"  # IfNotPresent, Always, Never
+
+    # API Gateway / Ingress configuration
+    api_gateway_enabled: bool = False
+    api_gateway_type: str = ""  # "nginx", "istio", "kong", "aws-alb"
+    api_gateway_domain: str = ""
+
+    # Auto-scaling configuration
+    enable_hpa: bool = False  # Horizontal Pod Autoscaling
+    hpa_target_cpu_percent: int = 80
+    hpa_target_memory_percent: int = 70
+    hpa_min_replicas: int = 1
+    hpa_max_replicas: int = 10
+
+    # Kubernetes manifests bundled with the repo (populated by code_intelligence
+    # when has_kubernetes_manifests=True so the iac_generator can use them
+    # verbatim instead of synthesising new ones).
+    has_kubernetes_manifests: bool = False
+    kubernetes_manifests: dict[str, str] = Field(default_factory=dict)
+
+    # Kompose-generated K8s manifests (populated when docker-compose.yml exists
+    # and no Helm/K8s manifests are already present — a structural skeleton,
+    # not deployable as-is; iac_generator must layer policy on top).
+    kompose_manifests: dict[str, str] = Field(default_factory=dict)
+    # Names of services whose kompose manifests still contain placeholder values
+    # we seeded to make kompose parse (e.g. unset ${VAR} → 'placeholder' or
+    # '8080').  These need operator input or registry lookup before deployment.
+    kompose_unresolved: list[str] = Field(default_factory=list)
+    # Source-of-truth indicator for downstream agents:
+    #   "existing_k8s"  → use kubernetes_manifests directly
+    #   "kompose"       → use kompose_manifests with hardening overlay
+    #   "synthesise"    → no manifests; generate from architecture_report
+    manifest_source: str = "synthesise"
+
+    def to_prompt_str(self) -> str:
+        """Compact markdown representation for LLM prompts.
+
+        Includes only populated, IaC-relevant fields. Omits empty collections,
+        default-value-only objects, and internal-only fields (kompose_manifests,
+        raw dependencies, etc.).
+        """
+        lines: list[str] = []
+
+        # ── Overview ──────────────────────────────────────────────────────────
+        lines.append("## Architecture Overview")
+        lines.append(f"- Type: {getattr(self.architecture_type, 'value', self.architecture_type)}")
+        if self.primary_language:
+            lines.append(f"- Primary language: {self.primary_language}")
+        if self.languages:
+            lines.append(f"- Languages: {', '.join(self.languages)}")
+        flags = []
+        if self.has_dockerfile:   flags.append("Dockerfile")
+        if self.has_compose:      flags.append("docker-compose")
+        if self.has_helm_chart:   flags.append("Helm")
+        if self.has_terraform:    flags.append("Terraform")
+        if flags:
+            lines.append(f"- Existing IaC: {', '.join(flags)}")
+        if self.ci_cd_platform:
+            lines.append(f"- CI/CD: {self.ci_cd_platform}")
+        if self.container_registry:
+            lines.append(f"- Container registry: {self.container_registry}")
+        if self.api_gateway_enabled:
+            lines.append(f"- API gateway: {self.api_gateway_type or 'enabled'}")
+
+        # ── Services ──────────────────────────────────────────────────────────
+        if self.services:
+            lines.append(f"\n## Services ({len(self.services)})")
+            # Build workload profile lookup
+            wp = {p.service_name: p for p in (self.services_workload_profiles or [])}
+            header = "| service | language | framework | ports | replicas | cpu | memory |"
+            sep    = "|---------|----------|-----------|-------|----------|-----|--------|"
+            lines += [header, sep]
+            for svc in self.services:
+                p = wp.get(svc.name)
+                replicas = p.recommended_replicas if p else 1
+                cpu      = p.recommended_cpu      if p else "0.25"
+                mem      = p.recommended_memory   if p else "256Mi"
+                ports    = ", ".join(str(x) for x in svc.exposed_ports) if svc.exposed_ports else "-"
+                fw       = svc.framework or "-"
+                lines.append(
+                    f"| {svc.name} | {svc.language or '?'} | {fw} "
+                    f"| {ports} | {replicas} | {cpu} | {mem} |"
+                )
+
+        # ── External services ─────────────────────────────────────────────────
+        if self.external_services:
+            lines.append("\n## External Services (provision as managed resources)")
+            lines.append("| name | type |")
+            lines.append("|------|------|")
+            for ext in self.external_services:
+                lines.append(f"| {ext.name} | {getattr(ext.type, 'value', ext.type)} |")
+
+        # ── Service dependencies ───────────────────────────────────────────────
+        if self.services_edges:
+            lines.append("\n## Service Dependencies")
+            for e in self.services_edges:
+                critical = " *(critical)*" if e.is_critical else ""
+                lines.append(
+                    f"- {e.service_from} → {e.service_to}"
+                    f" [{e.protocol}, {e.communication_pattern}]{critical}"
+                )
+
+        # ── Storage ───────────────────────────────────────────────────────────
+        if self.storage_specs:
+            lines.append("\n## Storage Requirements")
+            lines.append("| service | mount_path | size | access_mode |")
+            lines.append("|---------|------------|------|-------------|")
+            for s in self.storage_specs:
+                lines.append(f"| {s.service_name} | {s.mount_path} | {s.size} | {s.access_mode} |")
+
+        # ── Ingress ───────────────────────────────────────────────────────────
+        if self.ingress_routes:
+            lines.append("\n## Ingress Routes")
+            lines.append("| path | service | port | protocols |")
+            lines.append("|------|---------|------|-----------|")
+            for r in self.ingress_routes:
+                lines.append(
+                    f"| {r.path} | {r.service_name} | {r.service_port}"
+                    f" | {', '.join(r.protocols)} |"
+                )
+
+        # ── Config / env vars ─────────────────────────────────────────────────
+        if self.config_specs:
+            lines.append("\n## Service Configuration (env vars / mounted files)")
+            for cs in self.config_specs:
+                ev_count = len(cs.env_vars)
+                mf_count = len(cs.keys)
+                parts = []
+                if ev_count: parts.append(f"{ev_count} env vars")
+                if mf_count: parts.append(f"{mf_count} mounted files")
+                if parts:
+                    lines.append(f"- {cs.name}: {', '.join(parts)}")
+
+        if self.required_env_vars:
+            lines.append(f"\n**Required env vars:** {', '.join(self.required_env_vars[:20])}"
+                         + (" …" if len(self.required_env_vars) > 20 else ""))
+
+        # ── HPA ───────────────────────────────────────────────────────────────
+        if self.enable_hpa:
+            lines.append(
+                f"\n## Auto-scaling (HPA)\n"
+                f"- Target CPU: {self.hpa_target_cpu_percent}%,"
+                f" Memory: {self.hpa_target_memory_percent}%\n"
+                f"- Replicas: {self.hpa_min_replicas}–{self.hpa_max_replicas}"
+            )
+
+        return "\n".join(lines)
 
 class TransformationReport(BaseModel):
     """Output of transformation Agent"""

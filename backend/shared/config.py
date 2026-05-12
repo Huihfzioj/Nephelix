@@ -17,12 +17,15 @@ class Settings(BaseSettings):
     # Azure Storage for policy storage
     AZURE_STORAGE_CONNECTION_STRING: Optional[str] = None
     
-    # MySQL Database Configuration
-    MYSQL_HOST: str = "localhost"
-    MYSQL_PORT: str = "3306"
-    MYSQL_USER: str = "root"
-    MYSQL_PASSWORD: Optional[str] = None
-    MYSQL_DATABASE: str = "helexia"
+    # PostgreSQL Database Configuration
+    POSTGRES_HOST: str = "localhost"
+    POSTGRES_PORT: str = "5432"
+    POSTGRES_USER: str = "postgres"
+    POSTGRES_PASSWORD: Optional[str] = None
+    POSTGRES_DB: str = "helexia"
+    # Optional full SQLAlchemy URL override (set via Key Vault in production)
+    DATABASE_URL: Optional[str] = None
+    NVIDIA_API_KEY: Optional[str] = None
 
     class Config:
         env_file = str(ENV_FILE)
