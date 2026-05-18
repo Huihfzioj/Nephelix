@@ -1249,27 +1249,57 @@ class CodeIntelligenceAgent(BaseAgent):
         self._save_normalized_output(report, repo_url)
         return {"architecture_report": report}
 
-    def _normalize_architecture_type(self, raw_value: Any, service_count: int) -> ArchitectureType:
-        raw_text = "" if raw_value is None else str(raw_value).strip().lower()
+    def _classify_architecture(
+        self,
+        services: list,
+        edges: list,
+        messaging: list,
+        ext_svcs: list,
+    ) -> ArchitectureType:
+        """Evidence-based architecture classification (no LLM).
 
-        # Explicit keyword matches take precedence regardless of service count
-        if "monolith" in raw_text:
+        Decides ONLY from facts already extracted; emits SERVERLESS /
+        STATIC only with positive evidence (never a guess).  "Event-
+        driven" is intentionally NOT a value here — it's conveyed by a
+        populated `messaging_topology`, a fact, not a label.
+        """
+        n = len(services or [])
+        if n == 0:
+            return ArchitectureType.UNKNOWN
+
+        if n == 1:
+            s = services[0]
+            fw = (getattr(s, "framework", "") or "").lower()
+            ports = getattr(s, "exposed_ports", None) or []
+            bod = (getattr(s, "build_output_dir", "") or "").strip()
+
+            # Serverless: only with a concrete framework/marker signal.
+            if any(k in fw for k in (
+                "serverless", "lambda", "aws-sam", " sam", "chalice",
+                "azure-functions", "cloud-functions", "cloud functions",
+                "faas", "vercel", "netlify-functions",
+            )):
+                return ArchitectureType.SERVERLESS
+
+            # Static: a built frontend/SSG with an output dir and no
+            # server port (it ships assets, nothing to run).
+            web_static_fw = any(k in fw for k in (
+                "react", "vue", "angular", "svelte", "next", "nuxt",
+                "gatsby", "astro", "vite", "jekyll", "hugo", "eleventy",
+                "static",
+            ))
+            if bod and web_static_fw and not ports:
+                return ArchitectureType.STATIC
+
+            # A single deployable unit IS a monolith (the old code
+            # wrongly returned UNKNOWN here).
             return ArchitectureType.MONOLITH
-        if "serverless" in raw_text:
-            return ArchitectureType.SERVERLESS
-        if "static" in raw_text:
-            return ArchitectureType.STATIC
-        if "microservices" in raw_text or "micro-services" in raw_text:
-            return ArchitectureType.MICROSERVICES
 
-        # Any unrecognised or missing value with 2+ services is microservices.
-        # The LLM often returns "distributed", "multi-service", "unknown", or
-        # omits the field entirely — all of these mean microservices when we
-        # already detected multiple services.
-        if service_count >= 2:
-            return ArchitectureType.MICROSERVICES
-
-        return ArchitectureType.UNKNOWN
+        # ≥2 independently deployable services.  The enum's vocabulary
+        # has no "2-tier"/"distributed-monolith"; microservices is the
+        # least-wrong, and the messaging_topology/edges carry the finer
+        # event-driven-vs-request topology as facts.
+        return ArchitectureType.MICROSERVICES
 
     def _extract_tool_json_artifacts(
         self,
@@ -2171,7 +2201,10 @@ class CodeIntelligenceAgent(BaseAgent):
                 new_services = _svc_only
 
         # ── 2. Architecture type ───────────────────────────────────────────────
-        arch_type = self._normalize_architecture_type("", len(new_services))
+        # Classified later (just before report assembly) once edges,
+        # messaging, and external services are resolved — those are the
+        # real evidence, not a bare service count.
+        arch_type = ArchitectureType.UNKNOWN
 
         # ── 3. has_compose / has_dockerfile / build_tool ──────────────────────
         dockerfile_map = tool_artifacts.get("dockerfile_map") or {}
@@ -3763,6 +3796,12 @@ class CodeIntelligenceAgent(BaseAgent):
         logger.info(
             "[code_intelligence] env classification: secret=%d config=%d review=%d",
             len(_cls["secret"]), len(_cls["config"]), len(_cls["review"]),
+        )
+
+        # Evidence-based classification — now that services, edges,
+        # messaging, and external services are all resolved.
+        arch_type = self._classify_architecture(
+            new_services, fixed_edges, report_messaging_topology, ext_svcs,
         )
 
         logger.info(
