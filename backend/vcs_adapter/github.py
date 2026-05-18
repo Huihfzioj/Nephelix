@@ -540,34 +540,47 @@ class GitHubAdapter(BaseVCSAdapter):
         )
         raw = run_result.stdout or ""
         cleaned = self._strip_ansi(raw)
-        m = re.search(r"\|\|GZ:(.*?)\|\|", cleaned, re.DOTALL)
-        is_gz = bool(m)
-        if not m:
-            m = re.search(r"\|\|(.*?)\|\|", cleaned, re.DOTALL)
-        if not m:
+
+        # A crashed script emits a PARTIAL main frame followed by the
+        # crash-recovery frame, so a single non-greedy `||GZ:(.*?)||`
+        # match grabs the truncated first one (its "terminator" is the
+        # `||` of the next frame's `||GZ:` prefix) → EOFError on
+        # gunzip, and the real traceback in the recovery frame is never
+        # seen.  Decode EVERY `||GZ:` / `||` frame, keep the last that
+        # yields valid JSON.
+        import gzip as _gz
+        starts = [mm.start() for mm in re.finditer(r"\|\|(?:GZ:)?", cleaned)]
+        doc = None
+        for i, s in enumerate(starts):
+            seg = cleaned[s:(starts[i + 1] if i + 1 < len(starts) else len(cleaned))]
+            gz = seg.startswith("||GZ:")
+            body = seg[5:] if gz else seg[2:]
+            body = re.sub(r"[^A-Za-z0-9+/]", "", body)
+            if not body:
+                continue
+            body += "=" * ((4 - len(body) % 4) % 4)
+            try:
+                dec = base64.b64decode(body)
+                if gz:
+                    dec = _gz.decompress(dec)
+                cand = json.loads(dec.decode("utf-8", errors="replace"))
+                if isinstance(cand, dict):
+                    doc = cand  # last valid wins
+            except Exception:
+                continue
+        if doc is None:
             logger.warning(
-                "[github_adapter] dep_collect: no framed payload, prefix=%r",
+                "[github_adapter] dep_collect: no decodable frame, prefix=%r",
                 raw[:200],
             )
             return []
-        b64body = re.sub(r"[^A-Za-z0-9+/]", "", m.group(1))
-        b64body += "=" * ((4 - len(b64body) % 4) % 4)
-        try:
-            decoded = base64.b64decode(b64body)
-            if is_gz:
-                import gzip as _gz
-                decoded = _gz.decompress(decoded)
-            doc = json.loads(decoded.decode("utf-8", errors="replace"))
-        except Exception as exc:
-            logger.warning("[github_adapter] dep_collect decode failed: %r", exc)
-            return []
-        if isinstance(doc, dict) and doc.get("fatal_error"):
+        if doc.get("fatal_error"):
             logger.warning(
                 "[github_adapter] dep_collect crashed:\n%s",
-                doc["fatal_error"][:1500],
+                str(doc["fatal_error"])[:1500],
             )
             return []
-        pkgs = doc.get("packages") if isinstance(doc, dict) else None
+        pkgs = doc.get("packages")
         return pkgs if isinstance(pkgs, list) else []
 
     def run_syft(self) -> dict:
@@ -1401,6 +1414,88 @@ class GitHubAdapter(BaseVCSAdapter):
         )
         logger.info(
             "[github_adapter] run_route_extract: services=%d findings=%d",
+            len(services), total_findings,
+        )
+        return doc
+
+    def run_storage_extract(self, service_paths: list[str]) -> dict:
+        """Run semgrep storage-finder rules per service (Phase 6C T2).
+
+        Output (matches storage_finder.py's contract):
+            {
+              "rules_ok": bool,
+              "services": {
+                "<path>": {
+                  "findings": [{rule_id, kind, subtype, path, file,
+                                line, snippet}, ...],
+                  "files_scanned": int, "duration_ms": int,
+                  "error": Optional[str],
+                }
+              }
+            }
+        Host-side storage_resolver fuses these (with config-mined
+        signals) into StorageSpec / volume_mounts.
+        """
+        if not self.clone_succeeded or not service_paths:
+            return {"rules_ok": False, "services": {}}
+
+        paths_b64 = base64.b64encode(
+            json.dumps(service_paths).encode()
+        ).decode()
+        run_result = self.exec(
+            ["python3", "/opt/helex/scripts/storage_finder.py", paths_b64],
+            timeout=60 * (5 * max(1, len(service_paths))),
+        )
+        raw = run_result.stdout or ""
+
+        try:
+            from pathlib import Path as _Path
+            _dbg_dir = _Path(__file__).resolve().parents[2] / "debug_output" / "storage_extract"
+            _dbg_dir.mkdir(parents=True, exist_ok=True)
+            _dbg_file = _dbg_dir / f"storage_{int(time.time())}.txt"
+            _dbg_file.write_text(raw, encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+        cleaned = self._strip_ansi(raw)
+        m = re.search(r"\|\|GZ:(.*?)\|\|", cleaned, re.DOTALL)
+        is_gz = True
+        if not m:
+            m = re.search(r"\|\|(.*?)\|\|", cleaned, re.DOTALL)
+            is_gz = False
+        if not m:
+            logger.warning(
+                "[github_adapter] run_storage_extract: no framed payload, prefix=%r",
+                raw[:300],
+            )
+            return {"rules_ok": False, "services": {}}
+        b64body = re.sub(r"[^A-Za-z0-9+/]", "", m.group(1))
+        b64body += "=" * ((4 - len(b64body) % 4) % 4)
+        try:
+            decoded = base64.b64decode(b64body)
+            if is_gz:
+                import gzip as _gz
+                decoded = _gz.decompress(decoded)
+            doc = json.loads(decoded.decode("utf-8", errors="replace"))
+        except Exception as exc:
+            logger.warning("[github_adapter] run_storage_extract: decode failed: %r", exc)
+            return {"rules_ok": False, "services": {}}
+
+        if not isinstance(doc, dict):
+            return {"rules_ok": False, "services": {}}
+
+        if doc.get("fatal_error"):
+            logger.warning(
+                "[github_adapter] run_storage_extract: sandbox script crashed:\n%s",
+                doc["fatal_error"][:1500],
+            )
+
+        services = doc.get("services") or {}
+        total_findings = sum(
+            len((s or {}).get("findings") or []) for s in services.values()
+        )
+        logger.info(
+            "[github_adapter] run_storage_extract: services=%d findings=%d",
             len(services), total_findings,
         )
         return doc

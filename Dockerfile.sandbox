@@ -110,10 +110,11 @@ RUN trivy --version && semgrep --version && syft --version && kompose version &&
 COPY sandbox_scripts/ /opt/helex/scripts/
 # Semgrep rule directory (Phase 4: cross-service edges via pattern match).
 COPY semgrep_rules/ /opt/helex/semgrep_rules/
-RUN ls -la /opt/helex/scripts/ /opt/helex/semgrep_rules/edges/ /opt/helex/semgrep_rules/routes/ && \
-    python3 -c "import ast; [ast.parse(open(f'/opt/helex/scripts/{f}').read()) for f in ['ast_extract.py', 'scip_index.py', 'config_collect.py', 'edge_finder.py', 'svc_parse.py', 'syft_filter.py', 'dep_collect.py', 'route_finder.py']]; print('helex scripts ok')" && \
+RUN ls -la /opt/helex/scripts/ /opt/helex/semgrep_rules/edges/ /opt/helex/semgrep_rules/routes/ /opt/helex/semgrep_rules/storage/ && \
+    python3 -c "import ast; [ast.parse(open(f'/opt/helex/scripts/{f}').read()) for f in ['ast_extract.py', 'scip_index.py', 'config_collect.py', 'edge_finder.py', 'svc_parse.py', 'syft_filter.py', 'dep_collect.py', 'route_finder.py', 'storage_finder.py']]; print('helex scripts ok')" && \
     semgrep --config /opt/helex/semgrep_rules/edges/ --validate >/dev/null && \
     semgrep --config /opt/helex/semgrep_rules/routes/ --validate >/dev/null && \
+    semgrep --config /opt/helex/semgrep_rules/storage/ --validate >/dev/null && \
     echo "helex semgrep rules ok"
 
 WORKDIR /repo

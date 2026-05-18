@@ -930,6 +930,7 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
                             "depends_on": [],
                             "command": "",
                             "entrypoint": "",
+                            "restart": "",
                         }
                     }
                     current_key = None
@@ -944,7 +945,7 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
                 key = key.strip()
                 value = value.strip().strip('"').strip("'")
 
-                if key in ["image", "build", "command", "entrypoint"]:
+                if key in ["image", "build", "command", "entrypoint", "restart"]:
                     services[current_service]["config"][key] = value
                     current_key = None
                     current_key_indent = None

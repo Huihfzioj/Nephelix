@@ -171,7 +171,7 @@ def resolve_routes(raw_route_facts: dict, scip_facts: dict | None = None) -> dic
             if key in seen:
                 continue
             seen.add(key)
-            registered = True if reg_files is None else (fp in reg_files)
+            registered = _is_registered(fp, reg_files)
             routes.append({
                 "method":     method or "any",
                 "path":       path,
@@ -197,8 +197,17 @@ def resolve_routes(raw_route_facts: dict, scip_facts: dict | None = None) -> dic
         )
 
         # Ingress prefix priority:
-        #   1. explicit router/blueprint/mount prefix — that IS the mount
-        #      point; use the topmost (shortest) one.
+        #   1. explicit router/blueprint/mount prefixes — these ARE mount
+        #      points.  A single value is the service mount; MULTIPLE
+        #      distinct values are SIBLING mounts (/items, /users,
+        #      /utils) under a shared parent, so the service-level
+        #      Ingress prefix is their COMMON ANCESTOR — never an
+        #      arbitrary shortest one (picking /items would 404 every
+        #      /users and /utils request).  When the siblings diverge at
+        #      the root the ancestor is "/", which correctly routes the
+        #      whole service (e.g. an outer `app.include_router(api,
+        #      prefix=settings.API_V1_STR)` whose literal semgrep can't
+        #      capture — "/" still reaches every route).
         #   2. else longest common path-segment prefix of non-health routes.
         #      If that degenerates to a full leaf route (single-route
         #      service), back off one segment so siblings still route.
@@ -207,7 +216,7 @@ def resolve_routes(raw_route_facts: dict, scip_facts: dict | None = None) -> dic
         # fall back to ALL routes so the Ingress prefix isn't lost to "/".
         _basis = _non_health or [r["path"] for r in reg_routes]
         if file_prefix:
-            prefix = min(file_prefix.values(), key=len) or "/"
+            prefix = _common_prefix(list(file_prefix.values())) or "/"
         else:
             prefix = _common_prefix(_basis) or "/"
             if prefix != "/" and prefix in _basis and len(_basis) <= 1:

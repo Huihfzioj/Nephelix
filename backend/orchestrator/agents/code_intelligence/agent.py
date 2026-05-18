@@ -1065,6 +1065,7 @@ class CodeIntelligenceAgent(BaseAgent):
             config_facts: dict[str, Any] = {"services": {}}
             edge_facts: dict[str, Any] = {"rules_ok": False, "services": {}}
             route_facts: dict[str, Any] = {"rules_ok": False, "services": {}}
+            storage_facts: dict[str, Any] = {"rules_ok": False, "services": {}}
             if getattr(vcs, "clone_succeeded", False) and svc_paths_for_parser:
                 try:
                     loop = asyncio.get_running_loop()
@@ -1153,6 +1154,26 @@ class CodeIntelligenceAgent(BaseAgent):
                     logger.warning("[code_intelligence] route extract failed: %r", exc)
                     route_facts = {"rules_ok": False, "services": {}}
 
+                # Phase 6C Tier 2: storage definitions via semgrep —
+                # embedded sqlite/duckdb, lmdb/chroma/level, upload dirs
+                # that .env can't reveal.  Fused host-side with the
+                # config-mined Tier-1 signals.
+                try:
+                    storage_facts = await loop.run_in_executor(
+                        None, vcs.run_storage_extract, paths_to_scan
+                    )
+                    _n_stor = sum(
+                        len((s or {}).get("findings") or [])
+                        for s in (storage_facts.get("services") or {}).values()
+                    )
+                    logger.info(
+                        "[code_intelligence] storage_facts: findings=%d",
+                        _n_stor,
+                    )
+                except Exception as exc:
+                    logger.warning("[code_intelligence] storage extract failed: %r", exc)
+                    storage_facts = {"rules_ok": False, "services": {}}
+
             kompose_manifests: dict[str, str] = {}
             kompose_unresolved: list[str] = []
             kubernetes_manifests: dict[str, str] = {}
@@ -1190,6 +1211,7 @@ class CodeIntelligenceAgent(BaseAgent):
             config_facts=config_facts,
             edge_facts=edge_facts,
             route_facts=route_facts,
+            storage_facts=storage_facts,
         )
         updates: dict[str, Any] = {"manifest_source": manifest_source}
         if kompose_manifests:
@@ -1895,6 +1917,7 @@ class CodeIntelligenceAgent(BaseAgent):
         config_facts: "dict[str, Any] | None" = None,
         edge_facts: "dict[str, Any] | None" = None,
         route_facts: "dict[str, Any] | None" = None,
+        storage_facts: "dict[str, Any] | None" = None,
     ) -> ArchitectureReport:
         """Build ArchitectureReport deterministically from pre-computed inputs."""
         from backend.shared.schemas.pipeline_state import (
@@ -1957,6 +1980,170 @@ class CodeIntelligenceAgent(BaseAgent):
             ))
             covered.add(name.lower())
             covered_paths.add(path.lower())
+
+        # ── 1b. Keep only DEPLOYABLE units (deployment evidence) ──────────────
+        # No name blocklists.  A directory is a service only with positive,
+        # deterministic deployment evidence:
+        #
+        #   * AUTHORITATIVE MODE — the repo ships its own orchestration
+        #     (docker-compose `services:` / k8s workloads).  That roster IS
+        #     the service list, period: a discovered/parsed dir is kept iff
+        #     it is declared there.  `src/`, `genproto/`, `tracetesting/`
+        #     are not compose services → dropped; every real service AND
+        #     every infra container (prometheus, kafka, …) IS a compose
+        #     service → kept.  No naming involved.
+        #   * BOOTSTRAP MODE — no orchestration at all (IaC-from-scratch).
+        #     Keep a dir iff it has its own Dockerfile, a runnable build
+        #     manifest (deps / entry / start / build cmd), or a detected
+        #     server bind.  Real services have these; library/tooling dirs
+        #     do not.
+        #
+        # A path that is a strict parent of ≥2 other service paths is a
+        # container directory (`src/`), never a unit — dropped structurally
+        # in either mode.
+        _roster: set[str] = {
+            str(n).strip().lower()
+            for n in (tool_artifacts.get("service_names") or [])
+            if str(n).strip()
+        }
+        for _kn in (tool_artifacts.get("k8s_service_names")
+                    or tool_artifacts.get("kubernetes_workloads") or []):
+            if str(_kn).strip():
+                _roster.add(str(_kn).strip().lower())
+        _has_orch = bool(_roster)
+
+        _df_map = tool_artifacts.get("dockerfile_map") or {}
+        _disc_df = {
+            str(c.get("name") or c.get("path") or "").lower()
+            for c in (tool_artifacts.get("discovered_services") or [])
+            if isinstance(c, dict) and c.get("has_dockerfile")
+        }
+        _parsed_df = {
+            str(k).lower()
+            for k, v in (parsed_service_data or {}).items()
+            if isinstance(v, dict) and v.get("dockerfile")
+        }
+        _paths_norm = [(o.path or "").strip("/").lower() for o in new_services]
+
+        def _own_dockerfile(s: ServiceInfo) -> bool:
+            nm, pth = s.name.lower(), (s.path or "").lower()
+            if nm in _disc_df or pth in _disc_df or nm in _parsed_df:
+                return True
+            for _k in _df_map:
+                kl = str(_k).lower()
+                if kl in (nm, pth) or kl.endswith("/" + nm) \
+                        or (pth and kl.startswith(pth + "/")):
+                    return True
+            return False
+
+        def _runnable(s: ServiceInfo) -> bool:
+            return bool(s.dependencies or s.entry_point
+                        or s.start_command or s.build_command)
+
+        def _parent_collision(s: ServiceInfo) -> bool:
+            p = (s.path or "").strip("/").lower()
+            if not p:
+                return False
+            return sum(1 for q in _paths_norm
+                       if q != p and q.startswith(p + "/")) >= 2
+
+        _kept: list[ServiceInfo] = []
+        for s in new_services:
+            nm = s.name.lower()
+            bn = (s.path or s.name).rstrip("/").rsplit("/", 1)[-1].lower()
+            if _parent_collision(s):
+                logger.info("[code_intelligence] dropped container dir: "
+                            "%s (%s) — parent of ≥2 services", s.name, s.path)
+                continue
+            if _has_orch:
+                keep = (nm in _roster) or (bn in _roster)
+            else:
+                keep = (_own_dockerfile(s) or _runnable(s)
+                        or bool(s.exposed_ports))
+            if keep:
+                _kept.append(s)
+            else:
+                logger.info(
+                    "[code_intelligence] dropped non-deployable dir: %s (%s) "
+                    "— %s", s.name, s.path,
+                    "not in compose/k8s roster" if _has_orch
+                    else "no Dockerfile/manifest/port",
+                )
+        if _kept:
+            new_services = _kept
+
+        # ── 1c. Job-vs-Service classifier (evidential) ────────────────────────
+        # A compose roster includes one-shot containers (migrations, seed,
+        # docs/test generators) that are NOT long-running services and
+        # must not get a Deployment/Service/Ingress.  Classify ONLY by the
+        # repo's OWN explicit lifecycle declaration — never by parsing
+        # command/name strings (that brittleness is exactly what the
+        # service filter abandoned):
+        #
+        #   AUTHOR-DECLARED one-shot  → Job, drop:
+        #     * compose `restart: "no"` / "none"  (Docker's canonical
+        #       "this container is not meant to stay up"), OR
+        #     * an unambiguous one-shot image (flyway / liquibase /
+        #       migrate / dbmate — these images ONLY run a finite task).
+        #   SERVER evidence overrides (still a Service, keep):
+        #     * publishes ports, OR something `depends_on` it, OR it
+        #       `depends_on` a broker/datastore (a worker/consumer is
+        #       long-running even with no ports & restart:no).
+        #
+        # No explicit declaration → NOT dropped.  Unset `restart` is the
+        # Docker default and not positive evidence, so real services that
+        # simply omit it are never misclassified.  We assert only what
+        # the repo states.
+        _compose_svcs = (tool_artifacts.get("services") or {})
+        if isinstance(_compose_svcs, dict) and _compose_svcs:
+            _dep_in: set[str] = set()
+            for _de in (tool_artifacts.get("depends_on_edges") or []):
+                if isinstance(_de, dict) and _de.get("service_to"):
+                    _dep_in.add(str(_de["service_to"]).lower())
+            # ONLY message brokers protect a no-port/restart:no service
+            # as a long-running consumer.  A datastore dep (postgres,
+            # redis, …) is NEUTRAL — migration/seed jobs depend on DBs
+            # too, so it must not shield a one-shot from classification.
+            _BROKER_DEP = ("kafka", "rabbit", "amqp", "nats", "pulsar",
+                           "queue", "broker", "eventhub", "servicebus",
+                           "pubsub", "sqs")
+            _ONESHOT_IMG = re.compile(
+                r"(^|/)(flyway|liquibase|amacneil/dbmate|dbmate)|"
+                r"migrate/migrate", re.I)
+            _ONESHOT_RESTART = {"no", "none", '"no"', "'no'", "false"}
+
+            def _is_job(s: ServiceInfo) -> bool:
+                cfg = (_compose_svcs.get(s.name) or {}).get("config") or {}
+                if not cfg:
+                    return False
+                _restart = str(cfg.get("restart") or "").strip().lower()
+                _img = str(cfg.get("image") or "")
+                _declared_oneshot = (
+                    _restart in _ONESHOT_RESTART
+                    or bool(_ONESHOT_IMG.search(_img))
+                )
+                if not _declared_oneshot:
+                    return False        # no explicit signal → keep
+                # SERVER evidence overrides the one-shot declaration.
+                if cfg.get("ports"):
+                    return False
+                if s.name.lower() in _dep_in:
+                    return False
+                _deps = [str(d).lower() for d in (cfg.get("depends_on") or [])]
+                if any(any(b in d for b in _BROKER_DEP) for d in _deps):
+                    return False
+                return True
+
+            _svc_only = [s for s in new_services if not _is_job(s)]
+            for s in new_services:
+                if s not in _svc_only:
+                    logger.info(
+                        "[code_intelligence] classified one-shot Job "
+                        "(restart:no / job-image), dropped: %s (%s)",
+                        s.name, s.path,
+                    )
+            if _svc_only:
+                new_services = _svc_only
 
         # ── 2. Architecture type ───────────────────────────────────────────────
         arch_type = self._normalize_architecture_type("", len(new_services))
@@ -2528,6 +2715,27 @@ class CodeIntelligenceAgent(BaseAgent):
             ("ZIPKIN",       ExternalServiceType.TRACING, "zipkin"),
         ]
 
+        # A CONCRETE datastore (compose / Step-9d / config — `source` not
+        # `env-prefix:`) is authoritative.  An env-prefix heuristic for
+        # the SAME datastore type is then redundant and would create a
+        # duplicate ExternalService + duplicate PVC under a different
+        # name (otel-demo: `astronomy-db` vs env `POSTGRES_*`,
+        # `valkey-cart` vs `VALKEY_*`).  Suppress the generic env-prefix
+        # entry unless it is a demonstrably DIFFERENT named store (both
+        # subtypes known and disjoint — e.g. a concrete mysql + env
+        # POSTGRES_*).  Repos with NO concrete store (FastAPI: postgres
+        # only via POSTGRES_*) are unaffected — nothing to dedup against.
+        _DATASTORE_TYPES = {"database", "cache", "queue", "search"}
+        _concrete_ds: dict[str, set[str]] = {}
+        for _e in ext_svcs:
+            if (getattr(_e, "source", "") or "").startswith("env-prefix:"):
+                continue
+            _t = str(_e.type.value if hasattr(_e.type, "value")
+                     else _e.type).lower()
+            if _t in _DATASTORE_TYPES:
+                _concrete_ds.setdefault(_t, set()).add(
+                    (getattr(_e, "subtype", "") or "").lower())
+
         # Build the full env-var inventory: required + optional (these already
         # fold in AST `os.getenv`, Spring `${...}`, .env keys, regex scan).
         _all_env_vars = set(required_env_vars) | set(optional_env_vars)
@@ -2542,6 +2750,17 @@ class CodeIntelligenceAgent(BaseAgent):
                     _name = (_esub or _etype.value).lower()
                     if _name in existing_ext:
                         break
+                    # Suppress when a concrete same-type store already
+                    # exists (unless this is a distinct named store).
+                    _tn = (_etype.value if hasattr(_etype, "value")
+                           else str(_etype)).lower()
+                    if _tn in _concrete_ds:
+                        _seen = _concrete_ds[_tn]
+                        _es = (_esub or "").lower()
+                        _distinct = (bool(_es) and "" not in _seen
+                                     and _es not in _seen)
+                        if not _distinct:
+                            break
                     ext_svcs.append(ExternalService(
                         type=_etype, name=_name, version="",
                         subtype=_esub, source=f"env-prefix:{_needle}",
@@ -2723,6 +2942,156 @@ class CodeIntelligenceAgent(BaseAgent):
                 logger.warning(
                     "[code_intelligence] edge resolution failed: %r", _exc,
                 )
+
+        # ── 9f-2. Messaging topology from BROKER edges (P2) ───────────────────
+        # resolve_edge_findings only yields messaging_topology from
+        # semgrep code patterns, which miss polyglot brokers (otel-demo:
+        # Go/.NET/Kotlin Kafka clients → 0 topics despite real
+        # accounting/checkout/fraud-detection→kafka edges).  Synthesize
+        # deterministically from the STRUCTURAL broker edges we already
+        # have: a service connected to a queue/broker is a participant.
+        # Direction (produce vs consume) is only filled when the edge
+        # carries that hint; otherwise the service is an honest
+        # orphan_endpoint (side unknown) — the synthesizer still gets
+        # broker provisioning + NetworkPolicy from this.  Activates only
+        # when a broker exists, so non-broker repos are unaffected.
+        try:
+            _broker_proto: dict[str, str] = {}   # broker svc name → protocol
+            for _x in ext_svcs:
+                _xt = str(_x.type.value if hasattr(_x.type, "value")
+                          else _x.type).lower()
+                if _xt == "queue":
+                    _broker_proto[_x.name.lower()] = (
+                        (getattr(_x, "subtype", "") or "kafka").lower())
+            _PUBSUB_PROTOS = {
+                "kafka", "rabbitmq", "amqp", "nats", "sqs", "sns",
+                "pubsub", "eventhub", "servicebus", "pulsar", "queue",
+            }
+
+            # Harvest per-service produce/consume DIRECTION from the
+            # semgrep edge findings.  These rules match polyglot Kafka
+            # clients (otel-demo: checkout→publish, accounting→subscribe)
+            # but the resolver discards them because the topic name is a
+            # variable, not a literal.  We don't need the topic to know
+            # the SIDE — use the direction to split pub/sub instead of
+            # dumping every broker participant into orphan_endpoints.
+            _sem_dir: dict[str, set[str]] = {}
+            if isinstance(edge_facts, dict):
+                _spaths = sorted(
+                    ((s.path or "").replace("\\", "/").strip("/"), s.name)
+                    for s in new_services if (s.path or "")
+                )
+
+                def _svc_of(_fp: str) -> str:
+                    # edge_finder reports ABSOLUTE files
+                    # (/repo/src/accounting/Consumer.cs) while service
+                    # paths are repo-relative (src/accounting) — same
+                    # mismatch route_resolver._is_registered handles.
+                    # Match the service path as a path-segment-aligned
+                    # substring; prefer the most specific (longest).
+                    _fp = "/" + (_fp or "").replace("\\", "/").strip("/")
+                    _best, _bn = "", ""
+                    for _p, _n in _spaths:
+                        if not _p:
+                            continue
+                        if (_fp.endswith("/" + _p)
+                                or ("/" + _p + "/") in _fp) \
+                                and len(_p) > len(_best):
+                            _best, _bn = _p, _n
+                    return _bn
+
+                for _sk, _eb in (edge_facts.get("services") or {}).items():
+                    if not isinstance(_eb, dict):
+                        continue
+                    for _f in (_eb.get("findings") or []):
+                        if not isinstance(_f, dict):
+                            continue
+                        _fp = (_f.get("protocol") or "").lower()
+                        _fd = (_f.get("direction") or "").lower()
+                        if (_fp not in _PUBSUB_PROTOS
+                                or _fd not in ("publish", "subscribe")):
+                            continue
+                        _sv = _svc_of(_f.get("file") or "")
+                        if _sv:
+                            _sem_dir.setdefault(_sv, set()).add(_fd)
+
+            _existing_topics = {
+                (str(t.get("topic", "")).lower(), str(t.get("protocol", "")).lower())
+                for t in (messaging_topology or [])
+                if isinstance(t, dict)
+            }
+            # broker name → {"pub":set, "sub":set, "any":set}
+            _btopo: dict[tuple[str, str], dict[str, set]] = {}
+            for _e in fixed_edges:
+                _ef = (_e.service_from or "")
+                _et = (_e.service_to or "")
+                _ep = (getattr(_e, "protocol", "") or "").lower()
+                _ecp = (getattr(_e, "communication_pattern", "") or "").lower()
+                # Identify the broker side + protocol.
+                _broker = ""
+                if _et.lower() in _broker_proto:
+                    _broker, _part = _et, _ef
+                elif _ef.lower() in _broker_proto:
+                    _broker, _part = _ef, _et
+                elif _ep in _PUBSUB_PROTOS and _et:
+                    _broker, _part = _et, _ef
+                if not _broker or not _part:
+                    continue
+                _proto = (_broker_proto.get(_broker.lower())
+                          or (_ep if _ep in _PUBSUB_PROTOS else "kafka"))
+                if _proto == "queue":
+                    _proto = "kafka"
+                _key = (_broker.lower(), _proto)
+                if _key in _existing_topics:
+                    continue
+                _slot = _btopo.setdefault(
+                    _key, {"pub": set(), "sub": set(), "any": set()})
+                # Prefer the semgrep-captured direction (authoritative —
+                # it saw the actual produce/consume call); fall back to
+                # the structural-edge keyword heuristic; else orphan.
+                _pd = (_sem_dir.get(_part)
+                       or _sem_dir.get(_part.lower()) or set())
+                _blob = (_ep + " " + _ecp)
+                if _pd:
+                    if "publish" in _pd:
+                        _slot["pub"].add(_part)
+                    if "subscribe" in _pd:
+                        _slot["sub"].add(_part)
+                elif any(k in _blob for k in ("produc", "publish", "pub_", "sink", "egress")):
+                    _slot["pub"].add(_part)
+                elif any(k in _blob for k in ("consum", "subscrib", "sub_", "source", "ingress")):
+                    _slot["sub"].add(_part)
+                else:
+                    _slot["any"].add(_part)
+
+            def _mk_eps(names):
+                return [{"service": n, "file": "", "line": 0}
+                        for n in sorted(names)]
+
+            for (_brk, _proto), _slot in _btopo.items():
+                # A participant seen on a specific side shouldn't also be
+                # double-listed as orphan.
+                _known = _slot["pub"] | _slot["sub"]
+                _orph = _slot["any"] - _known
+                if not (_slot["pub"] or _slot["sub"] or _orph):
+                    continue
+                messaging_topology.append({
+                    "topic":            _brk,   # broker-level (no topic name from structural edges)
+                    "protocol":         _proto,
+                    "publishers":       _mk_eps(_slot["pub"]),
+                    "subscribers":      _mk_eps(_slot["sub"]),
+                    "orphan_endpoints": _mk_eps(_orph),
+                })
+            if _btopo:
+                logger.info(
+                    "[code_intelligence] messaging fallback: +%d broker topic(s) "
+                    "(%s)", len(_btopo),
+                    ", ".join(f"{b}:{p}" for b, p in _btopo),
+                )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] messaging fallback failed: %r", _exc,
+            )
 
         # ── 9g. Route extraction (Phase 6A: real Ingress + probe paths) ───────
         # Resolve raw route_finder findings into a per-service route table,
@@ -2910,12 +3279,19 @@ class CodeIntelligenceAgent(BaseAgent):
             "opensearch": "/usr/share/opensearch/data",
             "jaeger":     "/badger",
         }
+        # SaaS observability (Sentry/Datadog/New Relic) is detected from a
+        # DSN/key env-prefix and reached over the network — it is NOT a
+        # self-hosted stateful workload, so it must never get a PVC.
+        _SAAS_NO_STORAGE = {"monitoring", "tracing"}
         storage_specs: list[StorageSpec] = []
         existing_storage: set[str] = set()
         for ext in ext_svcs:
             if ext.name in existing_storage:
                 continue
             _stype = str(ext.type.value if hasattr(ext.type, "value") else ext.type).lower()
+            _esrc = (getattr(ext, "source", "") or "")
+            if _stype in _SAAS_NO_STORAGE and _esrc.startswith("env-prefix:"):
+                continue
             if _stype in _EXT_STORAGE:
                 _mp, _sz, _sc, _am = _EXT_STORAGE[_stype]
                 _mp = _SERVICE_STORAGE_PATHS.get(ext.name.lower(), _mp)
@@ -2925,6 +3301,56 @@ class CodeIntelligenceAgent(BaseAgent):
                     retention_on_delete=(_stype == "database"),
                 ))
                 existing_storage.add(ext.name)
+
+        # ── 12b. Code/config-derived storage (Phase 6C Tier 1) ────────────────
+        # The external-service loop only covers managed datastores we
+        # inferred (postgres, redis…).  Apps ALSO persist state directly:
+        # an embedded sqlite file, an UPLOAD_DIR, a chromadb path.  Mine
+        # those from already-collected config values + dependency
+        # corroboration — host-side, no sandbox rebuild.  Dedupe against
+        # the inferred specs by (service, mount_path).
+        try:
+            from backend.orchestrator.agents.code_intelligence.storage_resolver import (
+                resolve_storage,
+            )
+            _stor_p2n: dict[str, str] = {}
+            for _s in new_services:
+                _pp = (_s.path or "").replace("\\", "/").strip("/")
+                _stor_p2n[_pp] = _s.name
+                if not _s.path:
+                    _stor_p2n["."] = _s.name
+            _default_svc = (new_services[0].name if len(new_services) == 1
+                            else (new_services[0].name if new_services else "app"))
+            _existing_mp = {(s.service_name, s.mount_path) for s in storage_specs}
+            for _cs in resolve_storage(
+                config_facts, dependencies, _stor_p2n, _default_svc,
+                storage_facts=storage_facts,
+            ):
+                _k = (_cs["service_name"], _cs["mount_path"])
+                if _k in _existing_mp:
+                    continue
+                _existing_mp.add(_k)
+                storage_specs.append(StorageSpec(
+                    service_name=_cs["service_name"],
+                    mount_path=_cs["mount_path"],
+                    size=_cs["size"],
+                    storage_class=_cs["storage_class"],
+                    access_mode=_cs["access_mode"],
+                    retention_on_delete=_cs["retention_on_delete"],
+                ))
+                logger.info(
+                    "[code_intelligence] storage: %s %s (%s, %s)",
+                    _cs["service_name"], _cs["mount_path"],
+                    _cs["kind"], _cs["source"],
+                )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] storage resolution failed: %r", _exc,
+            )
+
+        # Container mount-path list (ArchitectureReport.volume_mounts):
+        # the distinct paths every PVC/volume must back.
+        volume_mounts = sorted({s.mount_path for s in storage_specs if s.mount_path})
 
         # ── 13. Ingress routes ─────────────────────────────────────────────────
         _proxy_names = {
@@ -2982,26 +3408,142 @@ class CodeIntelligenceAgent(BaseAgent):
         # path prefix is the truth — replace the edge-graph guesses.  Keep
         # the topology fallback only when no routes were detected at all.
         if _route_by_name:
-            _real_ingress: list[IngressRoute] = []
+            # The API mount is frequently a settings constant
+            # (`app.include_router(api, prefix=settings.API_V1_STR)`)
+            # that semgrep cannot resolve to a literal, so a multi-router
+            # service legitimately collapses to "/".  Recover the real
+            # prefix from the captured config value of a conventional
+            # API-base var when one exists.
+            _API_PREFIX_KEYS = (
+                "API_V1_STR", "API_PREFIX", "API_BASE_PATH", "API_ROOT_PATH",
+                "API_ROOT", "ROOT_PATH", "BASE_PATH",
+            )
+            _api_prefix = ""
+            for _scfg in ((config_facts or {}).get("services") or {}).values():
+                if not isinstance(_scfg, dict):
+                    continue
+                _vals = dict(_scfg.get("env_examples") or {})
+                for _ref in (_scfg.get("env_refs") or []):
+                    _rn = (_ref or {}).get("name")
+                    if _rn and _rn not in _vals:
+                        _vals[_rn] = _ref.get("default")
+                for _kk in _API_PREFIX_KEYS:
+                    _vv = _vals.get(_kk)
+                    if isinstance(_vv, str) and _vv.startswith("/") and len(_vv) > 1:
+                        _api_prefix = "/" + _vv.strip("/")
+                        break
+                if _api_prefix:
+                    break
+
+            # Route-bearing services (the APIs).  A prefix that collapsed
+            # to "/" is the unresolvable-settings-constant case above.
+            _api_entries: list[tuple[str, str]] = []
             for _s in new_services:
                 _b = _route_by_name.get(_s.name)
                 if not _b:
                     continue
-                _has_registered = any(
-                    r.get("registered", True)
-                    for r in (_b.get("routes") or [])
-                )
-                if not _has_registered:
+                if not any(r.get("registered", True)
+                           for r in (_b.get("routes") or [])):
                     continue
-                _pfx = _b.get("prefix") or "/"
-                _port = _svc_port_map.get(_s.name, 8080)
+                _api_entries.append((_s.name, _b.get("prefix") or "/"))
+
+            # SPA / static frontends declare NO server routes, so the loop
+            # above skips them — yet they MUST own "/" to serve the UI
+            # (client-side router).  Detect web-language, non-proxy,
+            # non-datastore services with no detected route blob.
+            _api_names = {n for n, _ in _api_entries}
+            _DATASTORE_LC = ("postgres", "mysql", "redis", "mongo", "rabbit",
+                              "kafka", "elastic", "db", "cache", "queue")
+            _spa_names: list[str] = []
+            for _s in new_services:
+                if _s.name in _api_names or _s.name in _proxy_names:
+                    continue
+                if _route_by_name.get(_s.name):
+                    continue
+                if (_s.language or "") not in _web_langs:
+                    continue
+                if any(t in _s.name.lower() for t in _DATASTORE_LC):
+                    continue
+                _spa_names.append(_s.name)
+            _have_spa = bool(_spa_names)
+
+            _real_ingress: list[IngressRoute] = []
+            for _name, _pfx in _api_entries:
+                # Backend at "/" while an SPA also needs "/" would shadow
+                # the UI: give the API its recovered prefix, else a
+                # conventional /api (prefix-matches /api/v1/* too).
+                if _pfx == "/":
+                    _pfx = _api_prefix or ("/api" if _have_spa else "/")
                 _real_ingress.append(IngressRoute(
-                    path=_pfx, service_name=_s.name, service_port=_port,
+                    path=_pfx, service_name=_name,
+                    service_port=_svc_port_map.get(_name, 8080),
+                    protocols=["http", "https"],
+                    tls_enabled=False, auth_required=False,
+                ))
+            for _name in _spa_names:
+                _real_ingress.append(IngressRoute(
+                    path="/", service_name=_name,
+                    service_port=_svc_port_map.get(_name, 3000),
                     protocols=["http", "https"],
                     tls_enabled=False, auth_required=False,
                 ))
             if _real_ingress:
                 ingress_routes = _real_ingress
+
+        # ── 13c. Public-surface normalization (P3) ────────────────────────────
+        # The route/topology heuristics above suit a small app (frontend
+        # + API), but a service mesh has ONE public entry: its reverse
+        # proxy / API gateway.  Envoy/nginx/Traefik/Kong terminates
+        # ingress and routes to every backend internally, so emitting a
+        # per-service Ingress for 10+ internal (often gRPC) services is
+        # wrong.  Evidence of "this is THE public entry": a proxy/gateway
+        # role service that ALSO fans out to other services (a real
+        # reverse proxy has many downstream targets).  When present it
+        # owns "/" and is the sole Ingress; everything else is private
+        # mesh traffic.  No proxy (small app) → leave the
+        # frontend/API result untouched (FastAPI unaffected).
+        _PROXY_TOK = ("proxy", "gateway", "envoy", "nginx", "traefik",
+                      "haproxy", "kong", "apisix", "ingress", "edge-router")
+        _proxy_cands = [
+            s.name for s in new_services
+            if any(tok in s.name.lower() for tok in _PROXY_TOK)
+        ]
+        if _proxy_cands:
+            # Prefer the proxy that actually fans out (real reverse
+            # proxy); tie-break deterministically by name.
+            _fanout = {
+                n: sum(1 for e in fixed_edges if e.service_from == n)
+                for n in _proxy_cands
+            }
+            _entry = max(sorted(_proxy_cands),
+                         key=lambda n: _fanout.get(n, 0))
+            # Only collapse if it's a believable entry: it fans out, OR
+            # it's the only public-ish HTTP candidate.  A lone "router"
+            # microservice with zero downstreams shouldn't hijack "/".
+            if _fanout.get(_entry, 0) >= 1 or len(new_services) <= 3 \
+                    or len(_proxy_cands) == 1:
+                ingress_routes = [IngressRoute(
+                    path="/", service_name=_entry,
+                    service_port=_svc_port_map.get(_entry, 8080),
+                    protocols=["http", "https"],
+                    tls_enabled=False, auth_required=False,
+                )]
+                logger.info(
+                    "[code_intelligence] ingress collapsed to proxy "
+                    "entry: %s (fanout=%d, %d services)",
+                    _entry, _fanout.get(_entry, 0), len(new_services),
+                )
+        if not _proxy_cands and len(ingress_routes) > 1:
+            # No proxy: never emit conflicting "/" routes — keep the
+            # first owner of "/" and all distinct non-"/" prefixes.
+            _seen_paths: set[str] = set()
+            _dedup: list[IngressRoute] = []
+            for _r in ingress_routes:
+                if _r.path in _seen_paths:
+                    continue
+                _seen_paths.add(_r.path)
+                _dedup.append(_r)
+            ingress_routes = _dedup
 
         # ── 14. Health endpoint ────────────────────────────────────────────────
         health_endpoint: str | None = None
@@ -3026,6 +3568,24 @@ class CodeIntelligenceAgent(BaseAgent):
             health_endpoint = _config_health_hint
         if not health_endpoint:
             health_endpoint = "/health"
+
+        # Health port = the exposed port of the service that actually
+        # serves `health_endpoint` (its resolved route table contains
+        # that path / picked it as its health_path).  Ports are already
+        # framework-backfilled by Step 10, so this resolves the real
+        # number (e.g. backend FastAPI → 8000) instead of the schema
+        # sentinel 0 ("same as first exposed port", which for a
+        # backend+frontend repo would wrongly mean the frontend port).
+        health_port = 0
+        for _hs in new_services:
+            _hb = _route_by_name.get(_hs.name)
+            if not _hb:
+                continue
+            _hpaths = {r.get("path") for r in (_hb.get("routes") or [])}
+            if health_endpoint in _hpaths or _hb.get("health_path") == health_endpoint:
+                if _hs.exposed_ports:
+                    health_port = _hs.exposed_ports[0]
+                break
 
         # ── 15. API gateway detection ──────────────────────────────────────────
         _PROXY_NAME_HINTS = {"proxy", "gateway", "router", "ingress", "edge", "lb"}
@@ -3211,7 +3771,7 @@ class CodeIntelligenceAgent(BaseAgent):
             build_command             = build_command,
             build_output_dir          = build_output_dir,
             health_endpoint           = health_endpoint,
-            health_port               = 0,
+            health_port               = health_port,
             test_command              = None,
             test_framework            = None,
             has_dockerfile            = has_dockerfile,
@@ -3229,8 +3789,8 @@ class CodeIntelligenceAgent(BaseAgent):
             base_image                = report_base_image,
             dockerfile_path           = dockerfile_path,
             compose_path              = compose_path,
-            healthcheck_path          = "",
-            volume_mounts             = [],
+            healthcheck_path          = health_endpoint or "",
+            volume_mounts             = volume_mounts,
             storage_specs             = storage_specs,
             config_specs              = config_specs,
             ingress_routes            = ingress_routes,
@@ -3252,7 +3812,7 @@ if __name__ == "__main__":
         agent = CodeIntelligenceAgent()
 
         state = PipelineState(
-            repo_url="https://github.com/fastapi/full-stack-fastapi-template",
+            repo_url="https://github.com/open-telemetry/opentelemetry-demo",
             run_id=str(uuid4()),
             user_id="test_user"
         )

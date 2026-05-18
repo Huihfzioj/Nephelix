@@ -1,0 +1,19 @@
+# Storage DEFINITION detection (Phase 6C Tier 2) — JVM file databases.
+# A JDBC URL for sqlite or H2/Derby file mode means an on-disk DB that
+# needs a PersistentVolume; $PATH carries the whole URL (host-side
+# strips the jdbc: scheme).
+
+rules:
+  - id: helex-storage-java-jdbc-file
+    languages: [java]
+    severity: INFO
+    message: JDBC file database
+    metadata: {helex_kind: storage, helex_subtype: sqlite}
+    patterns:
+      - pattern-either:
+          - pattern: DriverManager.getConnection($PATH, ...)
+          - pattern: $DS.setUrl($PATH)
+          - pattern: $DS.setJdbcUrl($PATH)
+      - metavariable-regex:
+          metavariable: $PATH
+          regex: "(?i)jdbc:(sqlite:|h2:file:|hsqldb:file:|derby:)"

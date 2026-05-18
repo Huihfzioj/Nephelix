@@ -1,0 +1,64 @@
+# Storage DEFINITION detection (Phase 6C Tier 2) — JS/TS embedded DBs +
+# upload dirs.  Object-literal patterns ({dest: $PATH}) MUST be quoted
+# strings or the YAML parser errors with "mapping values are not
+# allowed here" (same gotcha as the edge/messaging rules).
+
+rules:
+  # node-sqlite3 / better-sqlite3 file database
+  - id: helex-storage-js-sqlite
+    languages: [javascript, typescript]
+    severity: INFO
+    message: SQLite file database
+    metadata: {helex_kind: storage, helex_subtype: sqlite}
+    patterns:
+      - pattern-either:
+          - pattern: new sqlite3.Database($PATH, ...)
+          - pattern: sqlite3.Database($PATH, ...)
+          - pattern: new Database($PATH, ...)
+          - pattern: require('better-sqlite3')($PATH, ...)
+          - pattern: betterSqlite3($PATH, ...)
+          - pattern: "open({ filename: $PATH, ... })"
+      - metavariable-regex:
+          metavariable: $PATH
+          regex: '^["''`].*["''`]$'
+
+  # Sequelize / TypeORM sqlite config (string path only)
+  - id: helex-storage-js-orm-sqlite
+    languages: [javascript, typescript]
+    severity: INFO
+    message: ORM sqlite storage
+    metadata: {helex_kind: storage, helex_subtype: sqlite}
+    patterns:
+      - pattern-either:
+          - pattern: "new Sequelize({ dialect: 'sqlite', storage: $PATH, ... })"
+          - pattern: 'new Sequelize({ dialect: "sqlite", storage: $PATH, ... })'
+          - pattern: "{ type: 'sqlite', database: $PATH }"
+          - pattern: '{ type: "sqlite", database: $PATH }'
+
+  # lowdb / level / classic-level embedded stores
+  - id: helex-storage-js-embedded
+    languages: [javascript, typescript]
+    severity: INFO
+    message: Embedded on-disk store
+    metadata: {helex_kind: storage, helex_subtype: embedded}
+    patterns:
+      - pattern-either:
+          - pattern: new JSONFile($PATH)
+          - pattern: new JSONFileSync($PATH)
+          - pattern: level($PATH, ...)
+          - pattern: new Level($PATH, ...)
+          - pattern: new ClassicLevel($PATH, ...)
+
+  # multer disk upload destination
+  - id: helex-storage-js-multer
+    languages: [javascript, typescript]
+    severity: INFO
+    message: multer upload destination
+    metadata: {helex_kind: storage, helex_subtype: upload}
+    patterns:
+      - pattern-either:
+          - pattern: "multer({ dest: $PATH, ... })"
+          - pattern: "multer.diskStorage({ destination: $PATH, ... })"
+      - metavariable-regex:
+          metavariable: $PATH
+          regex: '^["''`].*["''`]$'

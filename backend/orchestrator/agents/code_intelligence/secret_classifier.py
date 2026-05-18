@@ -82,6 +82,13 @@ _CONFIG_TOKENS = (
     "REPLICAS", "CONCURRENCY", "BATCH", "PAGE_SIZE",
     "_VERSION", "BUILD_", "COMMIT", "RELEASE",
     "CORS_", "ALLOWED_", "ORIGINS", "TRUSTED_",
+    # API base-path / version-prefix routing constants (e.g. FastAPI
+    # `API_V1_STR=/api/v1`, Spring `server.servlet.context-path`).  These
+    # are routing config, never secret.  `_STR` is a conventional string-
+    # literal-config suffix; secret tokens are matched FIRST so a name
+    # like CONN_STR / *_SECRET_STR still classifies as secret.
+    "API_V1", "API_V2", "API_VERSION", "CONTEXT_PATH", "ROUTE_PREFIX",
+    "_STR",
     "PROJECT", "APP_NAME", "SERVICE_NAME", "CLUSTER",
     "BUCKET",            # the bucket NAME is config; creds are separate vars
     "_ARN", "_ID",       # resource identifiers, not credentials

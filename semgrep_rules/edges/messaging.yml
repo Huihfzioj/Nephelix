@@ -85,19 +85,112 @@ rules:
           - pattern: "kafka.WriterConfig{Topic: $TOPIC}"
           - pattern: "kafka.ReaderConfig{Topic: $TOPIC}"
 
-  # ── Kafka (Java) ────────────────────────────────────────────────────────
-  - id: helex-edge-kafka-java
-    languages: [java]
+  # ── Kafka (Go — confluent-kafka-go / IBM sarama) ────────────────────────
+  # otel-demo `checkout` produces via confluent-kafka-go; struct literals
+  # carry `Field: Value` colons → patterns MUST be quoted scalars.
+  - id: helex-edge-kafka-go-confluent-produce
+    languages: [go]
     severity: INFO
-    message: Kafka producer/consumer
+    message: Kafka producer (confluent-kafka-go / sarama)
     metadata:
       helex_protocol: kafka
-      helex_direction: any
+      helex_direction: publish
+    patterns:
+      - pattern-either:
+          - pattern: "$P.Produce(&kafka.Message{TopicPartition: kafka.TopicPartition{Topic: $TOPIC, ...}, ...}, ...)"
+          - pattern: "kafka.TopicPartition{Topic: $TOPIC, ...}"
+          - pattern: "sarama.ProducerMessage{Topic: $TOPIC, ...}"
+          - pattern: "&sarama.ProducerMessage{Topic: $TOPIC, ...}"
+
+  - id: helex-edge-kafka-go-confluent-consume
+    languages: [go]
+    severity: INFO
+    message: Kafka consumer (confluent-kafka-go / sarama)
+    metadata:
+      helex_protocol: kafka
+      helex_direction: subscribe
+    patterns:
+      - pattern-either:
+          - pattern: $C.Subscribe($TOPIC, ...)
+          - pattern: $C.SubscribeTopics([]string{$TOPIC, ...}, ...)
+          - pattern: $C.ConsumePartition($TOPIC, ...)
+          - pattern: $H.Consume($CTX, []string{$TOPIC, ...}, ...)
+
+  # ── Kafka (C# / .NET — Confluent.Kafka) ─────────────────────────────────
+  # otel-demo `accounting` consumes via Confluent.Kafka.
+  - id: helex-edge-kafka-csharp-produce
+    languages: [csharp]
+    severity: INFO
+    message: Kafka producer (Confluent.Kafka)
+    metadata:
+      helex_protocol: kafka
+      helex_direction: publish
+    patterns:
+      - pattern-either:
+          - pattern: $P.Produce($TOPIC, ...)
+          - pattern: $P.ProduceAsync($TOPIC, ...)
+          - pattern: await $P.ProduceAsync($TOPIC, ...)
+
+  - id: helex-edge-kafka-csharp-consume
+    languages: [csharp]
+    severity: INFO
+    message: Kafka consumer (Confluent.Kafka)
+    metadata:
+      helex_protocol: kafka
+      helex_direction: subscribe
+    patterns:
+      - pattern-either:
+          - pattern: $C.Subscribe($TOPIC)
+          - pattern: $C.Subscribe(new[] { $TOPIC, ... })
+          - pattern: $C.Assign($TP)
+
+  # ── Kafka (Java + Kotlin — kafka-clients) ───────────────────────────────
+  # One rule set for BOTH languages: otel-demo `fraud-detection` is Kotlin;
+  # the Java `[java]`-only rule never fired on it.
+  # `new` exists in Java but NOT Kotlin, so a combined [java,kotlin]
+  # rule with `new ProducerRecord(...)` fails the Kotlin parser at
+  # `semgrep --validate`.  Split by language: Java uses `new`, Kotlin
+  # uses a bare constructor call.
+  - id: helex-edge-kafka-java-produce
+    languages: [java]
+    severity: INFO
+    message: Kafka producer (kafka-clients)
+    metadata:
+      helex_protocol: kafka
+      helex_direction: publish
     patterns:
       - pattern-either:
           - pattern: new ProducerRecord($TOPIC, ...)
+          - pattern: $P.send(new ProducerRecord($TOPIC, ...))
+
+  - id: helex-edge-kafka-kotlin-produce
+    languages: [kotlin]
+    severity: INFO
+    message: Kafka producer (kafka-clients)
+    metadata:
+      helex_protocol: kafka
+      helex_direction: publish
+    patterns:
+      - pattern-either:
+          - pattern: ProducerRecord($TOPIC, ...)
+          - pattern: $P.send(ProducerRecord($TOPIC, ...))
+
+  - id: helex-edge-kafka-jvm-consume
+    languages: [java, kotlin]
+    severity: INFO
+    message: Kafka consumer (kafka-clients)
+    metadata:
+      helex_protocol: kafka
+      helex_direction: subscribe
+    patterns:
+      - pattern-either:
           - pattern: $C.subscribe(Arrays.asList($TOPIC, ...))
           - pattern: $C.subscribe(Collections.singletonList($TOPIC))
+          - pattern: $C.subscribe(List.of($TOPIC, ...))
+          - pattern: $C.subscribe(Set.of($TOPIC, ...))
+          - pattern: $C.subscribe(listOf($TOPIC, ...))
+          - pattern: $C.subscribe(mutableListOf($TOPIC, ...))
+          - pattern: $C.subscribe(setOf($TOPIC, ...))
 
   # ── RabbitMQ (Python aio-pika / pika) ───────────────────────────────────
   - id: helex-edge-rabbitmq-py

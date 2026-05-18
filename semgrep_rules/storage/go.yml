@@ -1,0 +1,31 @@
+# Storage DEFINITION detection (Phase 6C Tier 2) — Go embedded DBs /
+# file stores.  $PATH is the on-disk location; host-side maps it to the
+# PVC mount directory.
+
+rules:
+  # database/sql with a sqlite driver — sql.Open("sqlite3", "./app.db")
+  - id: helex-storage-go-sql-sqlite
+    languages: [go]
+    severity: INFO
+    message: Go database/sql sqlite
+    metadata: {helex_kind: storage, helex_subtype: sqlite}
+    patterns:
+      - pattern-either:
+          - pattern: sql.Open("sqlite3", $PATH)
+          - pattern: sql.Open("sqlite", $PATH)
+          - pattern: sqlx.Open("sqlite3", $PATH)
+          - pattern: sqlx.Connect("sqlite3", $PATH)
+
+  # Embedded KV stores: bbolt / bolt / badger / leveldb
+  - id: helex-storage-go-embedded
+    languages: [go]
+    severity: INFO
+    message: Go embedded KV store
+    metadata: {helex_kind: storage, helex_subtype: embedded}
+    patterns:
+      - pattern-either:
+          - pattern: bbolt.Open($PATH, ...)
+          - pattern: bolt.Open($PATH, ...)
+          - pattern: badger.DefaultOptions($PATH)
+          - pattern: leveldb.OpenFile($PATH, ...)
+          - pattern: pebble.Open($PATH, ...)
