@@ -1,0 +1,50 @@
+# JS/TS route definitions — Express / Koa / Fastify / Hapi / NestJS.
+
+rules:
+  # Express/Koa/Fastify: app.get("/p", h), router.post("/p", h),
+  # app.use("/p", mw)  →  $METHOD constrained to HTTP verbs + use/all.
+  - id: helex-route-js-method
+    languages: [javascript, typescript]
+    severity: INFO
+    message: HTTP route (express/koa/fastify)
+    metadata: {helex_kind: route, helex_fw: express}
+    patterns:
+      - pattern-either:
+          - pattern: $APP.$METHOD($PATH, ...)
+          - pattern: $APP.$METHOD($PATH)
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: "^(get|post|put|delete|patch|head|options|all|use|route)$"
+      # path must be a string/template literal, not a handler ref
+      - metavariable-pattern:
+          metavariable: $PATH
+          patterns:
+            - pattern-either:
+                - pattern: "\"...\""
+                - pattern: "'...'"
+                - pattern: "`...`"
+
+  # Fastify object form: fastify.route({ method: 'GET', url: '/p', ... })
+  - id: helex-route-js-fastify-obj
+    languages: [javascript, typescript]
+    severity: INFO
+    message: HTTP route (fastify object)
+    metadata: {helex_kind: route, helex_fw: fastify}
+    patterns:
+      - pattern-either:
+          - pattern: "$APP.route({url: $PATH, ...})"
+          - pattern: "$APP.route({ ..., url: $PATH, ... })"
+
+  # NestJS decorators: @Get("/p"), @Post(), @Controller("/prefix")
+  - id: helex-route-js-nest
+    languages: [javascript, typescript]
+    severity: INFO
+    message: HTTP route (nestjs)
+    metadata: {helex_kind: route, helex_fw: nestjs}
+    patterns:
+      - pattern-either:
+          - pattern: "@$M($PATH)"
+          - pattern: "@$M()"
+      - metavariable-regex:
+          metavariable: $M
+          regex: "^(Get|Post|Put|Delete|Patch|Head|Options|All|Controller)$"

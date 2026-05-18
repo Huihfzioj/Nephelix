@@ -3,10 +3,31 @@ FROM alpine:3.19
 RUN apk add --no-cache \
     git curl bash jq \
     python3 py3-pip \
-    openjdk17-jre-headless \
+    openjdk17 maven \
+    nodejs npm \
+    protobuf \
+    go \
     gcompat libc6-compat
 
-RUN pip3 install --no-cache-dir semgrep --break-system-packages
+# Use a dedicated venv for all Python tooling.  Reason:
+#   * Alpine's py3-pip ships a system-wide pip config that activates
+#     --require-hashes mode for some installs, breaking semgrep's deps
+#     with "Expected sha256 ... Got ..." errors that aren't actually
+#     about a real hash mismatch (the constraints file has stale hashes).
+#   * A venv is hermetic — no /etc/pip.conf, no PEP 668 friction.
+#   * Putting /opt/venv/bin first in PATH means `python3`, `pip`,
+#     `semgrep` all resolve to the venv versions automatically.
+RUN python3 -m venv /opt/venv && \
+    /opt/venv/bin/pip install --no-cache-dir --upgrade pip setuptools wheel
+ENV PATH="/opt/venv/bin:$PATH"
+
+# Semgrep dictates the protobuf version (>=5 via opentelemetry-proto);
+# pip resolves it transitively.  tree-sitter pinned because 0.22+ broke
+# the tree-sitter-languages wheel API.
+RUN /opt/venv/bin/pip install --no-cache-dir \
+    semgrep \
+    "tree-sitter==0.21.3" \
+    "tree-sitter-languages==1.10.2"
 
 RUN curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
     | sh -s -- -b /usr/local/bin
@@ -17,7 +38,83 @@ RUN curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh \
 RUN curl -L https://github.com/kubernetes/kompose/releases/download/v1.35.0/kompose-linux-amd64 \
     -o /usr/local/bin/kompose && chmod +x /usr/local/bin/kompose
 
-RUN trivy --version && semgrep --version && syft --version && kompose version
+# ── SCIP toolchain (Phase 2: symbol + xref graph) ────────────────────────
+#
+# Three indexers, one CLI, one set of Python protobuf bindings:
+#   * scip-python (npm) — Python projects
+#   * scip-typescript (npm) — JS/TS/TSX projects
+#   * scip-go (binary) — Go projects
+#   * scip CLI — print/convert utility
+#   * scip_pb2.py — generated from scip.proto, used by sandbox-side parser
+#
+RUN npm install -g --omit=dev \
+    @sourcegraph/scip-python \
+    @sourcegraph/scip-typescript
+
+RUN curl -L "https://github.com/sourcegraph/scip/releases/download/v0.4.0/scip-linux-amd64.tar.gz" \
+    | tar xz -C /usr/local/bin/ scip && chmod +x /usr/local/bin/scip
+
+RUN curl -L "https://github.com/sourcegraph/scip-go/releases/download/v0.1.16/scip-go_0.1.16_linux_amd64.tar.gz" \
+    | tar xz -C /usr/local/bin/ scip-go && chmod +x /usr/local/bin/scip-go
+
+# scip-java is installed via coursier (Sourcegraph's recommended method).
+# Coursier is a single-binary Scala/JVM artefact manager; it downloads scip-java
+# and creates a wrapper script in /usr/local/bin.  No Gradle here — most repos
+# ship gradlew; Maven is provided system-wide above.
+#
+# Two-step split for cache locality + reliability:
+#   1. Download `cs` launcher from the GitHub *Releases* CDN (much faster
+#      than github.com/raw which throttled us to 16 KB/s last build).
+#      Pinned to a specific release so the layer is cacheable.
+#   2. Run `cs install scip-java` — this downloads JVM artifacts from
+#      Maven Central with coursier's own internal retries.
+RUN curl -fL --retry 5 --retry-delay 10 --retry-connrefused \
+        --connect-timeout 30 --max-time 300 \
+        "https://github.com/coursier/coursier/releases/download/v2.1.24/cs-x86_64-pc-linux.gz" \
+        -o /tmp/cs.gz && \
+    gunzip -c /tmp/cs.gz > /usr/local/bin/cs && \
+    chmod +x /usr/local/bin/cs && rm /tmp/cs.gz
+
+RUN /usr/local/bin/cs install \
+        --install-dir /usr/local/bin \
+        --contrib scip-java && \
+    rm -rf /root/.cache/coursier
+
+# Generate Python bindings for the SCIP protobuf schema.  The proto file
+# is small and stable; baking the generated module in avoids any runtime
+# protoc dependency.
+RUN mkdir -p /usr/local/lib/scip_py && \
+    curl -L https://raw.githubusercontent.com/sourcegraph/scip/v0.4.0/scip.proto \
+        -o /tmp/scip.proto && \
+    protoc --python_out=/usr/local/lib/scip_py /tmp/scip.proto -I /tmp && \
+    touch /usr/local/lib/scip_py/__init__.py
+
+ENV PYTHONPATH=/usr/local/lib/scip_py
+
+RUN trivy --version && semgrep --version && syft --version && kompose version && \
+    scip --version && scip-python --version && scip-typescript --version && \
+    scip-go --version && scip-java --help >/dev/null && \
+    java -version && mvn -version && \
+    python3 -c "import scip_pb2; print('scip_pb2 ok')"
+
+# ── Helex sandbox scripts (Phase 1-3 indexers) ───────────────────────────
+#
+# Baking the scripts into the image eliminates a class of WebSocket
+# transport failures that were happening at runtime: large embedded
+# scripts (~40 KB) required 15-17 chunked writes per pipeline run, and
+# ACI's exec WS became unstable under that round-trip load (SSL EOFs,
+# 20 s exec timeouts, cascading config_collect failures after SCIP).
+# Pre-installed at /opt/helex/scripts/ — host adapter invokes them
+# directly via `python3 /opt/helex/scripts/<name>.py <args>` with zero
+# write overhead.
+COPY sandbox_scripts/ /opt/helex/scripts/
+# Semgrep rule directory (Phase 4: cross-service edges via pattern match).
+COPY semgrep_rules/ /opt/helex/semgrep_rules/
+RUN ls -la /opt/helex/scripts/ /opt/helex/semgrep_rules/edges/ /opt/helex/semgrep_rules/routes/ && \
+    python3 -c "import ast; [ast.parse(open(f'/opt/helex/scripts/{f}').read()) for f in ['ast_extract.py', 'scip_index.py', 'config_collect.py', 'edge_finder.py', 'svc_parse.py', 'syft_filter.py', 'dep_collect.py', 'route_finder.py']]; print('helex scripts ok')" && \
+    semgrep --config /opt/helex/semgrep_rules/edges/ --validate >/dev/null && \
+    semgrep --config /opt/helex/semgrep_rules/routes/ --validate >/dev/null && \
+    echo "helex semgrep rules ok"
 
 WORKDIR /repo
 CMD ["sleep", "infinity"]

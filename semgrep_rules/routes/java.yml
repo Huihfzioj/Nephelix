@@ -1,0 +1,45 @@
+# Java route definitions — Spring MVC / WebFlux annotations.
+#
+# Spring class-level @RequestMapping("/api") + method-level @GetMapping("/x")
+# combine to the full path; host-side joins them per-file heuristically.
+
+rules:
+  # Method-level mapping annotations with a positional path arg:
+  #   @GetMapping("/users")  @PostMapping("/users")  @RequestMapping("/x")
+  - id: helex-route-java-mapping
+    languages: [java]
+    severity: INFO
+    message: HTTP route (spring mapping)
+    metadata: {helex_kind: route, helex_fw: spring}
+    patterns:
+      - pattern-either:
+          - pattern: "@$M($PATH)"
+          - pattern: "@$M({$PATH})"
+      - metavariable-regex:
+          metavariable: $M
+          regex: "^(GetMapping|PostMapping|PutMapping|DeleteMapping|PatchMapping|RequestMapping)$"
+
+  # Named-arg forms: @RequestMapping(value="/x") / (path="/x")
+  - id: helex-route-java-mapping-named
+    languages: [java]
+    severity: INFO
+    message: HTTP route (spring mapping, named arg)
+    metadata: {helex_kind: route, helex_fw: spring}
+    patterns:
+      - pattern-either:
+          - pattern: "@$M(value = $PATH, ...)"
+          - pattern: "@$M(path = $PATH, ...)"
+          - pattern: "@$M(value = {$PATH}, ...)"
+          - pattern: "@$M(path = {$PATH}, ...)"
+      - metavariable-regex:
+          metavariable: $M
+          regex: "^(GetMapping|PostMapping|PutMapping|DeleteMapping|PatchMapping|RequestMapping)$"
+
+  # JAX-RS: @Path("/users")
+  - id: helex-route-java-jaxrs
+    languages: [java]
+    severity: INFO
+    message: HTTP route (JAX-RS @Path)
+    metadata: {helex_kind: route, helex_fw: jaxrs}
+    patterns:
+      - pattern: "@Path($PATH)"

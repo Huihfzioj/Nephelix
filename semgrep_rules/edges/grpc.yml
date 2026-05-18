@@ -1,0 +1,48 @@
+# gRPC client construction — populates services_edges (protocol="grpc").
+#
+# Detect the CHANNEL/connection construction (where the address lives),
+# never the stub method calls.  All patterns are library-qualified — the
+# previous `new $CLIENT($TARGET, ...)` matched EVERY `new X()` in JS/TS
+# (e.g. `new CancelablePromise()`), so it's gone.  JS gRPC clients are
+# code-generated with project-specific class names and have no reliably
+# matchable construction signature, so we don't attempt JS gRPC detection
+# (better a miss than poisoning the graph).
+
+rules:
+  # Python — grpc.*_channel are unambiguous module-qualified calls.
+  - id: helex-edge-grpc-python
+    languages: [python]
+    severity: INFO
+    message: gRPC client channel construction
+    metadata: {helex_protocol: grpc, helex_lib: grpcio}
+    patterns:
+      - pattern-either:
+          - pattern: grpc.insecure_channel($TARGET, ...)
+          - pattern: grpc.secure_channel($TARGET, ...)
+          - pattern: grpc.aio.insecure_channel($TARGET, ...)
+          - pattern: grpc.aio.secure_channel($TARGET, ...)
+
+  # Go — grpc.Dial / grpc.NewClient are package-qualified.
+  - id: helex-edge-grpc-go
+    languages: [go]
+    severity: INFO
+    message: gRPC client connection
+    metadata: {helex_protocol: grpc, helex_lib: google.golang.org/grpc}
+    patterns:
+      - pattern-either:
+          - pattern: grpc.Dial($TARGET, ...)
+          - pattern: grpc.DialContext($CTX, $TARGET, ...)
+          - pattern: grpc.NewClient($TARGET, ...)
+
+  # Java — ManagedChannelBuilder.* / Grpc.newChannelBuilder are
+  # gRPC-specific static factories.
+  - id: helex-edge-grpc-java
+    languages: [java]
+    severity: INFO
+    message: gRPC managed channel
+    metadata: {helex_protocol: grpc, helex_lib: io.grpc}
+    patterns:
+      - pattern-either:
+          - pattern: ManagedChannelBuilder.forAddress($HOST, $PORT)
+          - pattern: ManagedChannelBuilder.forTarget($TARGET)
+          - pattern: Grpc.newChannelBuilder($TARGET, ...)

@@ -1,0 +1,52 @@
+# Go route definitions — gin / echo / chi / gorilla-mux / net-http / fiber.
+
+rules:
+  # gin / echo / fiber: r.GET("/p", h), e.POST("/p", h), app.Get("/p", h)
+  - id: helex-route-go-method
+    languages: [go]
+    severity: INFO
+    message: HTTP route (gin/echo/fiber)
+    metadata: {helex_kind: route, helex_fw: gin-echo-fiber}
+    patterns:
+      - pattern: $R.$METHOD($PATH, ...)
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: "^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|Any|Handle|Get|Post|Put|Delete|Patch|All)$"
+      - metavariable-pattern:
+          metavariable: $PATH
+          patterns:
+            - pattern-regex: '"[^"]*"'
+
+  # chi / gorilla-mux / net-http: r.HandleFunc("/p", h), mux.Handle("/p", h),
+  # http.HandleFunc("/p", h)
+  - id: helex-route-go-handle
+    languages: [go]
+    severity: INFO
+    message: HTTP route (chi/mux/net-http)
+    metadata: {helex_kind: route, helex_fw: chi-mux-nethttp}
+    patterns:
+      - pattern-either:
+          - pattern: http.HandleFunc($PATH, ...)
+          - pattern: http.Handle($PATH, ...)
+          - pattern: $MUX.HandleFunc($PATH, ...)
+          - pattern: $MUX.Handle($PATH, ...)
+      - metavariable-pattern:
+          metavariable: $PATH
+          patterns:
+            - pattern-regex: '"[^"]*"'
+
+  # chi sub-router mount: r.Mount("/api", sub) / r.Route("/api", fn)
+  - id: helex-route-go-mount
+    languages: [go]
+    severity: INFO
+    message: Router mount prefix
+    metadata: {helex_kind: route_prefix, helex_fw: chi}
+    patterns:
+      - pattern-either:
+          - pattern: $R.Mount($PATH, ...)
+          - pattern: $R.Route($PATH, ...)
+          - pattern: $R.Group($PATH, ...)
+      - metavariable-pattern:
+          metavariable: $PATH
+          patterns:
+            - pattern-regex: '"[^"]*"'

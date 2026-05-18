@@ -60,10 +60,19 @@ class ServiceWorkloadProfile(BaseModel):
 
 class ExternalService(BaseModel):
     """An external dependency the app connects to at runtime
-    Detected from imports, compose files or config files"""
+    Detected from imports, compose files, config files, or env-var
+    naming conventions (POSTGRES_*, REDIS_*, KAFKA_*, …)."""
     type: ExternalServiceType
     name: str
     version: str = ""
+    # Concrete engine/flavour where the broad `type` isn't enough for IaC
+    # synthesis — e.g. type=DATABASE subtype="postgres" picks the Terraform
+    # resource (aws_db_instance engine, azurerm_postgresql_*, Cloud SQL …).
+    # Empty when only the category is known.
+    subtype: str = ""
+    # How this dependency was detected ("spring-config", "env-prefix:PG*",
+    # "import", "compose").  Aids debugging + operator review.
+    source: str = ""
 
 class ServiceEdge(BaseModel):
     """Communication edge between two services in a microservices architecture"""
@@ -79,6 +88,100 @@ class ServiceEdge(BaseModel):
     request_size_kb: float = 0.0  # Average request payload size
     response_size_kb: float = 0.0  # Average response payload size
 
+class CodeAnalysis(BaseModel):
+    """SCIP-derived structural facts about a service's source code.
+
+    Populated by the Phase 2 indexer (scip-python / scip-typescript /
+    scip-go / scip-java) and the host-side fact resolver.  Empty when
+    SCIP didn't run successfully for this service.
+    """
+    language:               str = ""
+    files_indexed:          int = 0
+    indexer_duration_ms:    int = 0
+    own_package:            str = ""               # auto-detected from defs
+    primary_entry_module:   Optional[str] = None    # best Dockerfile-CMD candidate
+    entry_modules:          list[str] = Field(default_factory=list)
+    external_packages:      list[str] = Field(default_factory=list)
+    dead_deps:              list[str] = Field(default_factory=list)
+    import_edge_count:      int = 0
+    call_graph_edges:       int = 0
+    cloud_sdk_call_count:   int = 0
+
+
+class DockerfileFacts(BaseModel):
+    """Parsed from an existing Dockerfile when one ships in the repo.
+
+    Authoritative source for `base_image`, `exposed_ports`, and runtime
+    `CMD`/`ENTRYPOINT` when present.  Empty when no Dockerfile detected.
+    """
+    base_image:    str = ""        # last FROM (runtime stage for multi-stage)
+    builder_image: str = ""        # first FROM if multi-stage
+    is_multistage: bool = False
+    stages:        list[dict[str, str]] = Field(default_factory=list)
+    exposed_ports: list[int] = Field(default_factory=list)
+    workdir:       str = ""
+    user:          str = ""        # empty = root
+    healthcheck:   str = ""
+    cmd:           str = ""        # normalized exec OR shell form → flat string
+    entrypoint:    str = ""
+    env:           dict[str, str] = Field(default_factory=dict)
+    args:          dict[str, str] = Field(default_factory=dict)
+
+
+class MessagingEndpoint(BaseModel):
+    """One side of a pub/sub topic — either a publisher or a subscriber."""
+    service: str               # service name
+    file:    str = ""
+    line:    int = 0
+
+
+class MessagingTopic(BaseModel):
+    """A pub/sub topic with both sides listed.
+
+    Pub/sub edges (Kafka, RabbitMQ, NATS, SQS) decouple producer from
+    consumer via a topic name, so a single A→B edge doesn't fit.
+    Modeling per-topic with explicit publishers + subscribers means:
+      * one entry per topic for the synthesizer to provision
+      * both sides visible at a glance for multi-service repos
+      * NetworkPolicy generation: allow publishers→broker AND
+        broker→subscribers from one source of truth
+      * topic-level metadata (retention, partitions) attaches naturally
+    """
+    topic:        str
+    protocol:     str                              # kafka, rabbitmq, nats, sqs, pubsub
+    publishers:   list[MessagingEndpoint] = Field(default_factory=list)
+    subscribers:  list[MessagingEndpoint] = Field(default_factory=list)
+    # Unmatched endpoints — publisher with no known consumer, or consumer
+    # with no known producer.  Useful signal: an orphan publisher likely
+    # means there's a service outside the repo we don't index.
+    orphan_endpoints: list[MessagingEndpoint] = Field(default_factory=list)
+
+
+class UnresolvedEdge(BaseModel):
+    """Edge finding the resolver couldn't map to a known service.
+
+    Surfaced so the synthesizer / operator can see what was detected
+    but not auto-routed — usually external APIs (Stripe, OpenAI),
+    placeholder env vars, or fully dynamic addresses.
+
+    Includes EVERY hint the resolver had so the operator (or LLM
+    follow-up) can act on it:
+      attempted_hostname: literal hostname we parsed (if any)
+      attempted_env_var:  env-var name we extracted (if any)
+      closest_match:      best fuzzy-match candidate even if below threshold,
+                          so the operator can confirm or override
+    """
+    from_service:       Optional[str] = None  # `from` is reserved Python keyword
+    raw_value:          str = ""
+    protocol:           str = ""
+    file:               str = ""
+    line:               int = 0
+    # Resolver-attempt hints — added in Phase 4 schema refactor.
+    attempted_hostname: Optional[str] = None
+    attempted_env_var:  Optional[str] = None
+    closest_match:      Optional[str] = None  # best non-confident fuzzy candidate
+
+
 class ServiceInfo(BaseModel):
     """Represents one deployable unit inside the repo.
     If the app is monolith, then the whole app is considered one service."""
@@ -86,12 +189,23 @@ class ServiceInfo(BaseModel):
     path: str # Relative path from repo root
     language: str
     framework: str = ""
+    runtime_version: str = ""
     entry_point: str = ""
     start_command: str = ""
     build_command: str = ""
     build_output_dir: str = ""
     exposed_ports: list[int] = Field(default_factory=list)
+    health_port: int = 0
+    health_endpoint: str = ""
+
+    # Package-manager dependencies (npm name→version, pip name→version, etc.).
+    # Real packages only — analyzer outputs live in their own typed fields.
     dependencies: dict[str, str] = Field(default_factory=dict)
+
+    # ── Analyzer outputs (typed; replaces the old `__scip__`/`__dockerfile__`
+    # JSON-stringified-into-dependencies hack) ───────────────────────────────
+    code_analysis:    Optional[CodeAnalysis]    = None  # Phase 2 (SCIP)
+    dockerfile_facts: Optional[DockerfileFacts] = None  # Phase 3+ (existing Dockerfile)
 
 class StorageSpec(BaseModel):
     """Persistent storage requirements for a service"""
@@ -109,6 +223,24 @@ class ConfigSpec(BaseModel):
     keys: dict[str, str] = Field(default_factory=dict)  # key: value pairs
     mount_path: Optional[str] = None  # If mounted as volume, where to mount
     env_vars: dict[str, str] = Field(default_factory=dict)  # Env vars to inject from this config
+
+class RouteInfo(BaseModel):
+    """A single HTTP route DEFINED by a service (Phase 6A).
+
+    Extracted from framework route declarations (FastAPI/Flask decorators,
+    Spring @*Mapping, Express app.get, Gin r.GET, …).  Drives real Ingress
+    paths and readiness/liveness probe paths instead of topology guesses.
+    """
+    service_name: str
+    method: str = "any"          # get/post/put/... or "any"
+    path: str                    # cleaned absolute path, prefixes joined
+    file: str = ""
+    line: int = 0
+    is_health: bool = False      # matches /health, /healthz, /actuator/health…
+    # False when SCIP shows the file isn't wired into the import graph
+    # (orphan/example/dead route) — synthesizer should skip for Ingress.
+    registered: bool = True
+
 
 class IngressRoute(BaseModel):
     """API gateway/ingress routing rule"""
@@ -179,8 +311,27 @@ class ArchitectureReport(BaseModel):
     services_edges: list[ServiceEdge] = Field(default_factory=list)  # Inter-service communication
     services_workload_profiles: list[ServiceWorkloadProfile] = Field(default_factory=list)  # Workload & criticality analysis
     dependencies: dict[str, Any] = Field(default_factory=dict)  # dependency name : version or nested structure
+
+    # Phase 4 outputs (cross-service edge discovery).
+    # `services_edges` above covers direct A→B (HTTP/gRPC); these capture
+    # the indirect pub/sub topology and findings the resolver couldn't
+    # auto-route.  Used by the K8s/Terraform synthesizer to provision
+    # topics, network policies, and to surface ambiguities to the operator.
+    messaging_topology: list[MessagingTopic] = Field(default_factory=list)
+    unresolved_edges:   list[UnresolvedEdge]         = Field(default_factory=list)
+    # Phase 6A — actual HTTP routes each service defines (not topology
+    # guesses).  Source of truth for Ingress paths + probe endpoints.
+    route_table: list[RouteInfo] = Field(default_factory=list)
     required_env_vars: list[str] = Field(default_factory=list)
     Optional_env_vars: list[str] = Field(default_factory=list)
+    # Phase 5 — sensitivity classification of every detected env var.
+    # Drives the K8s ConfigMap-vs-Secret split and the Terraform
+    # Secret-Manager / Key-Vault entry list.  Each var appears in exactly
+    # one bucket.  `review` = ambiguous; the synthesizer should default it
+    # to Secret (fail safe) and flag it for operator confirmation.
+    secret_env_vars: list[str] = Field(default_factory=list)
+    config_env_vars: list[str] = Field(default_factory=list)
+    review_env_vars: list[str] = Field(default_factory=list)
     exposed_ports: list[int] = Field(default_factory=list)
     external_services: list[ExternalService] = Field(default_factory=list)
     entry_point: str = ""

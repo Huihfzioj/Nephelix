@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import fnmatch
 import asyncio
 import logging
 from langchain_core.tools import tool
@@ -456,6 +457,417 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
                 findings[storage_type] = len(results)
 
         return json.dumps(findings)
+
+    @tool
+    async def extract_ast_facts(service_path: str = "") -> str:
+        """
+        Run a tree-sitter AST pass over a service directory and return
+        structured facts: entry points, frameworks, env vars (split into
+        required vs optional based on whether a default arg is present),
+        port literals, and cloud SDK references.
+
+        V1 supports Python.  When tree-sitter is unavailable (e.g. the
+        sandbox failed to install tree-sitter-languages), returns
+        {"tree_sitter_available": false} and the caller should fall back to
+        the regex-based scanners.
+
+        Args:
+            service_path: relative path from repo root, e.g. "apps/api".
+                          Empty string means the repo root.
+        """
+        if not getattr(vcs, "clone_succeeded", False):
+            return json.dumps({
+                "tree_sitter_available": False,
+                "services": {},
+                "note": "AST extraction requires a cloned sandbox.",
+            })
+
+        loop = asyncio.get_event_loop()
+        doc = await loop.run_in_executor(
+            None, vcs.run_ast_extract, [service_path or "."]
+        )
+        return json.dumps(doc)
+
+    @tool
+    async def discover_services() -> str:
+        """
+        Discover deployable service roots without relying on docker-compose.
+
+        Fuses, in priority order:
+          1. Workspace declarations (pnpm-workspace, package.json#workspaces,
+             lerna.json, nx.json, turbo.json, go.work, Cargo.toml [workspace],
+             root pom.xml <modules>, settings.gradle includes, *.sln)
+          2. Language manifests anywhere in the tree (package.json,
+             pyproject.toml, requirements.txt, go.mod, Cargo.toml, pom.xml,
+             build.gradle*, Gemfile, composer.json, mix.exs, *.csproj/*.fsproj)
+          3. Dockerfiles
+          4. Conventional layouts (cmd/<name>/main.go, services/*, apps/*,
+             packages/*)
+
+        Returns JSON: {
+          "discovered_services": [
+            {"name": str, "path": str, "sources": [str],
+             "manifest_files": [str], "has_dockerfile": bool,
+             "language_hint": str},
+            ...
+          ],
+          "monorepo_kind": str,
+          "service_count": int,
+          "discovery_confidence": "high" | "medium" | "low"
+        }
+
+        Complementary to extract_service_definitions: when both run, the agent
+        layer unions the candidates keyed by directory path.
+        """
+        # ── Manifest → language map ───────────────────────────────────────────
+        MANIFEST_TO_LANG = {
+            "package.json":     "node",
+            "pyproject.toml":   "python",
+            "requirements.txt": "python",
+            "setup.py":         "python",
+            "setup.cfg":        "python",
+            "Pipfile":          "python",
+            "go.mod":           "go",
+            "Cargo.toml":       "rust",
+            "pom.xml":          "java",
+            "build.gradle":     "java",
+            "build.gradle.kts": "java",
+            "Gemfile":          "ruby",
+            "composer.json":    "php",
+            "mix.exs":          "elixir",
+        }
+        DOTNET_PROJECT_EXTS = (".csproj", ".fsproj", ".vbproj")
+        # Directories whose contents are never deployable services.
+        EXCLUDED_DIR_TOKENS = (
+            "/node_modules/", "/vendor/", "/.venv/", "/venv/", "/.git/",
+            "/__pycache__/", "/target/", "/dist/", "/build/", "/.tox/",
+            "/.next/", "/.nuxt/", "/.gradle/", "/.idea/", "/.mvn/",
+            "/site-packages/", "/.pytest_cache/", "/out/", "/bin/", "/obj/",
+        )
+
+        def _excluded(path: str) -> bool:
+            return any(tok in "/" + path.replace("\\", "/") for tok in EXCLUDED_DIR_TOKENS)
+
+        # ── One-shot file listing ─────────────────────────────────────────────
+        try:
+            all_files = await vcs.list_files(repo_url, "")
+        except Exception as exc:
+            return json.dumps({
+                "discovered_services": [],
+                "monorepo_kind": "none",
+                "service_count": 0,
+                "discovery_confidence": "low",
+                "error": f"list_files failed: {type(exc).__name__}",
+            })
+
+        all_paths = [f.path.replace("\\", "/") for f in all_files]
+        all_dirs: set[str] = set()
+        for p in all_paths:
+            d = os.path.dirname(p)
+            while d:
+                all_dirs.add(d)
+                d = os.path.dirname(d)
+        all_dirs.add("")  # root
+
+        # ── Candidate registry keyed by directory path ────────────────────────
+        candidates: dict[str, dict[str, Any]] = {}
+
+        def _add(path: str, *, source: str, name: str = "",
+                 manifest: str = "", language: str = "",
+                 has_dockerfile: bool = False) -> None:
+            path = path.strip("/").replace("\\", "/") or "."
+            info = candidates.setdefault(path, {
+                "path": path,
+                "name": "",
+                "sources": [],
+                "manifest_files": [],
+                "has_dockerfile": False,
+                "language_hint": "",
+            })
+            if not info["name"]:
+                info["name"] = name or (os.path.basename(path) if path != "." else "root")
+            if source and source not in info["sources"]:
+                info["sources"].append(source)
+            if manifest and manifest not in info["manifest_files"]:
+                info["manifest_files"].append(manifest)
+            if language and not info["language_hint"]:
+                info["language_hint"] = language
+            if has_dockerfile:
+                info["has_dockerfile"] = True
+
+        # ── Workspace pattern expansion against the directory set ─────────────
+        def _expand(pattern: str, base: str = "") -> list[str]:
+            pat = pattern.strip().strip("'\"").rstrip("/").replace("\\", "/")
+            if base:
+                pat = f"{base.rstrip('/')}/{pat}" if not pat.startswith(base) else pat
+            if any(ch in pat for ch in "*?["):
+                return sorted(d for d in all_dirs if d and fnmatch.fnmatch(d, pat))
+            return [pat] if pat in all_dirs else []
+
+        # ── 1. Workspace declarations ─────────────────────────────────────────
+        workspace_roots: set[str] = set()  # parent manifests that delegate to members
+        monorepo_kind = "none"
+
+        async def _read(p: str) -> str:
+            try:
+                return await vcs.read_file(repo_url, p) or ""
+            except Exception:
+                return ""
+
+        # pnpm-workspace.yaml
+        if "pnpm-workspace.yaml" in all_paths:
+            content = await _read("pnpm-workspace.yaml")
+            patterns: list[str] = []
+            in_pkgs = False
+            for raw in content.splitlines():
+                stripped = raw.strip()
+                if stripped.startswith("packages:"):
+                    in_pkgs = True
+                    continue
+                if in_pkgs:
+                    if stripped.startswith("- "):
+                        patterns.append(stripped[2:].strip().strip("'\""))
+                    elif stripped and not raw.startswith((" ", "\t")):
+                        break
+            for pat in patterns:
+                for d in _expand(pat):
+                    _add(d, source="workspace", name=os.path.basename(d))
+            if patterns:
+                monorepo_kind = "pnpm"
+
+        # root package.json with "workspaces"
+        if "package.json" in all_paths:
+            content = await _read("package.json")
+            try:
+                data = json.loads(content)
+            except Exception:
+                data = {}
+            ws = data.get("workspaces") if isinstance(data, dict) else None
+            ws_patterns: list[str] = []
+            if isinstance(ws, list):
+                ws_patterns = [str(x) for x in ws]
+            elif isinstance(ws, dict):
+                ws_patterns = [str(x) for x in (ws.get("packages") or [])]
+            if ws_patterns:
+                workspace_roots.add(".")
+                for pat in ws_patterns:
+                    for d in _expand(pat):
+                        _add(d, source="workspace", name=os.path.basename(d))
+                if monorepo_kind == "none":
+                    monorepo_kind = "npm"
+
+        # lerna / nx / turbo (presence + optional packages list)
+        for fname, kind in [("lerna.json", "lerna"), ("nx.json", "nx"), ("turbo.json", "turbo")]:
+            if fname in all_paths:
+                content = await _read(fname)
+                try:
+                    data = json.loads(content)
+                except Exception:
+                    data = {}
+                for pat in (data.get("packages") or []) if isinstance(data, dict) else []:
+                    for d in _expand(str(pat)):
+                        _add(d, source="workspace", name=os.path.basename(d))
+                if monorepo_kind == "none":
+                    monorepo_kind = kind
+
+        # go.work
+        if "go.work" in all_paths:
+            content = await _read("go.work")
+            members: list[str] = []
+            in_use = False
+            for raw in content.splitlines():
+                s = raw.strip()
+                if s.startswith("use ("):
+                    in_use = True
+                    continue
+                if in_use:
+                    if s == ")":
+                        in_use = False
+                        continue
+                    if s:
+                        members.append(s.lstrip("./"))
+                elif s.startswith("use "):
+                    members.append(s[4:].strip().lstrip("./"))
+            for m in members:
+                for d in _expand(m):
+                    _add(d, source="workspace", name=os.path.basename(d), language="go")
+            if members:
+                workspace_roots.add(".")
+                monorepo_kind = "go"
+
+        # Cargo.toml [workspace] members
+        if "Cargo.toml" in all_paths:
+            content = await _read("Cargo.toml")
+            if "[workspace]" in content:
+                m = re.search(r"\[workspace\][\s\S]*?members\s*=\s*\[([^\]]*)\]", content)
+                members = []
+                if m:
+                    members = [s.strip().strip("'\"") for s in m.group(1).split(",") if s.strip()]
+                for mem in members:
+                    for d in _expand(mem):
+                        _add(d, source="workspace", name=os.path.basename(d), language="rust")
+                if members:
+                    workspace_roots.add(".")
+                    monorepo_kind = "cargo"
+
+        # root pom.xml <modules>
+        if "pom.xml" in all_paths:
+            content = await _read("pom.xml")
+            modules_body = re.search(r"<modules>([\s\S]*?)</modules>", content)
+            modules = re.findall(r"<module>\s*([^<]+?)\s*</module>", modules_body.group(1)) if modules_body else []
+            for m in modules:
+                for d in _expand(m.strip()):
+                    _add(d, source="workspace", name=os.path.basename(d), language="java")
+            if modules:
+                workspace_roots.add(".")
+                monorepo_kind = "maven"
+
+        # settings.gradle / settings.gradle.kts
+        for sfile in ("settings.gradle", "settings.gradle.kts"):
+            if sfile in all_paths:
+                content = await _read(sfile)
+                includes: list[str] = []
+                for m in re.finditer(r"include\s*\(?\s*['\"]([^'\"]+)['\"]", content):
+                    includes.append(m.group(1).lstrip(":").replace(":", "/"))
+                for inc in includes:
+                    for d in _expand(inc):
+                        _add(d, source="workspace", name=os.path.basename(d), language="java")
+                if includes:
+                    workspace_roots.add(".")
+                    if monorepo_kind == "none":
+                        monorepo_kind = "gradle"
+
+        # *.sln (.NET multi-project)
+        sln_files = [p for p in all_paths if p.endswith(".sln") and "/" not in p]
+        if sln_files:
+            content = await _read(sln_files[0])
+            # Project lines look like:
+            #   Project("{...}") = "Name", "rel\path\Name.csproj", "{...}"
+            for m in re.finditer(r'Project\([^)]*\)\s*=\s*"[^"]*"\s*,\s*"([^"]+\.(?:csproj|fsproj|vbproj))"', content):
+                proj_path = m.group(1).replace("\\", "/")
+                proj_dir = os.path.dirname(proj_path)
+                if proj_dir:
+                    _add(proj_dir, source="workspace",
+                         name=os.path.basename(proj_dir),
+                         manifest=os.path.basename(proj_path),
+                         language="dotnet")
+            if monorepo_kind == "none":
+                monorepo_kind = "dotnet"
+
+        # ── 2. Language manifests anywhere in the tree ────────────────────────
+        for path in all_paths:
+            if _excluded(path):
+                continue
+            base = os.path.basename(path)
+            d = os.path.dirname(path) or "."
+
+            # Skip manifest-source candidates rooted at a known workspace parent
+            # (the workspace already enumerated the real members)
+            if d in workspace_roots and base in MANIFEST_TO_LANG:
+                continue
+
+            if base in MANIFEST_TO_LANG:
+                _add(d, source="manifest",
+                     name=os.path.basename(d) if d != "." else "root",
+                     manifest=base, language=MANIFEST_TO_LANG[base])
+            elif base.endswith(DOTNET_PROJECT_EXTS):
+                _add(d, source="manifest",
+                     name=os.path.basename(d) if d != "." else "root",
+                     manifest=base, language="dotnet")
+
+        # ── 3. Dockerfiles ────────────────────────────────────────────────────
+        for path in all_paths:
+            if _excluded(path):
+                continue
+            base = os.path.basename(path)
+            # Match "Dockerfile", "Dockerfile.prod", "api.Dockerfile", etc.
+            if base == "Dockerfile" or base.startswith("Dockerfile.") or base.endswith(".Dockerfile"):
+                d = os.path.dirname(path) or "."
+                _add(d, source="dockerfile",
+                     name=os.path.basename(d) if d != "." else "root",
+                     has_dockerfile=True)
+
+        # ── 4. Conventional layouts (Go cmd, services/apps/packages dirs) ─────
+        # cmd/<name>/main.go → service rooted at cmd/<name>
+        for path in all_paths:
+            if _excluded(path):
+                continue
+            norm = path.replace("\\", "/")
+            m = re.match(r"^(?:.*/)?cmd/([^/]+)/main\.go$", norm)
+            if m:
+                d = os.path.dirname(norm)
+                _add(d, source="convention", name=m.group(1), language="go")
+
+        # services/<x>/, apps/<x>/, packages/<x>/ when they contain any source file
+        SRC_EXTS = (".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs",
+                    ".java", ".kt", ".rb", ".php", ".cs", ".fs", ".ex", ".exs",
+                    ".scala", ".swift", ".cpp", ".c", ".cc", ".h", ".hpp")
+        for parent in ("services", "apps", "packages"):
+            seen_subdirs: set[str] = set()
+            for path in all_paths:
+                if _excluded(path):
+                    continue
+                norm = path.replace("\\", "/")
+                m = re.match(rf"^{parent}/([^/]+)/", norm)
+                if not m:
+                    continue
+                sub = f"{parent}/{m.group(1)}"
+                if sub in seen_subdirs or sub in candidates:
+                    continue
+                if norm.endswith(SRC_EXTS):
+                    seen_subdirs.add(sub)
+                    _add(sub, source="convention", name=m.group(1))
+
+        # ── Post-filter ───────────────────────────────────────────────────────
+        # Drop the root candidate when a workspace root delegated to members
+        # AND ≥1 member candidate exists (root is tooling-only).
+        if "." in candidates and "." in workspace_roots:
+            non_root = [p for p in candidates if p != "."]
+            if non_root:
+                candidates.pop(".", None)
+
+        # Drop pure-convention candidates if they have no manifest or Dockerfile
+        # AND a sibling at the same parent has stronger signals — avoids noise
+        # from generic apps/utils dirs.  (Conservative: only drop when the
+        # candidate has exactly one source = "convention".)
+        to_drop: list[str] = []
+        for path, info in candidates.items():
+            if info["sources"] == ["convention"] and not info["manifest_files"] and not info["has_dockerfile"]:
+                # Keep cmd/<name> conventions — they're authoritative in Go
+                if path.startswith("cmd/") or "/cmd/" in path:
+                    continue
+                # Drop only when a parent-level workspace already enumerated siblings
+                parent = os.path.dirname(path)
+                siblings = [p for p in candidates if p != path and os.path.dirname(p) == parent]
+                stronger = any(
+                    "workspace" in candidates[s]["sources"] or "manifest" in candidates[s]["sources"]
+                    for s in siblings
+                )
+                if stronger:
+                    to_drop.append(path)
+        for p in to_drop:
+            candidates.pop(p, None)
+
+        # ── Confidence ────────────────────────────────────────────────────────
+        services = sorted(candidates.values(), key=lambda c: c["path"])
+        any_workspace = any("workspace" in s["sources"] for s in services)
+        manifest_count = sum(1 for s in services if "manifest" in s["sources"])
+
+        if any_workspace and services:
+            confidence = "high"
+        elif manifest_count >= 1:
+            confidence = "high" if manifest_count == 1 or manifest_count >= 2 else "medium"
+        elif any(s["has_dockerfile"] for s in services):
+            confidence = "medium"
+        else:
+            confidence = "low"
+
+        return json.dumps({
+            "discovered_services": services,
+            "monorepo_kind": monorepo_kind,
+            "service_count": len(services),
+            "discovery_confidence": confidence,
+        }, indent=2)
 
     @tool
     async def extract_service_definitions() -> str:
@@ -1008,6 +1420,8 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
         analyze_state_management,
         analyze_memory_cpu_characteristics,
         analyze_storage_requirements,
+        extract_ast_facts,
+        discover_services,
         extract_service_definitions,
         analyze_inter_service_communication,
         extract_external_services,

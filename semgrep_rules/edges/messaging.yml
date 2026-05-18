@@ -1,0 +1,114 @@
+# Asynchronous messaging — produces a SEPARATE `messaging_topology` graph,
+# NOT direct service edges.  Producer→topic and topic→consumer are recorded
+# as two halves; the host resolver matches topics by name to infer A→B
+# edges that the K8s synthesizer can then translate into:
+#   * NetworkPolicy allowing producer → broker
+#   * NetworkPolicy allowing broker → consumer
+#   * Kafka/RabbitMQ topic provisioning in Terraform
+#
+# Topic names are usually string literals; the host resolver records them
+# verbatim and lets the synthesizer decide on naming conventions.
+
+rules:
+  # ── Kafka (Python) ──────────────────────────────────────────────────────
+  - id: helex-edge-kafka-py-produce
+    languages: [python]
+    severity: INFO
+    message: Kafka producer call
+    metadata:
+      helex_protocol: kafka
+      helex_direction: publish
+    patterns:
+      - pattern-either:
+          - pattern: $P.send($TOPIC, ...)
+          - pattern: $P.produce($TOPIC, ...)
+          - pattern: $P.send_and_wait($TOPIC, ...)
+          - pattern: await $P.send($TOPIC, ...)
+          - pattern: await $P.send_and_wait($TOPIC, ...)
+
+  - id: helex-edge-kafka-py-subscribe
+    languages: [python]
+    severity: INFO
+    message: Kafka consumer subscription
+    metadata:
+      helex_protocol: kafka
+      helex_direction: subscribe
+    patterns:
+      - pattern-either:
+          - pattern: $C.subscribe([$TOPIC, ...])
+          - pattern: $C.subscribe($TOPICS)
+          - pattern: $C.assign([$TOPIC, ...])
+
+  # ── Kafka (Node) ────────────────────────────────────────────────────────
+  # NOTE: JS object literals contain `key: value` colons.  YAML scalars
+  # must be quoted to prevent the parser from treating those colons as
+  # nested mappings (got "mapping values are not allowed here" at build
+  # time before the quoting).
+  - id: helex-edge-kafka-js-produce
+    languages: [javascript, typescript]
+    severity: INFO
+    message: Kafka producer call
+    metadata:
+      helex_protocol: kafka
+      helex_direction: publish
+    patterns:
+      - pattern-either:
+          - pattern: "$P.send({topic: $TOPIC, ...})"
+          - pattern: "$P.sendBatch({topicMessages: [{topic: $TOPIC, ...}, ...]})"
+          - pattern: "await $P.send({topic: $TOPIC, ...})"
+
+  - id: helex-edge-kafka-js-subscribe
+    languages: [javascript, typescript]
+    severity: INFO
+    message: Kafka consumer subscription
+    metadata:
+      helex_protocol: kafka
+      helex_direction: subscribe
+    patterns:
+      - pattern-either:
+          - pattern: "$C.subscribe({topic: $TOPIC, ...})"
+          - pattern: "$C.subscribe({topics: [$TOPIC, ...]})"
+
+  # ── Kafka (Go segmentio) ────────────────────────────────────────────────
+  - id: helex-edge-kafka-go
+    languages: [go]
+    severity: INFO
+    message: Kafka writer/reader
+    metadata:
+      helex_protocol: kafka
+      helex_direction: any
+    patterns:
+      # Go struct literals also use `Field: Value` colons — must quote.
+      - pattern-either:
+          - pattern: "kafka.WriterConfig{Topic: $TOPIC, ...}"
+          - pattern: "kafka.ReaderConfig{Topic: $TOPIC, ...}"
+          - pattern: "kafka.WriterConfig{Topic: $TOPIC}"
+          - pattern: "kafka.ReaderConfig{Topic: $TOPIC}"
+
+  # ── Kafka (Java) ────────────────────────────────────────────────────────
+  - id: helex-edge-kafka-java
+    languages: [java]
+    severity: INFO
+    message: Kafka producer/consumer
+    metadata:
+      helex_protocol: kafka
+      helex_direction: any
+    patterns:
+      - pattern-either:
+          - pattern: new ProducerRecord($TOPIC, ...)
+          - pattern: $C.subscribe(Arrays.asList($TOPIC, ...))
+          - pattern: $C.subscribe(Collections.singletonList($TOPIC))
+
+  # ── RabbitMQ (Python aio-pika / pika) ───────────────────────────────────
+  - id: helex-edge-rabbitmq-py
+    languages: [python]
+    severity: INFO
+    message: RabbitMQ publish/consume
+    metadata:
+      helex_protocol: rabbitmq
+      helex_direction: any
+    patterns:
+      - pattern-either:
+          - pattern: $CHANNEL.basic_publish(exchange=$EX, routing_key=$RK, ...)
+          - pattern: $CHANNEL.queue_declare(queue=$Q, ...)
+          - pattern: $CHANNEL.basic_consume(queue=$Q, ...)

@@ -1,0 +1,57 @@
+# Route DEFINITION detection (Phase 6A) — NOT client calls.  Populates the
+# route table → drives real Ingress paths + readiness/liveness probes.
+#
+# Method verb is captured in $METHOD (constrained by metavariable-regex);
+# the route path is $PATH.  Host-side route_resolver strips quotes/regex
+# anchors and joins router/blueprint prefixes heuristically.
+
+rules:
+  # FastAPI / Starlette / Sanic / Quart: @app.get("/p"), @router.post(...)
+  - id: helex-route-py-decorator
+    languages: [python]
+    severity: INFO
+    message: HTTP route (decorator)
+    metadata: {helex_kind: route, helex_fw: fastapi-flask}
+    patterns:
+      - pattern-either:
+          - pattern: "@$APP.$METHOD($PATH, ...)"
+          - pattern: "@$APP.$METHOD($PATH)"
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: "^(get|post|put|delete|patch|head|options|route|api_route|websocket|add_api_route|websocket_route)$"
+
+  # Flask/FastAPI imperative registration: app.add_url_rule("/p", ...),
+  # router.add_api_route("/p", ...)
+  - id: helex-route-py-add-rule
+    languages: [python]
+    severity: INFO
+    message: HTTP route (add_url_rule/add_api_route)
+    metadata: {helex_kind: route, helex_fw: flask-fastapi}
+    patterns:
+      - pattern-either:
+          - pattern: $APP.add_url_rule($PATH, ...)
+          - pattern: $APP.add_api_route($PATH, ...)
+
+  # Django URLconf: path("p/", view), re_path(r"^p$", view), url(r"^p$", view)
+  - id: helex-route-py-django
+    languages: [python]
+    severity: INFO
+    message: HTTP route (django urlconf)
+    metadata: {helex_kind: route, helex_fw: django}
+    patterns:
+      - pattern-either:
+          - pattern: path($PATH, ...)
+          - pattern: re_path($PATH, ...)
+          - pattern: url($PATH, ...)
+
+  # FastAPI router prefix — captured so host can join "/api" + "/users".
+  - id: helex-route-py-router-prefix
+    languages: [python]
+    severity: INFO
+    message: Router prefix
+    metadata: {helex_kind: route_prefix, helex_fw: fastapi}
+    patterns:
+      - pattern-either:
+          - pattern: "APIRouter(prefix=$PATH, ...)"
+          - pattern: "Blueprint($NAME, $IMPORT, url_prefix=$PATH, ...)"
+          - pattern: "$APP.include_router($R, prefix=$PATH, ...)"
