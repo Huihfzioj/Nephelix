@@ -192,6 +192,56 @@ rules:
           - pattern: $C.subscribe(mutableListOf($TOPIC, ...))
           - pattern: $C.subscribe(setOf($TOPIC, ...))
 
+  # ── Annotation-driven messaging (Spring Kafka / Spring Cloud Stream /
+  #    Quarkus & MicroProfile Reactive Messaging) — Java + Kotlin ────────────
+  # otel-demo `fraud-detection` (Kotlin) consumes via Spring `@KafkaListener`,
+  # NOT the raw `consumer.subscribe(...)` API, so the kafka-clients rule
+  # never fired.  The topic is usually a `${...}` property placeholder we
+  # can't resolve — but the host resolver only needs the DIRECTION, so a
+  # bare `@KafkaListener(...)` match is enough.  `@Anno(...)` uses no
+  # `new` / `[]` / `{}` so it parses in BOTH the Java and Kotlin grammars
+  # (one combined rule, unlike the produce split above).
+  - id: helex-edge-kafka-annotation-consume
+    languages: [java, kotlin]
+    severity: INFO
+    message: Kafka/stream consumer (annotation)
+    metadata:
+      helex_protocol: kafka
+      helex_direction: subscribe
+    patterns:
+      - pattern-either:
+          - pattern: "@KafkaListener(...)"
+          - pattern: "@KafkaHandler(...)"
+          - pattern: "@StreamListener(...)"
+          - pattern: "@Incoming($TOPIC)"
+          - pattern: "@Incoming(...)"
+
+  - id: helex-edge-kafka-annotation-produce
+    languages: [java, kotlin]
+    severity: INFO
+    message: Kafka/stream producer (annotation)
+    metadata:
+      helex_protocol: kafka
+      helex_direction: publish
+    patterns:
+      - pattern-either:
+          - pattern: "@Outgoing($TOPIC)"
+          - pattern: "@Outgoing(...)"
+          - pattern: "@SendTo($TOPIC)"
+          - pattern: "@SendTo(...)"
+
+  - id: helex-edge-rabbitmq-annotation
+    languages: [java, kotlin]
+    severity: INFO
+    message: RabbitMQ consumer (annotation)
+    metadata:
+      helex_protocol: rabbitmq
+      helex_direction: subscribe
+    patterns:
+      - pattern-either:
+          - pattern: "@RabbitListener(...)"
+          - pattern: "@RabbitHandler(...)"
+
   # ── RabbitMQ (Python aio-pika / pika) ───────────────────────────────────
   - id: helex-edge-rabbitmq-py
     languages: [python]

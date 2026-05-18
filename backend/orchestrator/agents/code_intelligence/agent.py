@@ -182,29 +182,54 @@ class CodeIntelligenceAgent(BaseAgent):
             try:
                 _ansi = re.compile(r'\x1b(?:\[[0-9;?]*[A-Za-z]|[^\[])')
                 _cleaned = _ansi.sub("", _raw_stdout)
-                _m = re.search(r"\|\|GZ:(.*?)\|\|", _cleaned, re.DOTALL)
-                _is_gz = bool(_m)
-                if not _m:
-                    _m = re.search(r"\|\|(.*?)\|\|", _cleaned, re.DOTALL)
-                if _m:
-                    _b = re.sub(r"[^A-Za-z0-9+/]", "", _m.group(1))
-                    _b += "=" * ((4 - len(_b) % 4) % 4)
-                    _dec = base64.b64decode(_b)
-                    if _is_gz:
-                        import gzip as _gz
-                        _dec = _gz.decompress(_dec)
-                    _parsed = json.loads(_dec.decode("utf-8", errors="replace"))
-                    if isinstance(_parsed, dict) and _parsed.get("fatal_error"):
-                        logger.warning(
-                            "[code_intelligence] svc_parse crashed:\n%s",
-                            _parsed["fatal_error"][:1500],
-                        )
-                    elif isinstance(_parsed, dict):
-                        out["_sandbox_parsed"] = _parsed
-                        logger.info(
-                            "[code_intelligence] sandbox parse: %d services with metadata",
-                            len(_parsed),
-                        )
+                # A crashed svc_parse emits a PARTIAL main frame then the
+                # crash-recovery frame; a single non-greedy
+                # `||GZ:(.*?)||` grabs the truncated first one (its
+                # "terminator" is the next frame's `||GZ:` prefix) →
+                # "invalid distance too far back" on gunzip, and the real
+                # traceback in the recovery frame is never seen.  Decode
+                # EVERY `||GZ:` / `||` frame, keep the last valid JSON.
+                import gzip as _gz
+                _starts = [
+                    mm.start()
+                    for mm in re.finditer(r"\|\|(?:GZ:)?", _cleaned)
+                ]
+                _parsed = None
+                for _i, _s in enumerate(_starts):
+                    _seg = _cleaned[_s:(_starts[_i + 1]
+                                        if _i + 1 < len(_starts)
+                                        else len(_cleaned))]
+                    _gzf = _seg.startswith("||GZ:")
+                    _body = _seg[5:] if _gzf else _seg[2:]
+                    _body = re.sub(r"[^A-Za-z0-9+/]", "", _body)
+                    if not _body:
+                        continue
+                    _body += "=" * ((4 - len(_body) % 4) % 4)
+                    try:
+                        _d = base64.b64decode(_body)
+                        if _gzf:
+                            _d = _gz.decompress(_d)
+                        _c = json.loads(_d.decode("utf-8", errors="replace"))
+                        if isinstance(_c, dict):
+                            _parsed = _c  # last valid wins
+                    except Exception:
+                        continue
+                if isinstance(_parsed, dict) and _parsed.get("fatal_error"):
+                    logger.warning(
+                        "[code_intelligence] svc_parse crashed:\n%s",
+                        str(_parsed["fatal_error"])[:1500],
+                    )
+                elif isinstance(_parsed, dict):
+                    out["_sandbox_parsed"] = _parsed
+                    logger.info(
+                        "[code_intelligence] sandbox parse: %d services with metadata",
+                        len(_parsed),
+                    )
+                elif _starts:
+                    logger.warning(
+                        "[code_intelligence] sandbox parse: no decodable "
+                        "frame (stdout_len=%d)", len(_raw_stdout),
+                    )
             except Exception as exc:
                 logger.warning("[code_intelligence] sandbox parse failed: %s", exc)
 
