@@ -4,7 +4,7 @@ from backend.orchestrator.agents.code_intelligence.agent import CodeIntelligence
 from backend.orchestrator.agents.iac_generator.agent import IacGeneratorAgent
 from backend.orchestrator.agents.security_compliance.agent import SecurityAndComplianceAgent
 from backend.orchestrator.agents.source_security_scan.agent import SourceSecurityScanAgent
-from backend.orchestrator.agents.qa_testing.agent import QATestingAgent
+from backend.orchestrator.agents.artifact_generator.agent import ArtifactGeneratorAgent
 from backend.orchestrator.agents.cloud_selector.agent import CloudSelectorAgent
 from backend.orchestrator.agents.observability.agent import ObservabilityAgent
 from backend.orchestrator.agents.finops.agent import FinOpsAgent
@@ -12,7 +12,6 @@ from backend.orchestrator.agents.migration.agent import MigrationAgent
 from backend.shared.schemas.pipeline_state import PipelineState
 from backend.shared.schemas.pipeline_state import AgentLog
 from backend.orchestrator.pipeline.conditions import (
-    should_continue_after_qa,
     should_continue_after_source_security,
     should_continue_after_cloud_selector,
     should_continue_after_iac_generator,
@@ -23,7 +22,7 @@ code_intelligence = CodeIntelligenceAgent()
 iac_generator = IacGeneratorAgent()
 security_compliance = SecurityAndComplianceAgent()
 source_security_scan = SourceSecurityScanAgent()
-qa_testing          = QATestingAgent()
+artifact_generator  = ArtifactGeneratorAgent()
 cloud_selector      = CloudSelectorAgent()
 observability       = ObservabilityAgent()
 finops              = FinOpsAgent()
@@ -82,9 +81,9 @@ def build_pipeline() -> StateGraph:
     # ── Nodes ─────────────────────────────────────────────────────────────────
     graph.add_node("setup_sandbox",        setup_sandbox)
     graph.add_node("code_intelligence",    code_intelligence.run)
-    graph.add_node("qa_testing",           qa_testing.run)
     graph.add_node("source_security_scan", source_security_scan.run)
     graph.add_node("cleanup_sandbox",      cleanup_sandbox)
+    graph.add_node("artifact_generator",   artifact_generator.run)
     graph.add_node("iac_generator",        iac_generator.run)
     graph.add_node("iac_security_scan",    security_compliance.run)
     graph.add_node("cloud_selector",       cloud_selector.run)
@@ -99,19 +98,8 @@ def build_pipeline() -> StateGraph:
     graph.add_edge("setup_sandbox", "code_intelligence")
     graph.add_edge("code_intelligence", "cleanup_sandbox")
 
-    # Branch 2: QA testing + Source security scan (can run in parallel)
-    graph.add_edge("setup_sandbox", "qa_testing")
+    # Branch 2: Source security scan (parallel with code analysis)
     graph.add_edge("setup_sandbox", "source_security_scan")
-
-    # ── QA testing → convergence at cleanup_sandbox ───────────────────────────
-    graph.add_conditional_edges(
-        "qa_testing",
-        should_continue_after_qa,
-        {
-            "continue": "cleanup_sandbox",
-            "blocked":  END,
-        }
-    )
 
     # ── Source security scan → convergence at cleanup_sandbox ─────────────────
     graph.add_conditional_edges(
@@ -123,12 +111,18 @@ def build_pipeline() -> StateGraph:
     # ── Cleanup sandbox → cloud selector ──────────────────────────────────────
     graph.add_edge("cleanup_sandbox", "cloud_selector")
 
-    # ── Cloud selector → optional: skip if preferred cloud is set ──────────────
+    # ── Cloud selector → artifact generation (Dockerfile + K8s) ───────────────
+    # (skip = preferred cloud already set; both paths still need artifacts.
+    #  Edge/SaaS + review-env-var LLM enrichment runs INSIDE
+    #  code_intelligence, not as a graph node.)
     graph.add_conditional_edges(
         "cloud_selector",
         should_continue_after_cloud_selector,
-        {"continue": "iac_generator", "skip": "iac_generator"},
+        {"continue": "artifact_generator", "skip": "artifact_generator"},
     )
+
+    # ── Artifact generator → IaC (Terraform) generator ────────────────────────
+    graph.add_edge("artifact_generator", "iac_generator")
 
     # ── iac_generator → exhausted or iac security ────────────────────────────
     graph.add_conditional_edges(
