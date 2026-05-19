@@ -182,6 +182,40 @@ class UnresolvedEdge(BaseModel):
     closest_match:      Optional[str] = None  # best non-confident fuzzy candidate
 
 
+class InferredExternalSaaS(BaseModel):
+    """LLM annotation of an EXISTING UnresolvedEdge — strictly inferred,
+    NOT a deterministic fact.  Kept in a separate field so the
+    100%-precision report is never polluted; the synthesizer treats
+    these as advisory (a managed SaaS dependency needs no provisioned
+    infra).  `raw_value` anchors the annotation to the UnresolvedEdge
+    it explains — the Layer-3 check rejects any entry whose anchor
+    isn't an actual unresolved edge.
+    """
+    raw_value:    str                       # anchor: must match a real UnresolvedEdge
+    from_service: Optional[str] = None
+    provider:     str = "unknown"           # e.g. stripe, openai, twilio, sendgrid
+    category:     str = "unknown"           # payment|ai|email|sms|observability|storage|auth|cdn|other|unknown
+    managed:      bool = True               # SaaS => managed, nothing to provision
+    confidence:   str = "low"               # low|medium|high (advisory only)
+    source:       str = "llm-inferred"
+
+
+class ReviewEnvVarSuggestion(BaseModel):
+    """LLM SUGGESTION for an ambiguous `review` env var's bucket.
+
+    The deterministic `review_env_vars` list (fail-safe → Secret) is
+    NEVER changed by this — it stays the authority for synthesis.  This
+    is purely an advisory hint the frontend shows so the USER can
+    confirm/override secret-vs-config before deployment.  `name` must
+    echo a var that is actually in `review_env_vars` (Layer-3 anchor).
+    """
+    name:             str
+    suggested_bucket: str = "secret"          # "secret" | "config" (fail-safe: secret)
+    reason:           str = ""
+    confidence:       str = "low"             # low|medium|high (advisory only)
+    source:           str = "llm-inferred"
+
+
 class ServiceInfo(BaseModel):
     """Represents one deployable unit inside the repo.
     If the app is monolith, then the whole app is considered one service."""
@@ -319,6 +353,12 @@ class ArchitectureReport(BaseModel):
     # topics, network policies, and to surface ambiguities to the operator.
     messaging_topology: list[MessagingTopic] = Field(default_factory=list)
     unresolved_edges:   list[UnresolvedEdge]         = Field(default_factory=list)
+    # LLM-inferred annotations of Layer-1 residuals.  Populated ONLY by
+    # code_intelligence's llm_enrichment step, never by deterministic
+    # extraction — segregated + provenance-tagged so Layer 1 stays pure
+    # and the frontend can surface them for USER validation.
+    inferred_saas:      list[InferredExternalSaaS]   = Field(default_factory=list)
+    review_env_var_suggestions: list[ReviewEnvVarSuggestion] = Field(default_factory=list)
     # Phase 6A — actual HTTP routes each service defines (not topology
     # guesses).  Source of truth for Ingress paths + probe endpoints.
     route_table: list[RouteInfo] = Field(default_factory=list)

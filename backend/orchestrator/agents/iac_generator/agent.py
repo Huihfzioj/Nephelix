@@ -423,8 +423,14 @@ class IacGeneratorAgent(BaseAgent):
                 f"[iac_generator] validation passed on attempt {attempt} "
                 f"(layer reached: {validation.layer})"
             )
+            # Preserve Dockerfile/K8s/Helm the artifact_generator already
+            # produced — this node only owns terraform_script.
+            _prev = state.iac_output or IaCOutput()
             return {
                 "iac_output": IaCOutput(
+                    dockerfile        = _prev.dockerfile,
+                    k8s_manifests     = _prev.k8s_manifests,
+                    helm_chart        = _prev.helm_chart,
                     terraform_script  = terraform_script,
                     validation_passed = True,
                 ),

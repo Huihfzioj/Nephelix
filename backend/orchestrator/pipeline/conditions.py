@@ -1,10 +1,5 @@
 from backend.shared.schemas.pipeline_state import PipelineState
 
-def should_continue_after_qa(state: PipelineState) -> str:
-    if state.test_report is None or not state.test_report.all_tests_passed:
-        return "blocked"
-    return "continue"
-
 
 def should_continue_after_source_security(state: PipelineState) -> str:
     report = state.source_security_report

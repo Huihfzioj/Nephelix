@@ -1246,6 +1246,22 @@ class CodeIntelligenceAgent(BaseAgent):
         if kubernetes_manifests:
             updates["kubernetes_manifests"] = kubernetes_manifests
         report = report.model_copy(update=updates)
+
+        # ── LLM enrichment of Layer-1 residuals (best-effort) ────────────────
+        # Annotates the SEPARATE tagged fields only (inferred_saas,
+        # review_env_var_suggestions); the deterministic buckets are
+        # untouched.  No LLM key / any error → no-op.  Surfaced to the
+        # user in the frontend for validation.
+        try:
+            from backend.orchestrator.agents.code_intelligence.llm_enrichment import (
+                enrich_report,
+            )
+            await enrich_report(report)
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] llm enrichment skipped: %r", _exc,
+            )
+
         self._save_normalized_output(report, repo_url)
         return {"architecture_report": report}
 
