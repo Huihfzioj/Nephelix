@@ -655,6 +655,83 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
                         _add(d, source="workspace", name=os.path.basename(d))
                 if monorepo_kind == "none":
                     monorepo_kind = "npm"
+            else:
+                # No formal `workspaces`.  Two very different shapes share
+                # this: (a) orchestration glue (root is tooling-only, real
+                # apps live in children) → drop root, keep children; vs
+                # (b) classic MERN — the root package.json IS the backend
+                # (Express deps + server scripts at root, `frontend/` is a
+                # CRA with its own package.json, `backend/` source has NO
+                # own manifest).  Dropping (b)'s root deletes the backend
+                # and the repo collapses to a 1-service "monolith".
+                #
+                # Discriminator: does the ROOT package.json itself describe
+                # a RUNNABLE SERVER?  If yes it's a deployable backend —
+                # keep it (named from package.json `name`, else `backend`
+                # when a frontend sibling exists, never the bare "root").
+                # Only the no-server-identity case is treated as glue.
+                _scripts = (data.get("scripts") or {}) if isinstance(data, dict) else {}
+                _scripts_txt = " ".join(str(v) for v in _scripts.values())
+                _child_pkgs = {
+                    p.split("/", 1)[0] for p in all_paths
+                    if p.count("/") == 1 and p.endswith("/package.json")
+                }
+                _delegates = bool(re.search(
+                    r"--prefix\s|\bconcurrently\b|npm-run-all"
+                    r"|\bcd\s+[\w./-]+\s*&&|\bpnpm\s+-r\b|\blerna\s+run\b"
+                    r"|--workspace[=\s]",
+                    _scripts_txt, re.I,
+                ))
+                _alldeps: dict = {}
+                for _dk in ("dependencies", "devDependencies", "peerDependencies"):
+                    _dv = data.get(_dk) if isinstance(data, dict) else None
+                    if isinstance(_dv, dict):
+                        _alldeps.update(_dv)
+                _SERVER_DEPS = (
+                    "express", "fastify", "koa", "hapi", "@hapi/hapi",
+                    "@nestjs/core", "restify", "sails", "@adonisjs/core",
+                    "polka", "connect", "@apollo/server", "apollo-server",
+                    "@feathersjs/feathers", "hono", "micro", "http-server",
+                )
+                _root_is_server = (
+                    any(any(d == s or d.startswith(s + "/") for s in _SERVER_DEPS)
+                        for d in _alldeps)
+                    or bool(str((data.get("main") or "")).strip()
+                            if isinstance(data, dict) else "")
+                    or any(
+                        re.search(r"\b(node|nodemon|ts-node|pm2|bun|deno)\b",
+                                  str(_scripts.get(_k, "")), re.I)
+                        and not re.search(
+                            r"--prefix|\bconcurrently\b|npm-run-all|\bcd\s",
+                            str(_scripts.get(_k, "")), re.I)
+                        for _k in ("start", "serve", "server", "prod",
+                                   "main", "start:prod", "dev:server")
+                    )
+                )
+
+                if _root_is_server:
+                    # Root IS the backend → keep it; give it a real name.
+                    _pkg_name = ""
+                    if isinstance(data, dict):
+                        _pkg_name = re.sub(
+                            r"[^a-zA-Z0-9-]+", "-",
+                            str(data.get("name") or ""),
+                        ).strip("-").lower()
+                    _has_fe_sibling = bool(_child_pkgs) or any(
+                        d in ("frontend", "client", "web", "ui", "app")
+                        for d in all_dirs
+                    )
+                    _root_name = _pkg_name or (
+                        "backend" if _has_fe_sibling else "root"
+                    )
+                    _add(".", source="manifest", name=_root_name,
+                         manifest="package.json", language="node")
+                elif len(_child_pkgs) >= 2 or (_child_pkgs and _delegates):
+                    # Pure orchestration glue (no own server) → drop root,
+                    # keep the real child services.
+                    workspace_roots.add(".")
+                    if monorepo_kind == "none":
+                        monorepo_kind = "npm-informal"
 
         # lerna / nx / turbo (presence + optional packages list)
         for fname, kind in [("lerna.json", "lerna"), ("nx.json", "nx"), ("turbo.json", "turbo")]:

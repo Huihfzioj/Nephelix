@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import shutil
 import subprocess
 import tempfile
@@ -93,29 +94,161 @@ def _yaml(doc: dict) -> str:
 
 
 # ── Dockerfile ────────────────────────────────────────────────────────────
+# Pure client-side SPA frameworks (NOT SSR meta-frameworks, which are
+# Node servers) → built to static assets, served by nginx.
+_PURE_SPA = ("react", "vue", "angular", "svelte", "preact", "solid",
+             "gatsby", "vite", "create-react-app")
+_SSR_SERVER = ("next", "nuxt", "sveltekit", "remix", "astro", "express",
+               "koa", "fastify", "hapi", "nest", "adonis")
+# SPA framework → conventional build-output directory.
+_SPA_BUILD_DIR = (
+    ("gatsby", "public"), ("angular", "dist"), ("create-react-app", "build"),
+    ("react", "build"), ("vue", "dist"), ("svelte", "dist"),
+    ("preact", "dist"), ("solid", "dist"), ("vite", "dist"),
+)
+# A built SPA is served by nginx-unprivileged → uid 101, port 8080.
+_SPA_SERVE_PORT = 8080
+
+# Self-hostable external datastore → (container image, default port).
+# Only subtypes here get a StatefulSet in self-host mode; an unknown
+# subtype can't be imaged safely so it's left to the Terraform side.
+_DATASTORE_IMG: dict[str, tuple[str, int]] = {
+    "postgres": ("postgres:16", 5432), "postgresql": ("postgres:16", 5432),
+    "mysql": ("mysql:8", 3306), "mariadb": ("mariadb:11", 3306),
+    "mongodb": ("mongo:7", 27017), "mongo": ("mongo:7", 27017),
+    "redis": ("redis:7-alpine", 6379),
+    "valkey": ("valkey/valkey:8-alpine", 6379),
+    "elasticsearch": ("elasticsearch:8.13.0", 9200),
+    "rabbitmq": ("rabbitmq:3-management", 5672),
+    "clickhouse": ("clickhouse/clickhouse-server:24", 8123),
+    "cassandra": ("cassandra:5", 9042),
+}
+_DATASTORE_TYPES = {"database", "cache", "queue", "search"}
+
+
+def _is_pure_spa(fw: str) -> bool:
+    fw = (fw or "").lower()
+    return any(t in fw for t in _PURE_SPA) and not any(t in fw for t in _SSR_SERVER)
+
+
+def _is_spa_service(svc: Any) -> bool:
+    return _is_pure_spa(getattr(svc, "framework", "") or "")
+
+
+def _deployed_port(svc: Any, report: Any) -> int:
+    """The port the CONTAINER actually serves on once our Dockerfile
+    builds it — a built SPA is nginx-unprivileged on 8080, NOT the
+    framework's dev port (React 3000, Vite 5173)."""
+    if _is_spa_service(svc):
+        return _SPA_SERVE_PORT
+    ports = list(getattr(svc, "exposed_ports", None)
+                 or (report.exposed_ports[:1] if report.exposed_ports else []))
+    return int(ports[0]) if ports else 0
+
+
+def _primary_service(report: Any):
+    """The service this single Dockerfile targets.  A backend/server is
+    the real container workload (a SPA is usually static-hosted), so it
+    wins; else the SPA; else the first service."""
+    svcs = list(report.services or [])
+    server = next(
+        (s for s in svcs
+         if any(t in (s.framework or "").lower() for t in _SSR_SERVER)
+         or ((s.language or "").lower() not in ("javascript", "typescript", "")
+             and s.exposed_ports)),
+        None,
+    )
+    if server:
+        return server, "server"
+    spa = next((s for s in svcs if _is_pure_spa(s.framework or "")), None)
+    if spa:
+        return spa, "spa"
+    return (svcs[0] if svcs else None), "generic"
+
+
 def _synth_dockerfile(report: Any) -> str:
-    base = (report.base_image or "").strip()
-    if not base:
-        base = _LANG_BASE.get((report.primary_language or "").lower(),
-                              "debian:stable-slim")
-    cmd = (report.start_command or report.entry_point or "").strip()
-    lines = [
-        f"# Synthesized from architecture analysis "
-        f"(primary language: {report.primary_language or 'unknown'})",
-        f"FROM {base}",
-        "WORKDIR /app",
-        "COPY . .",
-    ]
-    if (report.build_command or "").strip():
-        lines.append(f"RUN {report.build_command.strip()}")
-    for p in (report.exposed_ports or []):
+    svc, kind = _primary_service(report)
+    fw = (getattr(svc, "framework", "") or report.primary_language or "")
+    lang = (getattr(svc, "language", "") or report.primary_language or "").lower()
+    ports = (getattr(svc, "exposed_ports", None) or report.exposed_ports or [])
+    build_cmd = (getattr(svc, "build_command", "")
+                 or report.build_command or "").strip()
+    start_cmd = (getattr(svc, "start_command", "")
+                 or report.start_command or report.entry_point or "").strip()
+    hdr = (f"# Synthesized for service "
+           f"{getattr(svc, 'name', '?')!r} ({fw or lang or 'unknown'}, "
+           f"kind={kind}).  Per-service Dockerfiles are the correct model;"
+           f" this targets the primary deployable unit.")
+
+    # ── Pure SPA → multi-stage: Node build → static nginx ─────────────
+    # nginx-UNPRIVILEGED runs as uid 101 and listens on 8080, so the
+    # image satisfies the Deployment's `runAsNonRoot: true` with no
+    # extra USER/securityContext fiddling.
+    if kind == "spa":
+        bdir = next((d for k, d in _SPA_BUILD_DIR if k in fw.lower()), "dist")
+        return "\n".join([
+            hdr,
+            "FROM node:20-slim AS build",
+            "WORKDIR /app",
+            "COPY package*.json ./",
+            "RUN npm ci",
+            "COPY . .",
+            f"RUN {build_cmd or 'npm run build'}",
+            "",
+            "FROM nginxinc/nginx-unprivileged:1.27-alpine",
+            f"COPY --from=build /app/{bdir} /usr/share/nginx/html",
+            f"EXPOSE {_SPA_SERVE_PORT}",
+            'CMD ["nginx", "-g", "daemon off;"]',
+        ]) + "\n"
+
+    # ── Node backend → install deps then run the server ───────────────
+    if kind == "server" and lang in ("javascript", "typescript"):
+        lines = [
+            hdr, "FROM node:20-slim", "WORKDIR /app",
+            "COPY package*.json ./", "RUN npm ci --omit=dev", "COPY . .",
+        ]
+        # Only run a build step if it's a REAL backend build (tsc, nest,
+        # babel, esbuild…).  A frontend bundler picked up from a MERN
+        # root package.json (react-scripts/vite/ng/webpack) is wrong
+        # here — it's not a backend dep and would fail.
+        if build_cmd and not re.search(
+            r"react-scripts|\bvite\b|\bng\b|webpack|parcel|gatsby|"
+            r"craco|vue-cli-service",
+            build_cmd, re.I,
+        ):
+            lines.append(f"RUN {build_cmd}")
+        for p in ports:
+            lines.append(f"EXPOSE {p}")
+        # Non-root: the official node image ships a `node` user (uid
+        # 1000) — required to satisfy `runAsNonRoot: true`.
+        lines.append("USER node")
+        if start_cmd:
+            parts = start_cmd.split()
+            if len(parts) <= 6 and all("&&" not in x and "|" not in x for x in parts):
+                lines.append("CMD " + str(parts).replace("'", '"'))
+            else:
+                lines.append(f'CMD ["sh", "-c", "{start_cmd}"]')
+        else:
+            lines.append('CMD ["node", "."]')
+        return "\n".join(lines) + "\n"
+
+    # ── Generic (other languages) — base from language, build, run ────
+    base = (report.base_image or "").strip() or _LANG_BASE.get(
+        lang, "debian:stable-slim")
+    lines = [hdr, f"FROM {base}", "WORKDIR /app", "COPY . ."]
+    if build_cmd:
+        lines.append(f"RUN {build_cmd}")
+    for p in ports:
         lines.append(f"EXPOSE {p}")
-    if cmd:
-        parts = cmd.split()
-        if len(parts) <= 6 and all(("&&" not in p and "|" not in p) for p in parts):
+    # Non-root by uid so the image satisfies `runAsNonRoot: true`
+    # (the uid need not exist in /etc/passwd for the K8s check).
+    lines.append("USER 1000")
+    if start_cmd:
+        parts = start_cmd.split()
+        if len(parts) <= 6 and all("&&" not in x and "|" not in x for x in parts):
             lines.append("CMD " + str(parts).replace("'", '"'))
         else:
-            lines.append(f'CMD ["sh", "-c", "{cmd}"]')
+            lines.append(f'CMD ["sh", "-c", "{start_cmd}"]')
     return "\n".join(lines) + "\n"
 
 
@@ -205,7 +338,9 @@ def _env_from(report: Any) -> list[dict]:
 
 def _deployment(svc: Any, report: Any, prof: Any) -> dict:
     name = _k8s_name(svc.name)
-    ports = list(svc.exposed_ports or report.exposed_ports[:1] or [])
+    # The port the built container ACTUALLY serves on (SPA → nginx 8080).
+    dport = _deployed_port(svc, report)
+    ports = [dport] if dport else []
     registry = (report.container_registry or "").rstrip("/")
     image = f"{registry}/{name}:latest" if registry else f"{name}:latest"
     replicas = getattr(prof, "recommended_replicas", None) or report.min_replicas or 1
@@ -220,14 +355,35 @@ def _deployment(svc: Any, report: Any, prof: Any) -> dict:
     }
     if ports:
         container["ports"] = [{"containerPort": int(p)} for p in ports]
-    ef = _env_from(report)
-    if ef:
-        container["envFrom"] = ef
-    hp = report.health_port or (ports[0] if ports else 0)
-    hpath = report.health_endpoint or report.healthcheck_path or ""
-    if hpath and hp:
-        probe = {"httpGet": {"path": hpath, "port": int(hp)},
-                 "initialDelaySeconds": 10, "periodSeconds": 15}
+    # A pure client SPA is static files served by nginx — it has NO
+    # runtime env, and CRA/Vite bake public vars at build time.  Giving
+    # it the app ConfigMap/Secret would leak backend secrets
+    # (JWT_SECRET, MONGO_URI) into the frontend.  Only the backend gets
+    # envFrom.
+    if not _is_spa_service(svc):
+        ef = _env_from(report)
+        if ef:
+            container["envFrom"] = ef
+    # Probe: an HTTP GET against a path that isn't a REAL detected
+    # route 404s and crash-loops the pod.  Only use httpGet when the
+    # health path is an actual route of THIS service; otherwise a TCP
+    # probe.  The probe port is THIS service's own port — never the
+    # global health_port (which belongs to whichever service owns the
+    # health endpoint, and would target a port this container ignores).
+    hp = dport
+    hpath = (report.health_endpoint or report.healthcheck_path or "").strip()
+    _real_health = any(
+        _k8s_name(getattr(r, "service_name", "")) == name
+        and (getattr(r, "path", "") == hpath or getattr(r, "is_health", False))
+        for r in (report.route_table or [])
+    )
+    if hp:
+        if hpath and _real_health:
+            probe = {"httpGet": {"path": hpath, "port": int(hp)},
+                     "initialDelaySeconds": 10, "periodSeconds": 15}
+        else:
+            probe = {"tcpSocket": {"port": int(hp)},
+                     "initialDelaySeconds": 10, "periodSeconds": 15}
         container["livenessProbe"] = probe
         container["readinessProbe"] = dict(probe)
     vols, mounts = [], []
@@ -255,29 +411,48 @@ def _deployment(svc: Any, report: Any, prof: Any) -> dict:
 
 def _service(svc: Any, report: Any) -> dict | None:
     name = _k8s_name(svc.name)
-    ports = list(svc.exposed_ports or report.exposed_ports[:1] or [])
-    if not ports:
+    dport = _deployed_port(svc, report)
+    if not dport:
         return None
     return {
         "apiVersion": "v1", "kind": "Service",
         "metadata": {"name": name, "labels": {"app": name}},
         "spec": {"selector": {"app": name},
-                 "ports": [{"name": f"port-{p}", "port": int(p),
-                            "targetPort": int(p)} for p in ports],
+                 "ports": [{"name": f"port-{dport}", "port": int(dport),
+                            "targetPort": int(dport)}],
                  "type": "ClusterIP"},
     }
 
 
+def _split_review(report: Any) -> tuple[list[str], list[str]]:
+    """Split `review` env vars into (config, secret) using the LLM's
+    advisory `review_env_var_suggestions`; anything not confidently
+    suggested `config` stays in the Secret (the deterministic
+    fail-safe)."""
+    sug = {
+        s.name: (s.suggested_bucket or "secret").lower()
+        for s in (getattr(report, "review_env_var_suggestions", None) or [])
+    }
+    cfg, sec = [], []
+    for v in (report.review_env_vars or []):
+        (cfg if sug.get(v) == "config" else sec).append(v)
+    return cfg, sec
+
+
 def _configmap(report: Any) -> dict | None:
-    keys = sorted(set(report.config_env_vars or []))
+    rcfg, _ = _split_review(report)
+    keys = sorted(set(report.config_env_vars or []) | set(rcfg))
     if not keys:
         return None
+    # Empty = operator fills in; NODE_ENV gets a sane default.
+    data = {k: ("production" if k.upper() == "NODE_ENV" else "") for k in keys}
     return {"apiVersion": "v1", "kind": "ConfigMap",
-            "metadata": {"name": "app-config"}, "data": {k: "" for k in keys}}
+            "metadata": {"name": "app-config"}, "data": data}
 
 
 def _secret(report: Any) -> dict | None:
-    keys = sorted(set(report.secret_env_vars or []) | set(report.review_env_vars or []))
+    _, rsec = _split_review(report)
+    keys = sorted(set(report.secret_env_vars or []) | set(rsec))
     if not keys:
         return None
     return {"apiVersion": "v1", "kind": "Secret",
@@ -289,23 +464,45 @@ def _ingress(report: Any) -> dict | None:
     routes = report.ingress_routes or []
     if not routes:
         return None
-    rules = []
+    by_name = {_k8s_name(s.name): s for s in (report.services or [])}
+    paths: list[dict] = []
+    seen: set[tuple] = set()
     for r in routes:
-        rules.append({"http": {"paths": [{
-            "path": r.path or "/", "pathType": "Prefix",
-            "backend": {"service": {"name": _k8s_name(r.service_name),
-                                    "port": {"number": int(r.service_port)}}}}]}})
+        sn = _k8s_name(r.service_name)
+        svc = by_name.get(sn)
+        # Backend port = the service's real deployed port (a built SPA
+        # is nginx:8080, not the dev 3000) — keeps Ingress consistent
+        # with the Service it routes to.
+        port = _deployed_port(svc, report) if svc else int(r.service_port or 0)
+        p = r.path or "/"
+        if (p, sn) in seen or not port:
+            continue
+        seen.add((p, sn))
+        paths.append({
+            "path": p, "pathType": "Prefix",
+            "backend": {"service": {"name": sn,
+                                    "port": {"number": int(port)}}}})
+    if not paths:
+        return None
+    # Most-specific path first; "/" catch-all last.
+    paths.sort(key=lambda x: (x["path"] == "/", -len(x["path"])))
     ing: dict[str, Any] = {
         "apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
-        "metadata": {"name": "app-ingress"}, "spec": {"rules": rules}}
+        "metadata": {"name": "app-ingress"},
+        "spec": {"rules": [{"http": {"paths": paths}}]}}
     if report.api_gateway_type:
         ing["spec"]["ingressClassName"] = report.api_gateway_type
     return ing
 
 
-def _pvcs(report: Any) -> list[dict]:
+def _pvcs(report: Any, exclude_services: set[str]) -> list[dict]:
+    """PVCs for code-derived storage only.  External-datastore PVCs are
+    excluded — in self-host mode they become the StatefulSet's
+    volumeClaimTemplate; in managed mode they're dropped entirely."""
     out = []
     for s in (report.storage_specs or []):
+        if (s.service_name or "").lower() in exclude_services:
+            continue
         sname = _k8s_name(s.service_name)
         vname = _k8s_name(f"{sname}-{s.mount_path.strip('/').replace('/', '-') or 'data'}")
         pvc: dict[str, Any] = {
@@ -319,7 +516,60 @@ def _pvcs(report: Any) -> list[dict]:
     return out
 
 
-def _synth_k8s(report: Any) -> dict[str, str]:
+def _datastore_workloads(report: Any) -> dict[str, str]:
+    """Self-host mode: a StatefulSet + Service for each external
+    datastore whose engine we can image (mongo/postgres/redis/…).  The
+    PVC is the StatefulSet's volumeClaimTemplate (stable per-pod
+    storage).  Unknown engines are left to the Terraform side."""
+    storage_by = {(s.service_name or "").lower(): s
+                  for s in (report.storage_specs or [])}
+    out: dict[str, str] = {}
+    for ext in (report.external_services or []):
+        etype = str(getattr(ext.type, "value", ext.type) or "").lower()
+        if etype not in _DATASTORE_TYPES:
+            continue
+        eng = (getattr(ext, "subtype", "") or ext.name or "").lower()
+        img_port = _DATASTORE_IMG.get(eng)
+        if not img_port:
+            continue                       # can't image it safely → skip
+        image, port = img_port
+        name = _k8s_name(ext.name)
+        spec = storage_by.get((ext.name or "").lower())
+        mount = (spec.mount_path if spec else "/data")
+        size = (spec.size if spec else "10Gi")
+        sclass = (spec.storage_class if spec else "")
+        vct_spec: dict[str, Any] = {
+            "accessModes": [(spec.access_mode if spec else "ReadWriteOnce")],
+            "resources": {"requests": {"storage": size}}}
+        if sclass:
+            vct_spec["storageClassName"] = sclass
+        sts = {
+            "apiVersion": "apps/v1", "kind": "StatefulSet",
+            "metadata": {"name": name, "labels": {"app": name}},
+            "spec": {
+                "serviceName": name, "replicas": 1,
+                "selector": {"matchLabels": {"app": name}},
+                "template": {
+                    "metadata": {"labels": {"app": name}},
+                    "spec": {"containers": [{
+                        "name": name, "image": image,
+                        "ports": [{"containerPort": port}],
+                        "volumeMounts": [{"name": "data", "mountPath": mount}],
+                    }]}},
+                "volumeClaimTemplates": [{
+                    "metadata": {"name": "data"}, "spec": vct_spec}],
+            }}
+        svc = {
+            "apiVersion": "v1", "kind": "Service",
+            "metadata": {"name": name, "labels": {"app": name}},
+            "spec": {"selector": {"app": name},
+                     "ports": [{"port": port, "targetPort": port}],
+                     "clusterIP": "None"}}   # headless — StatefulSet
+        out[f"{name}.yaml"] = "---\n".join(_yaml(d) for d in (sts, svc))
+    return out
+
+
+def _synth_k8s(report: Any, use_managed: bool = False) -> dict[str, str]:
     manifests: dict[str, str] = {}
     profs = _profile_map(report)
     for svc in (report.services or []):
@@ -334,7 +584,20 @@ def _synth_k8s(report: Any) -> dict[str, str]:
                     ("ingress.yaml", _ingress(report))):
         if doc:
             manifests[fn] = _yaml(doc)
-    pvcs = _pvcs(report)
+
+    # External datastores (MongoDB, Postgres, Redis, …): self-host them
+    # as StatefulSets, OR (managed mode) emit nothing — the Terraform
+    # side provisions a managed equivalent.  Either way their PVC never
+    # becomes orphan YAML.
+    _ext_ds = {
+        (e.name or "").lower()
+        for e in (report.external_services or [])
+        if str(getattr(e.type, "value", e.type) or "").lower() in _DATASTORE_TYPES
+    }
+    if not use_managed:
+        manifests.update(_datastore_workloads(report))
+
+    pvcs = _pvcs(report, exclude_services=_ext_ds)   # code-derived only
     if pvcs:
         manifests["pvc.yaml"] = "---\n".join(_yaml(p) for p in pvcs)
     return manifests
@@ -429,13 +692,18 @@ class ArtifactGeneratorAgent(BaseAgent):
 
     async def _execute(self, state: PipelineState) -> dict[str, Any]:
         report = state.architecture_report
+        # External datastores: self-host as StatefulSets, or (managed)
+        # leave them to Terraform — follows the operator's pipeline
+        # config, exactly like iac_generator does.
+        _cfg = getattr(state, "config", None)
+        use_managed = bool(getattr(_cfg, "use_managed_services", False))
 
         if getattr(report, "kubernetes_manifests", None):
             base, source = dict(report.kubernetes_manifests), "existing_k8s"
         elif getattr(report, "kompose_manifests", None):
             base, source = dict(report.kompose_manifests), "kompose"
         else:
-            base, source = _synth_k8s(report), "synthesise"
+            base, source = _synth_k8s(report, use_managed), "synthesise"
         k8s = await self._gen_k8s(base, report, source)
 
         if getattr(report, "has_dockerfile", False):
@@ -457,3 +725,101 @@ class ArtifactGeneratorAgent(BaseAgent):
             "synthesised/llm" if dockerfile else "repo-provided",
         )
         return {"iac_output": out}
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Standalone CLI: repo URL → code_intelligence (ArchitectureReport) →
+# artifact_generator (Dockerfile + K8s).  Exercises the real two-agent
+# chain end-to-end without the full LangGraph pipeline.
+#
+#   python -m backend.orchestrator.agents.artifact_generator.agent \
+#       https://github.com/owner/repo [--out ./artifact_output]
+# ──────────────────────────────────────────────────────────────────────────
+def _apply(state, updates: dict):
+    """Merge an agent's returned dict onto the PipelineState (the job
+    LangGraph normally does)."""
+    fields = set(type(state).model_fields)
+    keep = {k: v for k, v in (updates or {}).items() if k in fields}
+    return state.model_copy(update=keep) if keep else state
+
+
+async def _amain(repo_url: str, out_dir: str, run_id: str, user_id: str) -> int:
+    import logging as _lg
+    from backend.orchestrator.agents.code_intelligence.agent import (
+        CodeIntelligenceAgent,
+    )
+
+    _lg.basicConfig(
+        level=_lg.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+    state = PipelineState(run_id=run_id, user_id=user_id, repo_url=repo_url)
+
+    # 1. code_intelligence → ArchitectureReport (self-manages its sandbox)
+    print(f"[main] analyzing {repo_url} …")
+    ci_res = await CodeIntelligenceAgent().run(state)
+    if ci_res.get("status") == "failed" or ci_res.get("error"):
+        print(f"[main] code_intelligence FAILED: {ci_res.get('error')}")
+        return 1
+    state = _apply(state, ci_res)
+    report = state.architecture_report
+    if report is None:
+        print("[main] code_intelligence produced no architecture_report")
+        return 1
+    print(
+        f"[main] report: arch={getattr(report.architecture_type, 'value', report.architecture_type)} "
+        f"services={len(report.services)} "
+        f"manifest_source={getattr(report, 'manifest_source', '?')}"
+    )
+
+    # 2. artifact_generator → Dockerfile + K8s manifests
+    ag_res = await ArtifactGeneratorAgent().run(state)
+    if ag_res.get("status") == "failed" or ag_res.get("error"):
+        print(f"[main] artifact_generator FAILED: {ag_res.get('error')}")
+        return 1
+    state = _apply(state, ag_res)
+    io = state.iac_output
+    if io is None:
+        print("[main] artifact_generator produced no iac_output")
+        return 1
+
+    # 3. write artifacts
+    from pathlib import Path as _Path
+    base = _Path(out_dir) / run_id
+    (base / "k8s").mkdir(parents=True, exist_ok=True)
+    if io.dockerfile:
+        (base / "Dockerfile").write_text(io.dockerfile, encoding="utf-8")
+        print(f"[main] wrote {base / 'Dockerfile'}")
+    else:
+        print("[main] Dockerfile: repo ships its own (none synthesized)")
+    for fname, content in (io.k8s_manifests or {}).items():
+        p = base / "k8s" / fname
+        p.write_text(content, encoding="utf-8")
+    print(
+        f"[main] wrote {len(io.k8s_manifests or {})} K8s manifest(s) → "
+        f"{base / 'k8s'}: {', '.join(sorted(io.k8s_manifests or {})) or '(none)'}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    import argparse
+    import asyncio
+    import sys
+    import time
+
+    _ap = argparse.ArgumentParser(
+        description="repo URL → code_intelligence → Dockerfile + K8s manifests"
+    )
+    _ap.add_argument("repo_url", help="Git repository URL to analyze")
+    _ap.add_argument("--out", default="./artifact_output",
+                     help="output directory (default ./artifact_output)")
+    _ap.add_argument("--run-id", default=f"cli-{int(time.time())}",
+                     help="run id (also the output subfolder)")
+    _ap.add_argument("--user-id", default="cli")
+    _args = _ap.parse_args()
+
+    sys.exit(asyncio.run(_amain(
+        _args.repo_url, _args.out, _args.run_id, _args.user_id,
+    )))

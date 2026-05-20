@@ -311,6 +311,24 @@ def resolve_edge_findings(
     # finding originated from.
     path_to_name = {p.strip("/"): n for p, n in services_by_path.items()}
 
+    # A single svc-blob key is often "." (whole-repo scan) → its key
+    # can't attribute a finding to a service.  The finding's `file`
+    # (/repo/frontend/src/...) is authoritative; map it segment-anchored
+    # to the owning service, longest path wins (same approach as the
+    # messaging fallback's _svc_of).
+    _svc_paths = sorted(
+        ((p.strip("/").lower(), n) for p, n in services_by_path.items()
+         if p.strip("/")),
+        key=lambda x: -len(x[0]),
+    )
+
+    def _svc_of_file(fp: str, fallback):
+        f = "/" + (fp or "").replace("\\", "/").strip("/").lower()
+        for p, n in _svc_paths:
+            if f.endswith("/" + p) or ("/" + p + "/") in f:
+                return n
+        return fallback
+
     services_block = raw_edge_facts.get("services") or {}
     for svc_path, svc_blob in services_block.items():
         if not isinstance(svc_blob, dict):
@@ -333,13 +351,16 @@ def resolve_edge_findings(
             raw_val = finding.get("url_value") or ""
             file_ = finding.get("file") or ""
             line = finding.get("line") or 0
+            # Per-finding attribution beats the blob key (which is often
+            # "." for a whole-repo scan and resolves to no service).
+            fs = _svc_of_file(file_, from_service)
 
             # ── Messaging (Kafka/RabbitMQ/etc.) ────────────────────────
             if protocol in ("kafka", "rabbitmq", "nats", "sqs", "pubsub"):
                 topic = _strip_quotes(raw_val).strip("[]")
                 if topic:
                     messaging.append({
-                        "service":   from_service,
+                        "service":   fs,
                         "topic":     topic[:200],
                         "protocol":  protocol,
                         "direction": finding.get("direction") or "any",
@@ -373,9 +394,9 @@ def resolve_edge_findings(
                     target_service = _match_service(host, known_names)
                     resolution = f"host:{host}"
 
-            if target_service and target_service != from_service:
+            if target_service and target_service != fs:
                 direct.append({
-                    "from":     from_service,
+                    "from":     fs,
                     "to":       target_service,
                     "protocol": protocol,
                     "lib":      finding.get("lib") or "",
@@ -393,7 +414,7 @@ def resolve_edge_findings(
                     _closest_match(_probe, known_names) if _probe else None
                 )
                 unresolved.append({
-                    "from":               from_service,
+                    "from":               fs,
                     "raw_value":          raw_val[:200],
                     "protocol":           protocol,
                     "file":               file_, "line": line,

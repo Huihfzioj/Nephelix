@@ -10,3 +10,4 @@ frontend/src/assets/
 frontend/public/
 debug_output/
 output.txt
+artifact_output/
