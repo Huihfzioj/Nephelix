@@ -31,6 +31,7 @@ logging.basicConfig(level=logging.INFO)
 # Tools whose output forms the authoritative structural skeleton (ground truth).
 # They are run deterministically before the LLM and must NOT be re-run by the LLM.
 STRUCTURAL_PREFETCH_TOOLS = {
+    "discover_services",
     "extract_service_definitions",
     "extract_external_services",
     "analyze_inter_service_communication",
@@ -106,9 +107,19 @@ class CodeIntelligenceAgent(BaseAgent):
         for raw in structural_skeleton.values():
             try:
                 parsed = json.loads(raw) if isinstance(raw, str) else raw
-                if isinstance(parsed, dict):
-                    dockerfile_map.update(parsed.get("dockerfile_map") or {})
-                    service_paths.update(parsed.get("service_paths") or {})
+                if not isinstance(parsed, dict):
+                    continue
+                dockerfile_map.update(parsed.get("dockerfile_map") or {})
+                service_paths.update(parsed.get("service_paths") or {})
+                # discover_services candidates: each {name, path, has_dockerfile, ...}
+                # Compose-derived service_paths win on name collision (already populated).
+                for cand in (parsed.get("discovered_services") or []):
+                    if not isinstance(cand, dict):
+                        continue
+                    cname = str(cand.get("name") or "").strip()
+                    cpath = str(cand.get("path") or "").strip()
+                    if cname and cname not in service_paths:
+                        service_paths[cname] = cpath or cname
             except Exception:
                 continue
 
@@ -140,181 +151,84 @@ class CodeIntelligenceAgent(BaseAgent):
         if getattr(vcs, "clone_succeeded", False):
             loop = asyncio.get_running_loop()
 
-            # --- Single in-sandbox parse pass -----------------------------------
-            # Reads Dockerfiles + manifests IN the sandbox, parses language /
-            # framework / ports / commands there, and outputs only the compact
-            # metadata dict (~15 KB base64 for 30 services vs ~150 KB for raw
-            # file content).  Small output means far fewer PTY rows, which
-            # eliminates the ACI WebSocket PTY injection errors seen when large
-            # base64 payloads traversed hundreds of 256-column PTY rows.
+            # --- Single in-sandbox parse pass (baked-in script) -----------------
+            # Invokes /opt/helex/scripts/svc_parse.py directly.  The old
+            # approach base64-wrote an inline script via `python3 -c
+            # "open(...).write(b64decode(b'...'))"` — ACI's argv→sh -c
+            # mangled the `+` chars in standard base64, corrupting the
+            # script so it never produced the `||` sentinel and the
+            # pipeline silently fell back to the GitHub API on EVERY run.
+            # Now: pass {services, df_paths} as a URL-safe-b64 argv token
+            # and read a gzip+b64 framed result (same transport as
+            # scip_index / edge_finder).
             _svc_for_parse = {n: service_paths.get(n, n) for n in all_services}
-
-            _ansi_re = re.compile(
-                r'\x1b(?:'
-                r'\[[\x20-\x3f]*[\x40-\x7e]'          # CSI
-                r'|[\x20-\x2f]+[\x40-\x7e]'            # nF (ESC(B etc.)
-                r'|\][^\x07\x1b]*(?:\x07|\x1b\\)'      # OSC
-                r'|[P\^_X][^\x1b]*\x1b\\'              # DCS/PM/APC/SOS
-                r'|[@-~]'                                # Fe/Fp
-                r')'
-            )
-            def _clean_pty(raw: str) -> str:
-                cleaned = _ansi_re.sub("", raw)
-                return re.sub(r'[\x00-\x1f\x7f�]', '', cleaned).strip()
-
-            def _extract_b64(raw: str) -> str:
-                m = re.search(r'\|\|(.*?)\|\|', raw, re.DOTALL)
-                if not m:
-                    return ""
-                # Strip = signs first (PTY may inject spurious = in output),
-                # then add correct padding so b64decode never sees len%4==1.
-                data = re.sub(r'[^A-Za-z0-9+/]', '', m.group(1))
-                return data + '=' * ((4 - len(data) % 4) % 4)
-
-            _parse_lines = [
-                "import json,glob as _g,base64 as _b",
-                "_FL={'golang':'Go','python':'Python','node':'JavaScript',"
-                    "'oven/bun':'JavaScript','denoland/deno':'TypeScript',"
-                    "'eclipse-temurin':'Java','openjdk':'Java','amazoncorretto':'Java',"
-                    "'gcr.io/distroless/java':'Java','bellsoft/liberica':'Java',"
-                    "'azul/zulu':'Java','gradle':'Java','maven':'Java',"
-                    "'mcr.microsoft.com/dotnet':'C#','dotnet/aspnet':'C#',"
-                    "'dotnet/runtime':'C#','dotnet/sdk':'C#',"
-                    "'rust':'Rust','php':'PHP','ruby':'Ruby',"
-                    "'elixir':'Elixir','hexpm/elixir':'Elixir','erlang':'Erlang',"
-                    "'kotlin':'Kotlin','swift':'Swift','gcc':'C++','clang':'C++',"
-                    "'scala':'Scala','pytorch/pytorch':'Python','tensorflow/tensorflow':'Python'}",
-                "_IP=('nginx:','nginx@','envoyproxy/','traefik:','traefik@','haproxy:',"
-                    "'jaegertracing/','prom/','grafana/','otel/','ghcr.io/open-telemetry/',"
-                    "'ghcr.io/open-feature/','postgres:','postgres@','mysql:','mysql@',"
-                    "'mariadb:','mongo:','cassandra:','couchdb:','neo4j:',"
-                    "'redis:','redis@','memcached:','valkey/','opensearchproject/',"
-                    "'elasticsearch:','bitnami/kafka','confluentinc/','apache/kafka',"
-                    "'rabbitmq:','nats:','minio/','vault:','consul:',"
-                    "'influxdb:','telegraf:')",
-                "_MFW={'requirements.txt':{'fastapi':'FastAPI','flask':'Flask','django':'Django','grpc':'gRPC','locust':'Locust'},"
-                     "'pyproject.toml':{'fastapi':'FastAPI','flask':'Flask','django':'Django'},"
-                     "'package.json':{'@nestjs/core':'NestJS','express':'Express','fastify':'Fastify'},"
-                     "'go.mod':{'gin-gonic/gin':'Gin','labstack/echo':'Echo','gofiber/fiber':'Fiber','google.golang.org/grpc':'gRPC'},"
-                     "'Cargo.toml':{'actix-web':'Actix-Web','rocket':'Rocket','axum':'Axum','tonic':'Tonic'},"
-                     "'pom.xml':{'spring-boot':'Spring Boot','quarkus':'Quarkus','micronaut':'Micronaut'},"
-                     "'build.gradle':{'org.springframework.boot':'Spring Boot','quarkus':'Quarkus'},"
-                     "'build.gradle.kts':{'org.springframework.boot':'Spring Boot','quarkus':'Quarkus'},"
-                     "'Gemfile':{'rails':'Rails','sinatra':'Sinatra'},"
-                     "'composer.json':{'laravel/framework':'Laravel','symfony/':'Symfony'},"
-                     "'mix.exs':{'phoenix':'Phoenix','plug':'Plug'}}",
-                "_MFL={'mix.exs':'Elixir','Gemfile':'Ruby','Cargo.toml':'Rust','go.mod':'Go',"
-                     "'CMakeLists.txt':'C++','composer.json':'PHP','build.gradle':'Java','build.gradle.kts':'Kotlin'}",
-                "_MN=['requirements.txt','pyproject.toml','package.json','go.mod','CMakeLists.txt',"
-                    "'Cargo.toml','pom.xml','build.gradle','build.gradle.kts','Gemfile','composer.json','mix.exs']",
-                "_BK=['npm run','npm ci','go build','cargo build','mvn','gradlew',"
-                    "'dotnet build','mix release','pip install -r','yarn build','pnpm build']",
-                f"_S={repr(_svc_for_parse)}",
-                f"_D={repr(df_paths)}",
-                "res={}",
-                "for nm,sp in _S.items():",
-                " dp=_D.get(nm,sp+'/Dockerfile')",
-                " lg='';fw='';ep='';sc='';bc='';rv='';pts=[];mfn='';av={};dt=''",
-                " try:",
-                "  dt=open('/repo/'+dp).read()",
-                "  for rl in dt.splitlines():",
-                "   l=rl.strip()",
-                "   if not l or l.startswith('#'):continue",
-                "   u=l.upper()",
-                "   if u.startswith('ARG ') and '=' in l[4:]:",
-                "    k,v=l[4:].split('=',1);k=k.strip();v=v.strip().strip('\"').strip(\"'\")",
-                "    if k.endswith('_VERSION') and v and v[0].isdigit():av[k]=v",
-                "   elif u.startswith('FROM ') and not lg:",
-                "    rest=l[5:].split();img=next((t for t in rest if not t.startswith('--')),'');il=img.lower()",
-                "    for pfx in('docker.io/library/','docker.io/'):",
-                "     if il.startswith(pfx):il=il[len(pfx):];break",
-                "    if not any(il.startswith(p.lower()) for p in _IP):",
-                "     for pfx,lng in _FL.items():",
-                "      if il.startswith(pfx.lower()):",
-                "       lg=lng",
-                "       if ':' in il:",
-                "        tag=il.split(':')[1].split('-')[0]",
-                "        if tag.startswith('${') and tag.endswith('}'):rv=av.get(tag[2:-1],'')",
-                "        elif tag and tag[0].isdigit():rv=tag",
-                "       break",
-                "   elif u.startswith('EXPOSE '):",
-                "    for tok in l[7:].split():",
-                "     p=tok.split('/')[0]",
-                "     if p.isdigit() and int(p) not in pts:pts.append(int(p))",
-                "   elif u.startswith('RUN ') and not bc:",
-                "    cmd=l[4:].strip()",
-                "    if not cmd.startswith(('apt-get','apt ','apk ','yum ','dnf ')) and any(kw in cmd for kw in _BK):bc=cmd[:200]",
-                "   elif u.startswith('ENTRYPOINT '):",
-                "    try:parts=json.loads(l[11:]);ep=' '.join(str(p) for p in parts);sc=ep",
-                "    except:ep=l[11:].strip();sc=ep",
-                "   elif u.startswith('CMD ') and not sc:",
-                "    try:parts=json.loads(l[4:]);sc=' '.join(str(p) for p in parts);ep=ep or sc",
-                "    except:sc=l[4:].strip();ep=ep or sc",
-                " except:pass",
-                " mt=''",
-                " for mf in _MN:",
-                "  try:mt=open('/repo/'+sp+'/'+mf).read(3000);mfn=mf;break",
-                "  except:pass",
-                " if not mt:",
-                "  for _f in _g.glob('/repo/'+sp+'/*.csproj'):",
-                "   try:mt=open(_f).read(3000);mfn=_f.split('/')[-1];break",
-                "   except:pass",
-                " if mt and mfn:",
-                "  for kw,fn in _MFW.get(mfn,{}).items():",
-                "   if kw.lower() in mt.lower():fw=fn;break",
-                "  if mfn in _MFL:",
-                "   ml=_MFL[mfn]",
-                "   if not lg:lg=ml",
-                "   elif mfn=='build.gradle.kts' and lg=='Java':lg='Kotlin'",
-                "  if not lg and mfn.endswith('.csproj'):lg='C#'",
-                " if mfn=='package.json' and lg not in('JavaScript','TypeScript'):lg='JavaScript'",
-                " if lg=='JavaScript':",
-                "  if 'tsconfig.json' in dt.lower() or (mt and 'typescript' in mt.lower()):lg='TypeScript'",
-                " if lg and not rv:",
-                "  an={'Elixir':'ELIXIR_VERSION','Python':'PYTHON_VERSION','Go':'GO_VERSION',"
-                    "'Java':'JAVA_VERSION','Ruby':'RUBY_VERSION','PHP':'PHP_VERSION',"
-                    "'Rust':'RUST_VERSION','C#':'DOTNET_VERSION',"
-                    "'JavaScript':'NODE_VERSION','TypeScript':'NODE_VERSION'}.get(lg)",
-                "  if an and av.get(an):rv=av[an]",
-                " res[nm]={'language':lg,'framework':fw,'entry_point':ep,'start_command':sc,"
-                         "'build_command':bc,'exposed_ports':pts,'runtime_version':rv,'manifest_file':mfn}",
-                "import sys;sys.stdout.write('||'+_b.b64encode(json.dumps(res).encode()).decode()+'||\\n');sys.stdout.flush()",
-            ]
-            _parse_script = "\n".join(_parse_lines)
-            # ACI exec splits the joined command on spaces and does NOT run a
-            # shell, so `echo … | python3 -c …` doesn't actually pipe — it
-            # treats `|` as a literal arg to echo.  Use the same two-step
-            # write-then-execute pattern as _run_kompose: write the script to
-            # /tmp via a space-free python3 -c expression (one argv token),
-            # then execute it with python3 PATH.
-            _parse_b64 = base64.b64encode(_parse_script.encode()).decode()
-            _parse_write_expr = (
-                f"open('/tmp/svc_parse.py','wb')"
-                f".write(__import__('base64').b64decode(b'{_parse_b64}'))"
-            )
-            await loop.run_in_executor(
-                None, lambda: vcs.exec(["python3", "-c", _parse_write_expr], timeout=20)
-            )
+            _spec = {"services": _svc_for_parse, "df_paths": df_paths}
+            _spec_b64 = base64.urlsafe_b64encode(
+                json.dumps(_spec).encode()
+            ).decode()
             parse_result = await loop.run_in_executor(
-                None, lambda: vcs.exec(["python3", "/tmp/svc_parse.py"], timeout=90)
+                None,
+                lambda: vcs.exec(
+                    ["python3", "/opt/helex/scripts/svc_parse.py", _spec_b64],
+                    timeout=90,
+                ),
             )
             _raw_stdout = parse_result.stdout or ""
-            _raw_stderr = (parse_result.stderr or "")[:300]
             logger.info(
-                "[code_intelligence] parse exec: exit=%s stdout_len=%d has_sentinel=%s stderr=%r",
-                parse_result.exit_code,
-                len(_raw_stdout),
-                "||" in _raw_stdout,
-                _raw_stderr,
+                "[code_intelligence] parse exec: exit=%s stdout_len=%d has_sentinel=%s",
+                parse_result.exit_code, len(_raw_stdout),
+                ("||GZ:" in _raw_stdout or "||" in _raw_stdout),
             )
             try:
-                raw_out = _clean_pty(_raw_stdout)
-                b64_payload = _extract_b64(raw_out)
-                if b64_payload:
-                    out["_sandbox_parsed"] = json.loads(base64.b64decode(b64_payload).decode())
+                _ansi = re.compile(r'\x1b(?:\[[0-9;?]*[A-Za-z]|[^\[])')
+                _cleaned = _ansi.sub("", _raw_stdout)
+                # A crashed svc_parse emits a PARTIAL main frame then the
+                # crash-recovery frame; a single non-greedy
+                # `||GZ:(.*?)||` grabs the truncated first one (its
+                # "terminator" is the next frame's `||GZ:` prefix) →
+                # "invalid distance too far back" on gunzip, and the real
+                # traceback in the recovery frame is never seen.  Decode
+                # EVERY `||GZ:` / `||` frame, keep the last valid JSON.
+                import gzip as _gz
+                _starts = [
+                    mm.start()
+                    for mm in re.finditer(r"\|\|(?:GZ:)?", _cleaned)
+                ]
+                _parsed = None
+                for _i, _s in enumerate(_starts):
+                    _seg = _cleaned[_s:(_starts[_i + 1]
+                                        if _i + 1 < len(_starts)
+                                        else len(_cleaned))]
+                    _gzf = _seg.startswith("||GZ:")
+                    _body = _seg[5:] if _gzf else _seg[2:]
+                    _body = re.sub(r"[^A-Za-z0-9+/]", "", _body)
+                    if not _body:
+                        continue
+                    _body += "=" * ((4 - len(_body) % 4) % 4)
+                    try:
+                        _d = base64.b64decode(_body)
+                        if _gzf:
+                            _d = _gz.decompress(_d)
+                        _c = json.loads(_d.decode("utf-8", errors="replace"))
+                        if isinstance(_c, dict):
+                            _parsed = _c  # last valid wins
+                    except Exception:
+                        continue
+                if isinstance(_parsed, dict) and _parsed.get("fatal_error"):
+                    logger.warning(
+                        "[code_intelligence] svc_parse crashed:\n%s",
+                        str(_parsed["fatal_error"])[:1500],
+                    )
+                elif isinstance(_parsed, dict):
+                    out["_sandbox_parsed"] = _parsed
                     logger.info(
                         "[code_intelligence] sandbox parse: %d services with metadata",
-                        len(out["_sandbox_parsed"]),
+                        len(_parsed),
+                    )
+                elif _starts:
+                    logger.warning(
+                        "[code_intelligence] sandbox parse: no decodable "
+                        "frame (stdout_len=%d)", len(_raw_stdout),
                     )
             except Exception as exc:
                 logger.warning("[code_intelligence] sandbox parse failed: %s", exc)
@@ -875,6 +789,12 @@ class CodeIntelligenceAgent(BaseAgent):
                     "runtime_version":  runtime_version,
                     "dependencies":     deps,
                     "healthcheck_line": healthcheck_line,
+                    # Raw Dockerfile text — required by Step 9e's
+                    # dockerfile_parser (base_image / stages / workdir /
+                    # healthcheck).  Without this the fallback path left
+                    # dockerfile_facts=None even though the GitHub API
+                    # successfully fetched the Dockerfile.
+                    "dockerfile":       dockerfile,
                 }
 
         return result
@@ -1128,8 +1048,19 @@ class CodeIntelligenceAgent(BaseAgent):
             for raw_sk in structural_skeleton.values():
                 try:
                     sk = json.loads(raw_sk) if isinstance(raw_sk, str) else raw_sk
-                    if isinstance(sk, dict):
-                        svc_paths_for_parser.update(sk.get("service_paths") or {})
+                    if not isinstance(sk, dict):
+                        continue
+                    svc_paths_for_parser.update(sk.get("service_paths") or {})
+                    # Also harvest discover_services candidates — required when
+                    # there's no docker-compose (compose-less repos have no
+                    # service_paths key but do have discovered_services).
+                    for cand in (sk.get("discovered_services") or []):
+                        if not isinstance(cand, dict):
+                            continue
+                        cn = str(cand.get("name") or "").strip()
+                        cp = str(cand.get("path") or "").strip()
+                        if cn and cn not in svc_paths_for_parser:
+                            svc_paths_for_parser[cn] = cp or cn
                 except Exception:
                     pass
 
@@ -1149,6 +1080,124 @@ class CodeIntelligenceAgent(BaseAgent):
 
             cicd_data = await self._prefetch_cicd_files(vcs, repo_url)
             iac_flags = await self._detect_iac_flags(vcs, repo_url)
+
+            # ── AST extraction (tree-sitter) ─────────────────────────────────
+            # Run after service discovery so we know which paths to walk.
+            # Builds env_vars (required vs optional via default-arg detection),
+            # ports, frameworks, entry points, cloud SDK refs per service.
+            ast_facts: dict[str, Any] = {"tree_sitter_available": False, "services": {}}
+            scip_facts: dict[str, Any] = {"scip_available": False, "services": {}}
+            config_facts: dict[str, Any] = {"services": {}}
+            edge_facts: dict[str, Any] = {"rules_ok": False, "services": {}}
+            route_facts: dict[str, Any] = {"rules_ok": False, "services": {}}
+            storage_facts: dict[str, Any] = {"rules_ok": False, "services": {}}
+            if getattr(vcs, "clone_succeeded", False) and svc_paths_for_parser:
+                try:
+                    loop = asyncio.get_running_loop()
+                    paths_to_scan = sorted(set(
+                        p or "." for p in svc_paths_for_parser.values()
+                    ))
+                    ast_facts = await loop.run_in_executor(
+                        None, vcs.run_ast_extract, paths_to_scan
+                    )
+                except Exception as exc:
+                    logger.warning("[code_intelligence] AST extract failed: %r", exc)
+
+                # SCIP indexing — runs after AST.  Indexers can take 30-120s per
+                # service on a real repo; not blocking is fine because the rest
+                # of the pipeline (kompose / manifest detection) doesn't depend
+                # on SCIP facts.  But for V1 simplicity we run it inline.
+                try:
+                    scip_facts = await loop.run_in_executor(
+                        None, vcs.run_scip_index, paths_to_scan
+                    )
+                except Exception as exc:
+                    logger.warning("[code_intelligence] SCIP index failed: %r", exc)
+
+                # Config-file collection (Phase 3) — Spring application.yml,
+                # package.json scripts, pyproject.toml, .env files, Procfile.
+                # Fast: single sandbox round-trip to read raw bytes; parsing
+                # happens host-side with proper YAML/TOML libraries.
+                try:
+                    from backend.orchestrator.agents.code_intelligence.config_parser import (
+                        parse_config_facts,
+                    )
+                    raw_config = await loop.run_in_executor(
+                        None, vcs.run_config_collect, paths_to_scan
+                    )
+                    config_facts = parse_config_facts(raw_config)
+                    _cfg_n_ports = sum(
+                        len((s or {}).get("ports") or [])
+                        for s in (config_facts.get("services") or {}).values()
+                    )
+                    _cfg_n_ext = sum(
+                        len((s or {}).get("external_services") or [])
+                        for s in (config_facts.get("services") or {}).values()
+                    )
+                    logger.info(
+                        "[code_intelligence] config_facts: ports=%d external_services=%d",
+                        _cfg_n_ports, _cfg_n_ext,
+                    )
+                except Exception as exc:
+                    logger.warning("[code_intelligence] config parse failed: %r", exc)
+
+                # Phase 4: cross-service edges via semgrep.  Runs after AST
+                # and SCIP so we have framework + service-path context for
+                # the host-side resolver.  Output stays raw (semgrep
+                # findings); resolution to service names happens in Step 9f.
+                try:
+                    edge_facts = await loop.run_in_executor(
+                        None, vcs.run_edge_extract, paths_to_scan
+                    )
+                    _n_findings = sum(
+                        len((s or {}).get("findings") or [])
+                        for s in (edge_facts.get("services") or {}).values()
+                    )
+                    logger.info(
+                        "[code_intelligence] edge_facts: findings=%d",
+                        _n_findings,
+                    )
+                except Exception as exc:
+                    logger.warning("[code_intelligence] edge extract failed: %r", exc)
+                    edge_facts = {"rules_ok": False, "services": {}}
+
+                # Phase 6A: route definitions via semgrep.  Drives real
+                # Ingress paths + readiness/liveness probe endpoints.
+                try:
+                    route_facts = await loop.run_in_executor(
+                        None, vcs.run_route_extract, paths_to_scan
+                    )
+                    _n_routes = sum(
+                        len((s or {}).get("findings") or [])
+                        for s in (route_facts.get("services") or {}).values()
+                    )
+                    logger.info(
+                        "[code_intelligence] route_facts: findings=%d",
+                        _n_routes,
+                    )
+                except Exception as exc:
+                    logger.warning("[code_intelligence] route extract failed: %r", exc)
+                    route_facts = {"rules_ok": False, "services": {}}
+
+                # Phase 6C Tier 2: storage definitions via semgrep —
+                # embedded sqlite/duckdb, lmdb/chroma/level, upload dirs
+                # that .env can't reveal.  Fused host-side with the
+                # config-mined Tier-1 signals.
+                try:
+                    storage_facts = await loop.run_in_executor(
+                        None, vcs.run_storage_extract, paths_to_scan
+                    )
+                    _n_stor = sum(
+                        len((s or {}).get("findings") or [])
+                        for s in (storage_facts.get("services") or {}).values()
+                    )
+                    logger.info(
+                        "[code_intelligence] storage_facts: findings=%d",
+                        _n_stor,
+                    )
+                except Exception as exc:
+                    logger.warning("[code_intelligence] storage extract failed: %r", exc)
+                    storage_facts = {"rules_ok": False, "services": {}}
 
             kompose_manifests: dict[str, str] = {}
             kompose_unresolved: list[str] = []
@@ -1181,7 +1230,13 @@ class CodeIntelligenceAgent(BaseAgent):
                         )
 
         report = self._assemble_report(
-            prefetched_meta, tool_artifacts, parsed_service_data, cicd_data, iac_flags
+            prefetched_meta, tool_artifacts, parsed_service_data, cicd_data, iac_flags,
+            ast_facts=ast_facts,
+            scip_facts=scip_facts,
+            config_facts=config_facts,
+            edge_facts=edge_facts,
+            route_facts=route_facts,
+            storage_facts=storage_facts,
         )
         updates: dict[str, Any] = {"manifest_source": manifest_source}
         if kompose_manifests:
@@ -1191,30 +1246,76 @@ class CodeIntelligenceAgent(BaseAgent):
         if kubernetes_manifests:
             updates["kubernetes_manifests"] = kubernetes_manifests
         report = report.model_copy(update=updates)
+
+        # ── LLM enrichment of Layer-1 residuals (best-effort) ────────────────
+        # Annotates the SEPARATE tagged fields only (inferred_saas,
+        # review_env_var_suggestions); the deterministic buckets are
+        # untouched.  No LLM key / any error → no-op.  Surfaced to the
+        # user in the frontend for validation.
+        try:
+            from backend.orchestrator.agents.code_intelligence.llm_enrichment import (
+                enrich_report,
+            )
+            await enrich_report(report)
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] llm enrichment skipped: %r", _exc,
+            )
+
         self._save_normalized_output(report, repo_url)
         return {"architecture_report": report}
 
-    def _normalize_architecture_type(self, raw_value: Any, service_count: int) -> ArchitectureType:
-        raw_text = "" if raw_value is None else str(raw_value).strip().lower()
+    def _classify_architecture(
+        self,
+        services: list,
+        edges: list,
+        messaging: list,
+        ext_svcs: list,
+    ) -> ArchitectureType:
+        """Evidence-based architecture classification (no LLM).
 
-        # Explicit keyword matches take precedence regardless of service count
-        if "monolith" in raw_text:
+        Decides ONLY from facts already extracted; emits SERVERLESS /
+        STATIC only with positive evidence (never a guess).  "Event-
+        driven" is intentionally NOT a value here — it's conveyed by a
+        populated `messaging_topology`, a fact, not a label.
+        """
+        n = len(services or [])
+        if n == 0:
+            return ArchitectureType.UNKNOWN
+
+        if n == 1:
+            s = services[0]
+            fw = (getattr(s, "framework", "") or "").lower()
+            ports = getattr(s, "exposed_ports", None) or []
+            bod = (getattr(s, "build_output_dir", "") or "").strip()
+
+            # Serverless: only with a concrete framework/marker signal.
+            if any(k in fw for k in (
+                "serverless", "lambda", "aws-sam", " sam", "chalice",
+                "azure-functions", "cloud-functions", "cloud functions",
+                "faas", "vercel", "netlify-functions",
+            )):
+                return ArchitectureType.SERVERLESS
+
+            # Static: a built frontend/SSG with an output dir and no
+            # server port (it ships assets, nothing to run).
+            web_static_fw = any(k in fw for k in (
+                "react", "vue", "angular", "svelte", "next", "nuxt",
+                "gatsby", "astro", "vite", "jekyll", "hugo", "eleventy",
+                "static",
+            ))
+            if bod and web_static_fw and not ports:
+                return ArchitectureType.STATIC
+
+            # A single deployable unit IS a monolith (the old code
+            # wrongly returned UNKNOWN here).
             return ArchitectureType.MONOLITH
-        if "serverless" in raw_text:
-            return ArchitectureType.SERVERLESS
-        if "static" in raw_text:
-            return ArchitectureType.STATIC
-        if "microservices" in raw_text or "micro-services" in raw_text:
-            return ArchitectureType.MICROSERVICES
 
-        # Any unrecognised or missing value with 2+ services is microservices.
-        # The LLM often returns "distributed", "multi-service", "unknown", or
-        # omits the field entirely — all of these mean microservices when we
-        # already detected multiple services.
-        if service_count >= 2:
-            return ArchitectureType.MICROSERVICES
-
-        return ArchitectureType.UNKNOWN
+        # ≥2 independently deployable services.  The enum's vocabulary
+        # has no "2-tier"/"distributed-monolith"; microservices is the
+        # least-wrong, and the messaging_topology/edges carry the finer
+        # event-driven-vs-request topology as facts.
+        return ArchitectureType.MICROSERVICES
 
     def _extract_tool_json_artifacts(
         self,
@@ -1249,7 +1350,8 @@ class CodeIntelligenceAgent(BaseAgent):
         _ARTIFACT_KEYS = (
             "services_edges", "depends_on_edges", "external_services",
             "service_count", "service_names", "service_paths", "dockerfile_map",
-            "services",
+            "services", "discovered_services", "monorepo_kind",
+            "discovery_confidence",
         )
 
         # 1. Pull from structural prefetch first (highest trust)
@@ -1881,12 +1983,19 @@ class CodeIntelligenceAgent(BaseAgent):
         parsed_service_data: "dict[str, dict] | None",
         cicd_data: "dict[str, Any] | None",
         iac_flags: "dict[str, bool] | None",
+        ast_facts: "dict[str, Any] | None" = None,
+        scip_facts: "dict[str, Any] | None" = None,
+        config_facts: "dict[str, Any] | None" = None,
+        edge_facts: "dict[str, Any] | None" = None,
+        route_facts: "dict[str, Any] | None" = None,
+        storage_facts: "dict[str, Any] | None" = None,
     ) -> ArchitectureReport:
         """Build ArchitectureReport deterministically from pre-computed inputs."""
         from backend.shared.schemas.pipeline_state import (
             ServiceInfo, ServiceEdge, ExternalService, ExternalServiceType,
             ServiceWorkloadProfile, WorkloadType,
             StorageSpec, ConfigSpec, IngressRoute, NodeAffinitySpec, SecuritySpec,
+            RouteInfo,
         )
 
         svc_paths: dict[str, str] = tool_artifacts.get("service_paths") or {}
@@ -1894,10 +2003,22 @@ class CodeIntelligenceAgent(BaseAgent):
         # ── 1. Services ────────────────────────────────────────────────────────
         new_services: list[ServiceInfo] = []
         covered: set[str] = set()
+        # name → discovered directory path (authoritative for WHERE the
+        # code lives — incl. "." for a repo-root service).  Used so a
+        # parsed service whose path the compose map doesn't carry falls
+        # back to its real directory, not its NAME (which made a
+        # root-located backend get path="proshop" instead of ".").
+        _disc_paths: dict[str, str] = {}
+        for _c in (tool_artifacts.get("discovered_services") or []):
+            if isinstance(_c, dict) and _c.get("name"):
+                _disc_paths[str(_c["name"])] = str(_c.get("path") or "").strip()
         for svc_name, det in (parsed_service_data or {}).items():
             new_services.append(ServiceInfo(
                 name=svc_name,
-                path=det.get("path") or svc_paths.get(svc_name, svc_name),
+                path=(det.get("path")
+                      or svc_paths.get(svc_name)
+                      or _disc_paths.get(svc_name)
+                      or svc_name),
                 language=det.get("language", ""),
                 framework=det.get("framework", ""),
                 entry_point=det.get("entry_point", ""),
@@ -1919,13 +2040,208 @@ class CodeIntelligenceAgent(BaseAgent):
             ))
             covered.add(str(n).lower())
 
+        # discover_services fallback: candidates not present in compose / parsed
+        # data.  Dedup by both name and path so a renamed-by-compose service is
+        # not duplicated.
+        covered_paths = {s.path.lower() for s in new_services if s.path}
+        discovered = tool_artifacts.get("discovered_services") or []
+        for cand in discovered:
+            if not isinstance(cand, dict):
+                continue
+            name = str(cand.get("name") or "").strip()
+            path = str(cand.get("path") or "").strip() or name
+            if not name:
+                continue
+            if name.lower() in covered or path.lower() in covered_paths:
+                continue
+            new_services.append(ServiceInfo(
+                name=name, path=path,
+                language=cand.get("language_hint", ""),
+                framework="", entry_point="", start_command="",
+                build_command="", build_output_dir="",
+                exposed_ports=[], dependencies={},
+            ))
+            covered.add(name.lower())
+            covered_paths.add(path.lower())
+
+        # ── 1b. Keep only DEPLOYABLE units (deployment evidence) ──────────────
+        # No name blocklists.  A directory is a service only with positive,
+        # deterministic deployment evidence:
+        #
+        #   * AUTHORITATIVE MODE — the repo ships its own orchestration
+        #     (docker-compose `services:` / k8s workloads).  That roster IS
+        #     the service list, period: a discovered/parsed dir is kept iff
+        #     it is declared there.  `src/`, `genproto/`, `tracetesting/`
+        #     are not compose services → dropped; every real service AND
+        #     every infra container (prometheus, kafka, …) IS a compose
+        #     service → kept.  No naming involved.
+        #   * BOOTSTRAP MODE — no orchestration at all (IaC-from-scratch).
+        #     Keep a dir iff it has its own Dockerfile, a runnable build
+        #     manifest (deps / entry / start / build cmd), or a detected
+        #     server bind.  Real services have these; library/tooling dirs
+        #     do not.
+        #
+        # A path that is a strict parent of ≥2 other service paths is a
+        # container directory (`src/`), never a unit — dropped structurally
+        # in either mode.
+        _roster: set[str] = {
+            str(n).strip().lower()
+            for n in (tool_artifacts.get("service_names") or [])
+            if str(n).strip()
+        }
+        for _kn in (tool_artifacts.get("k8s_service_names")
+                    or tool_artifacts.get("kubernetes_workloads") or []):
+            if str(_kn).strip():
+                _roster.add(str(_kn).strip().lower())
+        _has_orch = bool(_roster)
+
+        _df_map = tool_artifacts.get("dockerfile_map") or {}
+        _disc_df = {
+            str(c.get("name") or c.get("path") or "").lower()
+            for c in (tool_artifacts.get("discovered_services") or [])
+            if isinstance(c, dict) and c.get("has_dockerfile")
+        }
+        _parsed_df = {
+            str(k).lower()
+            for k, v in (parsed_service_data or {}).items()
+            if isinstance(v, dict) and v.get("dockerfile")
+        }
+        _paths_norm = [(o.path or "").strip("/").lower() for o in new_services]
+
+        def _own_dockerfile(s: ServiceInfo) -> bool:
+            nm, pth = s.name.lower(), (s.path or "").lower()
+            if nm in _disc_df or pth in _disc_df or nm in _parsed_df:
+                return True
+            for _k in _df_map:
+                kl = str(_k).lower()
+                if kl in (nm, pth) or kl.endswith("/" + nm) \
+                        or (pth and kl.startswith(pth + "/")):
+                    return True
+            return False
+
+        def _runnable(s: ServiceInfo) -> bool:
+            return bool(s.dependencies or s.entry_point
+                        or s.start_command or s.build_command)
+
+        def _parent_collision(s: ServiceInfo) -> bool:
+            p = (s.path or "").strip("/").lower()
+            if not p:
+                return False
+            return sum(1 for q in _paths_norm
+                       if q != p and q.startswith(p + "/")) >= 2
+
+        _kept: list[ServiceInfo] = []
+        for s in new_services:
+            nm = s.name.lower()
+            bn = (s.path or s.name).rstrip("/").rsplit("/", 1)[-1].lower()
+            if _parent_collision(s):
+                logger.info("[code_intelligence] dropped container dir: "
+                            "%s (%s) — parent of ≥2 services", s.name, s.path)
+                continue
+            if _has_orch:
+                keep = (nm in _roster) or (bn in _roster)
+            else:
+                keep = (_own_dockerfile(s) or _runnable(s)
+                        or bool(s.exposed_ports))
+            if keep:
+                _kept.append(s)
+            else:
+                logger.info(
+                    "[code_intelligence] dropped non-deployable dir: %s (%s) "
+                    "— %s", s.name, s.path,
+                    "not in compose/k8s roster" if _has_orch
+                    else "no Dockerfile/manifest/port",
+                )
+        if _kept:
+            new_services = _kept
+
+        # ── 1c. Job-vs-Service classifier (evidential) ────────────────────────
+        # A compose roster includes one-shot containers (migrations, seed,
+        # docs/test generators) that are NOT long-running services and
+        # must not get a Deployment/Service/Ingress.  Classify ONLY by the
+        # repo's OWN explicit lifecycle declaration — never by parsing
+        # command/name strings (that brittleness is exactly what the
+        # service filter abandoned):
+        #
+        #   AUTHOR-DECLARED one-shot  → Job, drop:
+        #     * compose `restart: "no"` / "none"  (Docker's canonical
+        #       "this container is not meant to stay up"), OR
+        #     * an unambiguous one-shot image (flyway / liquibase /
+        #       migrate / dbmate — these images ONLY run a finite task).
+        #   SERVER evidence overrides (still a Service, keep):
+        #     * publishes ports, OR something `depends_on` it, OR it
+        #       `depends_on` a broker/datastore (a worker/consumer is
+        #       long-running even with no ports & restart:no).
+        #
+        # No explicit declaration → NOT dropped.  Unset `restart` is the
+        # Docker default and not positive evidence, so real services that
+        # simply omit it are never misclassified.  We assert only what
+        # the repo states.
+        _compose_svcs = (tool_artifacts.get("services") or {})
+        if isinstance(_compose_svcs, dict) and _compose_svcs:
+            _dep_in: set[str] = set()
+            for _de in (tool_artifacts.get("depends_on_edges") or []):
+                if isinstance(_de, dict) and _de.get("service_to"):
+                    _dep_in.add(str(_de["service_to"]).lower())
+            # ONLY message brokers protect a no-port/restart:no service
+            # as a long-running consumer.  A datastore dep (postgres,
+            # redis, …) is NEUTRAL — migration/seed jobs depend on DBs
+            # too, so it must not shield a one-shot from classification.
+            _BROKER_DEP = ("kafka", "rabbit", "amqp", "nats", "pulsar",
+                           "queue", "broker", "eventhub", "servicebus",
+                           "pubsub", "sqs")
+            _ONESHOT_IMG = re.compile(
+                r"(^|/)(flyway|liquibase|amacneil/dbmate|dbmate)|"
+                r"migrate/migrate", re.I)
+            _ONESHOT_RESTART = {"no", "none", '"no"', "'no'", "false"}
+
+            def _is_job(s: ServiceInfo) -> bool:
+                cfg = (_compose_svcs.get(s.name) or {}).get("config") or {}
+                if not cfg:
+                    return False
+                _restart = str(cfg.get("restart") or "").strip().lower()
+                _img = str(cfg.get("image") or "")
+                _declared_oneshot = (
+                    _restart in _ONESHOT_RESTART
+                    or bool(_ONESHOT_IMG.search(_img))
+                )
+                if not _declared_oneshot:
+                    return False        # no explicit signal → keep
+                # SERVER evidence overrides the one-shot declaration.
+                if cfg.get("ports"):
+                    return False
+                if s.name.lower() in _dep_in:
+                    return False
+                _deps = [str(d).lower() for d in (cfg.get("depends_on") or [])]
+                if any(any(b in d for b in _BROKER_DEP) for d in _deps):
+                    return False
+                return True
+
+            _svc_only = [s for s in new_services if not _is_job(s)]
+            for s in new_services:
+                if s not in _svc_only:
+                    logger.info(
+                        "[code_intelligence] classified one-shot Job "
+                        "(restart:no / job-image), dropped: %s (%s)",
+                        s.name, s.path,
+                    )
+            if _svc_only:
+                new_services = _svc_only
+
         # ── 2. Architecture type ───────────────────────────────────────────────
-        arch_type = self._normalize_architecture_type("", len(new_services))
+        # Classified later (just before report assembly) once edges,
+        # messaging, and external services are resolved — those are the
+        # real evidence, not a bare service count.
+        arch_type = ArchitectureType.UNKNOWN
 
         # ── 3. has_compose / has_dockerfile / build_tool ──────────────────────
         dockerfile_map = tool_artifacts.get("dockerfile_map") or {}
         has_compose    = bool(tool_artifacts.get("service_names"))
-        has_dockerfile = bool(dockerfile_map) or has_compose
+        discovered_dockerfile = any(
+            isinstance(c, dict) and c.get("has_dockerfile")
+            for c in discovered
+        )
+        has_dockerfile = bool(dockerfile_map) or has_compose or discovered_dockerfile
         compose_path   = "docker-compose.yml" if has_compose else ""
         build_tool     = "docker" if has_dockerfile else ""
 
@@ -2028,6 +2344,7 @@ class CodeIntelligenceAgent(BaseAgent):
             "dockerfile", "makefile", "jinja", "cmake", "shell", "batchfile",
             "css", "scss", "less", "html", "svg", "yaml", "json", "toml",
             "markdown", "text", "nix", "hcl", "terraform",
+            "procfile", "dotenv", "editorconfig", "ignore list", "gitignore",
         }
         api_langs = prefetched_meta.get("languages", {})
         _seen_langs: set[str] = set()
@@ -2162,16 +2479,883 @@ class CodeIntelligenceAgent(BaseAgent):
                     ))
                     existing_config_names.add(str(_svc_name))
 
-        # ── 10. Exposed ports (backfill with language defaults) ────────────────
+        # ── 9b. AST-derived facts (tree-sitter) ────────────────────────────────
+        # Merges precedence: AST > compose env > regex.  AST sees default args
+        # so its required/optional split is the most accurate signal.
+        _ast_services = (ast_facts or {}).get("services") or {}
+        if isinstance(_ast_services, dict) and _ast_services:
+            # Path → ServiceInfo lookup for per-service merging
+            _svc_by_path: dict[str, int] = {}
+            for _i, _s in enumerate(new_services):
+                if _s.path:
+                    _svc_by_path[_s.path.replace("\\", "/").strip("/")] = _i
+
+            for _ast_path, _facts in _ast_services.items():
+                if not isinstance(_facts, dict):
+                    continue
+                _ev = _facts.get("env_vars") or {}
+                for _item in (_ev.get("required") or []):
+                    _n = (_item or {}).get("name")
+                    if _n:
+                        required_env_vars.add(_n)
+                        optional_env_vars.discard(_n)  # AST evidence of no default wins
+                for _item in (_ev.get("optional") or []):
+                    _n = (_item or {}).get("name")
+                    if _n and _n not in required_env_vars:
+                        optional_env_vars.add(_n)
+
+                # Per-service merge: ports, framework
+                _key = _ast_path.replace("\\", "/").strip("/")
+                _idx = _svc_by_path.get(_key)
+                if _idx is None:
+                    continue
+                _svc = new_services[_idx]
+                _ast_ports = [
+                    int(p.get("value")) for p in (_facts.get("ports") or [])
+                    if isinstance(p, dict) and isinstance(p.get("value"), int)
+                ]
+                if _ast_ports:
+                    _merged_ports = list(_svc.exposed_ports or [])
+                    for _p in _ast_ports:
+                        if _p not in _merged_ports:
+                            _merged_ports.append(_p)
+                    _svc = _svc.model_copy(update={"exposed_ports": _merged_ports})
+
+                # Framework: AST wins when it found one and service didn't have one
+                _ast_fws = _facts.get("frameworks") or []
+                if not _svc.framework and _ast_fws:
+                    _fw_name = (_ast_fws[0] or {}).get("name")
+                    if _fw_name:
+                        _svc = _svc.model_copy(update={"framework": _fw_name})
+
+                new_services[_idx] = _svc
+
+            # Refresh top-level frameworks dict so AST-detected frameworks
+            # appear at the report level too.
+            for _s in new_services:
+                if _s.framework and _s.language:
+                    _framework_sets.setdefault(_s.language, set()).add(_s.framework)
+            frameworks = {
+                lang: ", ".join(sorted(vals))
+                for lang, vals in _framework_sets.items()
+                if vals
+            }
+
+        # ── 9c. SCIP-derived facts (symbol + xref graph) ───────────────────────
+        # Augments the report with SCIP signals — most don't replace AST/regex
+        # data, they add structural truth: entry modules, dead deps, cloud-SDK
+        # call sites with caller granularity, and an import graph that downstream
+        # synthesizers (Dockerfile CMD, Terraform IAM scoping) can consume.
+        _scip_services = (scip_facts or {}).get("services") or {}
+        if isinstance(_scip_services, dict) and _scip_services:
+            _svc_by_path: dict[str, int] = {}
+            for _i, _s in enumerate(new_services):
+                if _s.path:
+                    _svc_by_path[_s.path.replace("\\", "/").strip("/")] = _i
+
+            for _scip_path, _facts in _scip_services.items():
+                if not isinstance(_facts, dict) or not _facts.get("indexer_ok"):
+                    continue
+
+                # Cloud SDK call sites → mark service as needing the provider.
+                # Each site is (provider, symbol, file, line, caller); we just
+                # need provider-level presence for now (Terraform synthesis
+                # picks the actual IAM scope later from the call-site list).
+                _key = _scip_path.replace("\\", "/").strip("/")
+                _idx = _svc_by_path.get(_key)
+                if _idx is None:
+                    continue
+                _svc = new_services[_idx]
+
+                # Refine primary_entry_module using AST framework data:
+                # for FastAPI / Flask / Express / etc., the *runtime* entry
+                # is wherever the framework is instantiated, not just the
+                # file with no incoming imports.  SCIP's primary_entry was
+                # picking `app/initial_data.py` because `app/main.py` is
+                # imported by tests, so it didn't qualify as an "entry
+                # module" in the no-incoming-imports sense.
+                _scip_primary = _facts.get("primary_entry_module")
+                _ast_svc = (
+                    (ast_facts or {}).get("services") or {}
+                ).get(_scip_path) or {}
+                _fw_files = [
+                    fw.get("file") for fw in (_ast_svc.get("frameworks") or [])
+                    if isinstance(fw, dict) and fw.get("file")
+                ]
+                # Prefer AST-framework file over SCIP's heuristic pick.
+                _primary = _fw_files[0] if _fw_files else _scip_primary
+
+                # Populate the typed CodeAnalysis submodel on the service.
+                # (Replaces the older `dependencies["__scip__"]` JSON-string
+                # hack — downstream synthesizers now get a typed object.)
+                from backend.shared.schemas.pipeline_state import CodeAnalysis
+                _code_analysis = CodeAnalysis(
+                    language               = _facts.get("language") or "",
+                    files_indexed          = _facts.get("files_indexed", 0),
+                    indexer_duration_ms    = _facts.get("duration_ms", 0),
+                    own_package            = _facts.get("own_package") or "",
+                    primary_entry_module   = _primary,
+                    entry_modules          = list(_facts.get("entry_modules") or []),
+                    external_packages      = list(_facts.get("external_packages") or []),
+                    dead_deps              = list(_facts.get("dead_deps") or []),
+                    import_edge_count      = _facts.get("import_edge_count", 0),
+                    cloud_sdk_call_count   = len(_facts.get("cloud_sdk_call_sites") or []),
+                    call_graph_edges       = _facts.get("call_graph_edge_count", 0),
+                )
+                new_services[_idx] = _svc.model_copy(update={
+                    "code_analysis": _code_analysis,
+                })
+
+        # ── 9d. Config-file facts (Phase 3) ────────────────────────────────────
+        # Spring application.yml/properties, package.json scripts, .env
+        # files, Procfile.  Merge precedence: AST > SCIP > config > regex.
+        # Config files contribute facts AST can't see (Spring's server.port
+        # lives in YAML, not Java code).  Now also carries
+        # `ports` entries extracted from start/dev/serve script commands
+        # via `_extract_port_from_command` (see config_parser.py).
+        _cfg_services = (config_facts or {}).get("services") or {}
+        _config_health_hint: str | None = None
+        if isinstance(_cfg_services, dict) and _cfg_services:
+            _svc_by_path_cfg: dict[str, int] = {}
+            for _i, _s in enumerate(new_services):
+                if _s.path:
+                    _svc_by_path_cfg[_s.path.replace("\\", "/").strip("/")] = _i
+
+            _CFG_EXT_TYPE: dict[str, ExternalServiceType] = {
+                "database":   ExternalServiceType.DATABASE,
+                "cache":      ExternalServiceType.CACHE,
+                "messaging":  ExternalServiceType.QUEUE,
+                "search":     ExternalServiceType.SEARCH,
+                "storage":    ExternalServiceType.STORAGE,
+                "monitoring": ExternalServiceType.MONITORING,
+                "tracing":    ExternalServiceType.TRACING,
+            }
+
+            for _cfg_path, _cfacts in _cfg_services.items():
+                if not isinstance(_cfacts, dict) or _cfacts.get("error"):
+                    continue
+
+                # Spring placeholder refs `${POSTGRES_HOST:localhost}` →
+                # env var with default = optional, no default = required.
+                for _ref in (_cfacts.get("env_refs") or []):
+                    _n = (_ref or {}).get("name")
+                    if not _n:
+                        continue
+                    _d = _ref.get("default")
+                    if _d is not None:
+                        if _n not in required_env_vars:
+                            optional_env_vars.add(_n)
+                    else:
+                        required_env_vars.add(_n)
+                        optional_env_vars.discard(_n)
+
+                # `.env` / `.env.example` keys.  Empty value → likely secret
+                # placeholder (required).  Concrete value → optional.
+                for _n, _v in (_cfacts.get("env_examples") or {}).items():
+                    if _n in required_env_vars or _n in optional_env_vars:
+                        continue
+                    if _v == "":
+                        required_env_vars.add(_n)
+                    else:
+                        optional_env_vars.add(_n)
+
+                # External services from Spring config (datasource, redis,
+                # kafka, etc.) — merged into the existing ext_svcs list.
+                for _ext in (_cfacts.get("external_services") or []):
+                    _t = (_ext or {}).get("type")
+                    _sub = (_ext or {}).get("subtype")
+                    _ext_type = _CFG_EXT_TYPE.get(str(_t).lower()) if _t else None
+                    if _ext_type is None:
+                        continue
+                    _ext_name = (_sub or _t or "").strip().lower()
+                    if not _ext_name or _ext_name in existing_ext:
+                        continue
+                    ext_svcs.append(ExternalService(
+                        type=_ext_type, name=_ext_name, version="",
+                    ))
+                    existing_ext.add(_ext_name)
+
+                # Spring actuator → /actuator/health (Step 14 consults this).
+                _mgmt = _cfacts.get("management") or {}
+                _endpoints = _mgmt.get("endpoints_exposed") or []
+                if "health" in _endpoints or "*" in _endpoints:
+                    _config_health_hint = "/actuator/health"
+
+                # Per-service: merge ports + fill start/build commands.
+                _key = _cfg_path.replace("\\", "/").strip("/")
+                _idx = _svc_by_path_cfg.get(_key)
+                if _idx is None:
+                    continue
+                _svc = new_services[_idx]
+                _updates: dict[str, Any] = {}
+
+                # Ports — includes both YAML-derived (server.port) AND
+                # command-derived (parsed from package.json scripts /
+                # Procfile entries by config_parser).
+                _cfg_ports = [
+                    p["value"] for p in (_cfacts.get("ports") or [])
+                    if isinstance(p, dict) and isinstance(p.get("value"), int)
+                ]
+                if _cfg_ports:
+                    _merged_ports = list(_svc.exposed_ports or [])
+                    for _p in _cfg_ports:
+                        if _p not in _merged_ports:
+                            _merged_ports.append(_p)
+                    _updates["exposed_ports"] = _merged_ports
+
+                _scripts = _cfacts.get("scripts") or {}
+                _start_cmd = (
+                    _scripts.get("start") or _scripts.get("serve")
+                    or _scripts.get("run") or ""
+                ).strip()
+                _build_cmd = (_scripts.get("build") or "").strip()
+                if _start_cmd and not (_svc.start_command or "").strip():
+                    _updates["start_command"] = _start_cmd
+                if _start_cmd and not (_svc.entry_point or "").strip():
+                    _updates["entry_point"] = _start_cmd
+                if _build_cmd and not (_svc.build_command or "").strip():
+                    _updates["build_command"] = _build_cmd
+
+                if _updates:
+                    new_services[_idx] = _svc.model_copy(update=_updates)
+
+        # ── 9d-2. Env-var-prefix → external service inference ──────────────────
+        # syft/compose/Spring-config only populate external_services for
+        # specific stacks.  A FastAPI/Express/Go app that talks to Postgres
+        # via `DATABASE_URL` / `POSTGRES_HOST` env vars otherwise yields an
+        # empty external_services — which would make the Terraform/K8s
+        # synthesizer omit the managed DB entirely.  This pass infers the
+        # dependency *category + engine* purely from env-var naming
+        # conventions, which works for every language/framework.  It does
+        # NOT extract host/port (deferred — the synthesizer provisions a
+        # fresh resource and injects the new endpoint; it doesn't reuse the
+        # app's current connection target).
+        #
+        # Rules are ordered most-specific-first; first match wins per var.
+        # (prefix-or-substring, ExternalServiceType, subtype)
+        _ENV_EXT_RULES: list[tuple[str, "ExternalServiceType", str]] = [
+            # Databases — engine matters for Terraform resource selection
+            ("POSTGRES",     ExternalServiceType.DATABASE, "postgres"),
+            ("POSTGRESQL",   ExternalServiceType.DATABASE, "postgres"),
+            ("PGHOST",       ExternalServiceType.DATABASE, "postgres"),
+            ("PGUSER",       ExternalServiceType.DATABASE, "postgres"),
+            ("PGDATABASE",   ExternalServiceType.DATABASE, "postgres"),
+            ("MYSQL",        ExternalServiceType.DATABASE, "mysql"),
+            ("MARIADB",      ExternalServiceType.DATABASE, "mysql"),
+            ("MONGO",        ExternalServiceType.DATABASE, "mongodb"),
+            ("MONGODB",      ExternalServiceType.DATABASE, "mongodb"),
+            ("COCKROACH",    ExternalServiceType.DATABASE, "cockroachdb"),
+            ("MSSQL",        ExternalServiceType.DATABASE, "sqlserver"),
+            ("SQLSERVER",    ExternalServiceType.DATABASE, "sqlserver"),
+            ("ORACLE_",      ExternalServiceType.DATABASE, "oracle"),
+            ("CASSANDRA",    ExternalServiceType.DATABASE, "cassandra"),
+            ("DYNAMODB",     ExternalServiceType.DATABASE, "dynamodb"),
+            ("COSMOS",       ExternalServiceType.DATABASE, "cosmosdb"),
+            # Generic DATABASE_URL — engine unknown; classify by scheme later
+            # if we ever sweep connection strings.  For now: DATABASE.
+            ("DATABASE_URL", ExternalServiceType.DATABASE, ""),
+            ("DB_HOST",      ExternalServiceType.DATABASE, ""),
+            ("DB_PORT",      ExternalServiceType.DATABASE, ""),
+            # Cache / in-memory
+            ("REDIS",        ExternalServiceType.CACHE, "redis"),
+            ("VALKEY",       ExternalServiceType.CACHE, "valkey"),
+            ("MEMCACHED",    ExternalServiceType.CACHE, "memcached"),
+            ("ELASTICACHE",  ExternalServiceType.CACHE, "redis"),
+            # Message brokers / queues
+            ("KAFKA",        ExternalServiceType.QUEUE, "kafka"),
+            ("RABBITMQ",     ExternalServiceType.QUEUE, "rabbitmq"),
+            ("AMQP",         ExternalServiceType.QUEUE, "rabbitmq"),
+            ("NATS",         ExternalServiceType.QUEUE, "nats"),
+            ("SQS_",         ExternalServiceType.QUEUE, "sqs"),
+            ("SNS_",         ExternalServiceType.QUEUE, "sns"),
+            ("PUBSUB",       ExternalServiceType.QUEUE, "gcp-pubsub"),
+            ("EVENTHUB",     ExternalServiceType.QUEUE, "azure-eventhub"),
+            ("SERVICEBUS",   ExternalServiceType.QUEUE, "azure-servicebus"),
+            # Object / blob storage
+            ("S3_",          ExternalServiceType.STORAGE, "s3"),
+            ("AWS_S3",       ExternalServiceType.STORAGE, "s3"),
+            ("BUCKET",       ExternalServiceType.STORAGE, "s3"),
+            ("GCS_",         ExternalServiceType.STORAGE, "gcs"),
+            ("AZURE_STORAGE", ExternalServiceType.STORAGE, "azure-blob"),
+            ("BLOB_",        ExternalServiceType.STORAGE, "azure-blob"),
+            ("MINIO",        ExternalServiceType.STORAGE, "s3"),
+            # Search
+            ("ELASTICSEARCH", ExternalServiceType.SEARCH, "elasticsearch"),
+            ("OPENSEARCH",   ExternalServiceType.SEARCH, "opensearch"),
+            ("ALGOLIA",      ExternalServiceType.SEARCH, "algolia"),
+            ("MEILISEARCH",  ExternalServiceType.SEARCH, "meilisearch"),
+            # Email
+            ("SMTP",         ExternalServiceType.EMAIL, "smtp"),
+            ("SENDGRID",     ExternalServiceType.EMAIL, "sendgrid"),
+            ("MAILGUN",      ExternalServiceType.EMAIL, "mailgun"),
+            ("SES_",         ExternalServiceType.EMAIL, "ses"),
+            ("POSTMARK",     ExternalServiceType.EMAIL, "postmark"),
+            # Monitoring / tracing
+            ("SENTRY",       ExternalServiceType.MONITORING, "sentry"),
+            ("DATADOG",      ExternalServiceType.MONITORING, "datadog"),
+            ("NEWRELIC",     ExternalServiceType.MONITORING, "newrelic"),
+            ("NEW_RELIC",    ExternalServiceType.MONITORING, "newrelic"),
+            ("PROMETHEUS",   ExternalServiceType.MONITORING, "prometheus"),
+            ("GRAFANA",      ExternalServiceType.MONITORING, "grafana"),
+            ("OTEL_",        ExternalServiceType.TRACING, "opentelemetry"),
+            ("JAEGER",       ExternalServiceType.TRACING, "jaeger"),
+            ("ZIPKIN",       ExternalServiceType.TRACING, "zipkin"),
+        ]
+
+        # A CONCRETE datastore (compose / Step-9d / config — `source` not
+        # `env-prefix:`) is authoritative.  An env-prefix heuristic for
+        # the SAME datastore type is then redundant and would create a
+        # duplicate ExternalService + duplicate PVC under a different
+        # name (otel-demo: `astronomy-db` vs env `POSTGRES_*`,
+        # `valkey-cart` vs `VALKEY_*`).  Suppress the generic env-prefix
+        # entry unless it is a demonstrably DIFFERENT named store (both
+        # subtypes known and disjoint — e.g. a concrete mysql + env
+        # POSTGRES_*).  Repos with NO concrete store (FastAPI: postgres
+        # only via POSTGRES_*) are unaffected — nothing to dedup against.
+        _DATASTORE_TYPES = {"database", "cache", "queue", "search"}
+        _concrete_ds: dict[str, set[str]] = {}
+        for _e in ext_svcs:
+            if (getattr(_e, "source", "") or "").startswith("env-prefix:"):
+                continue
+            _t = str(_e.type.value if hasattr(_e.type, "value")
+                     else _e.type).lower()
+            if _t in _DATASTORE_TYPES:
+                _concrete_ds.setdefault(_t, set()).add(
+                    (getattr(_e, "subtype", "") or "").lower())
+
+        # Build the full env-var inventory: required + optional (these already
+        # fold in AST `os.getenv`, Spring `${...}`, .env keys, regex scan).
+        _all_env_vars = set(required_env_vars) | set(optional_env_vars)
+        for _ev in _all_env_vars:
+            _ev_up = (_ev or "").upper()
+            if not _ev_up:
+                continue
+            for _needle, _etype, _esub in _ENV_EXT_RULES:
+                if _needle in _ev_up:
+                    # Dedup key: prefer subtype when known, else the
+                    # category — mirrors how Step 9d / Step 5 name entries.
+                    _name = (_esub or _etype.value).lower()
+                    if _name in existing_ext:
+                        break
+                    # Suppress when a concrete same-type store already
+                    # exists (unless this is a distinct named store).
+                    _tn = (_etype.value if hasattr(_etype, "value")
+                           else str(_etype)).lower()
+                    if _tn in _concrete_ds:
+                        _seen = _concrete_ds[_tn]
+                        _es = (_esub or "").lower()
+                        _distinct = (bool(_es) and "" not in _seen
+                                     and _es not in _seen)
+                        if not _distinct:
+                            break
+                    ext_svcs.append(ExternalService(
+                        type=_etype, name=_name, version="",
+                        subtype=_esub, source=f"env-prefix:{_needle}",
+                    ))
+                    existing_ext.add(_name)
+                    break  # first matching rule wins for this env var
+
+        # ── 9e. Existing-Dockerfile facts (authoritative when present) ─────────
+        # Parse the Dockerfile content the upstream service discovery already
+        # collected.  The Dockerfile is THE most authoritative source for
+        # `base_image`, `exposed_ports`, and runtime `CMD`/`ENTRYPOINT`
+        # whenever a repo ships one — because the operator already committed
+        # to those values.  When no Dockerfile is present (the
+        # IaC-from-scratch case), this step is a no-op and the framework /
+        # language defaults from Step 10 take over.
+        report_base_image: str = ""
+        # Dockerfile path captured when Step 9e successfully parses one —
+        # the Step-19 fallback used dockerfile_map which is empty on the
+        # sandbox-parse path.  {service_name: rel_dockerfile_path}.
+        report_dockerfile_path: str = ""
+        _parsed_df_paths: dict[str, str] = {}
+        if parsed_service_data:
+            try:
+                from backend.orchestrator.agents.code_intelligence.dockerfile_parser import (
+                    parse_dockerfile, derive_runtime_command,
+                )
+            except Exception as _exc:
+                logger.warning("[code_intelligence] dockerfile_parser import failed: %r", _exc)
+                parse_dockerfile = None  # type: ignore
+                derive_runtime_command = None  # type: ignore
+
+            if parse_dockerfile is not None:
+                _svc_by_name: dict[str, int] = {
+                    s.name: i for i, s in enumerate(new_services)
+                }
+                for _svc_name, _det in parsed_service_data.items():
+                    if not isinstance(_det, dict):
+                        continue
+                    _df_content = _det.get("dockerfile", "")
+                    if not _df_content:
+                        continue
+                    try:
+                        _df = parse_dockerfile(_df_content)
+                    except Exception as _exc:
+                        logger.warning(
+                            "[code_intelligence] dockerfile parse failed for %s: %r",
+                            _svc_name, _exc,
+                        )
+                        continue
+
+                    _idx = _svc_by_name.get(_svc_name)
+                    if _idx is None:
+                        continue
+                    _svc = new_services[_idx]
+                    _updates: dict[str, Any] = {}
+
+                    # EXPOSE — authoritative.  Prepend to existing exposed_ports
+                    # so synthesizer sees the operator-chosen port first.
+                    if _df.get("exposed_ports"):
+                        _merged_ports = list(_df["exposed_ports"])
+                        for _p in (_svc.exposed_ports or []):
+                            if _p not in _merged_ports:
+                                _merged_ports.append(_p)
+                        _updates["exposed_ports"] = _merged_ports
+
+                    # CMD/ENTRYPOINT — fill if not already set
+                    _runtime_cmd = derive_runtime_command(_df) if derive_runtime_command else ""
+                    if _runtime_cmd:
+                        if not (_svc.entry_point or "").strip():
+                            _updates["entry_point"] = _runtime_cmd
+                        if not (_svc.start_command or "").strip():
+                            _updates["start_command"] = _runtime_cmd
+
+                    if _updates:
+                        new_services[_idx] = _svc.model_copy(update=_updates)
+
+                    # Populate the typed DockerfileFacts submodel on the
+                    # service (replaces the older __dockerfile__ JSON hack).
+                    from backend.shared.schemas.pipeline_state import DockerfileFacts
+                    _df_facts = DockerfileFacts(
+                        base_image    = _df.get("base_image", "") or "",
+                        builder_image = _df.get("builder_image", "") or "",
+                        is_multistage = bool(_df.get("is_multistage", False)),
+                        stages        = list(_df.get("stages") or []),
+                        exposed_ports = list(_df.get("exposed_ports") or []),
+                        workdir       = _df.get("workdir", "") or "",
+                        user          = _df.get("user", "") or "",
+                        healthcheck   = _df.get("healthcheck", "") or "",
+                        cmd           = _df.get("cmd", "") or "",
+                        entrypoint    = _df.get("entrypoint", "") or "",
+                        env           = dict(_df.get("env") or {}),
+                        args          = dict(_df.get("args") or {}),
+                    )
+                    new_services[_idx] = new_services[_idx].model_copy(update={
+                        "dockerfile_facts": _df_facts,
+                    })
+
+                    # Top-level base_image: prefer the primary service's
+                    # runtime image.  We pick the first service with a
+                    # detected base_image as a representative.
+                    if not report_base_image and _df.get("base_image"):
+                        report_base_image = _df["base_image"]
+
+                    # Record this service's Dockerfile path.  On the
+                    # sandbox-parse path `dockerfile_map` is empty, so the
+                    # Step-19 fallback produced "" even though the file
+                    # parsed fine.  Step 19 resolves primary preference
+                    # from this map.
+                    _mi = _svc_by_name.get(_svc_name)
+                    if _mi is not None:
+                        _sp = (new_services[_mi].path or "").strip("/")
+                        _dfp = (f"{_sp}/Dockerfile" if _sp else "Dockerfile")
+                        _parsed_df_paths[new_services[_mi].name] = _dfp
+                        if not report_dockerfile_path:
+                            report_dockerfile_path = _dfp
+
+        # ── 9f. Cross-service edges (Phase 4: semgrep + host resolver) ─────────
+        # Resolve raw semgrep findings to either:
+        #   - direct edges (HTTP/gRPC) → appended to fixed_edges
+        #   - messaging topology (Kafka pub/sub) → stashed for later
+        # The resolver also tries to infer A→B from matching pub/sub topic
+        # names, which lets the K8s synthesizer add NetworkPolicy + topic
+        # provisioning even when there's no direct call.
+        messaging_topology: list[dict] = []
+        unresolved_edge_findings: list[dict] = []
+        if isinstance(edge_facts, dict) and edge_facts.get("services"):
+            try:
+                from backend.orchestrator.agents.code_intelligence.edge_resolver import (
+                    resolve_edge_findings,
+                )
+                # Build path → name mapping from the services we already know
+                _services_by_path: dict[str, str] = {}
+                for _s in new_services:
+                    if _s.path:
+                        _services_by_path[_s.path.replace("\\", "/").strip("/")] = _s.name
+                    # Also map "." for root-located services so the
+                    # resolver can find single-service repos.
+                    if not _s.path and _s.name:
+                        _services_by_path["."] = _s.name
+
+                direct_edges, messaging_topology, unresolved_edge_findings = (
+                    resolve_edge_findings(edge_facts, _services_by_path)
+                )
+
+                # De-dup against compose-derived fixed_edges by (from, to, protocol)
+                _existing_keys = {
+                    (e.service_from, e.service_to,
+                     getattr(e, "protocol", "") or "http")
+                    for e in fixed_edges
+                }
+                for e in direct_edges:
+                    _key = (e["from"], e["to"], e["protocol"])
+                    if _key in _existing_keys:
+                        continue
+                    try:
+                        fixed_edges.append(ServiceEdge(
+                            service_from=e["from"],
+                            service_to=e["to"],
+                            protocol=e["protocol"],
+                            # Default heuristic frequency; refined later by
+                            # workload-profile inference.  is_critical=True if
+                            # protocol is grpc (typically backbone calls).
+                            frequency_per_sec=1.0,
+                            is_critical=(e["protocol"] == "grpc"),
+                        ))
+                        _existing_keys.add(_key)
+                    except Exception as _exc:
+                        logger.warning(
+                            "[code_intelligence] failed to build ServiceEdge from %r: %r",
+                            e, _exc,
+                        )
+
+                logger.info(
+                    "[code_intelligence] resolved edges: direct=%d messaging=%d unresolved=%d",
+                    len(direct_edges), len(messaging_topology),
+                    len(unresolved_edge_findings),
+                )
+            except Exception as _exc:
+                logger.warning(
+                    "[code_intelligence] edge resolution failed: %r", _exc,
+                )
+
+        # ── 9f-2. Messaging topology from BROKER edges (P2) ───────────────────
+        # resolve_edge_findings only yields messaging_topology from
+        # semgrep code patterns, which miss polyglot brokers (otel-demo:
+        # Go/.NET/Kotlin Kafka clients → 0 topics despite real
+        # accounting/checkout/fraud-detection→kafka edges).  Synthesize
+        # deterministically from the STRUCTURAL broker edges we already
+        # have: a service connected to a queue/broker is a participant.
+        # Direction (produce vs consume) is only filled when the edge
+        # carries that hint; otherwise the service is an honest
+        # orphan_endpoint (side unknown) — the synthesizer still gets
+        # broker provisioning + NetworkPolicy from this.  Activates only
+        # when a broker exists, so non-broker repos are unaffected.
+        try:
+            _broker_proto: dict[str, str] = {}   # broker svc name → protocol
+            for _x in ext_svcs:
+                _xt = str(_x.type.value if hasattr(_x.type, "value")
+                          else _x.type).lower()
+                if _xt == "queue":
+                    _broker_proto[_x.name.lower()] = (
+                        (getattr(_x, "subtype", "") or "kafka").lower())
+            _PUBSUB_PROTOS = {
+                "kafka", "rabbitmq", "amqp", "nats", "sqs", "sns",
+                "pubsub", "eventhub", "servicebus", "pulsar", "queue",
+            }
+
+            # Harvest per-service produce/consume DIRECTION from the
+            # semgrep edge findings.  These rules match polyglot Kafka
+            # clients (otel-demo: checkout→publish, accounting→subscribe)
+            # but the resolver discards them because the topic name is a
+            # variable, not a literal.  We don't need the topic to know
+            # the SIDE — use the direction to split pub/sub instead of
+            # dumping every broker participant into orphan_endpoints.
+            _sem_dir: dict[str, set[str]] = {}
+            if isinstance(edge_facts, dict):
+                _spaths = sorted(
+                    ((s.path or "").replace("\\", "/").strip("/"), s.name)
+                    for s in new_services if (s.path or "")
+                )
+
+                def _svc_of(_fp: str) -> str:
+                    # edge_finder reports ABSOLUTE files
+                    # (/repo/src/accounting/Consumer.cs) while service
+                    # paths are repo-relative (src/accounting) — same
+                    # mismatch route_resolver._is_registered handles.
+                    # Match the service path as a path-segment-aligned
+                    # substring; prefer the most specific (longest).
+                    _fp = "/" + (_fp or "").replace("\\", "/").strip("/")
+                    _best, _bn = "", ""
+                    for _p, _n in _spaths:
+                        if not _p:
+                            continue
+                        if (_fp.endswith("/" + _p)
+                                or ("/" + _p + "/") in _fp) \
+                                and len(_p) > len(_best):
+                            _best, _bn = _p, _n
+                    return _bn
+
+                for _sk, _eb in (edge_facts.get("services") or {}).items():
+                    if not isinstance(_eb, dict):
+                        continue
+                    for _f in (_eb.get("findings") or []):
+                        if not isinstance(_f, dict):
+                            continue
+                        _fp = (_f.get("protocol") or "").lower()
+                        _fd = (_f.get("direction") or "").lower()
+                        if (_fp not in _PUBSUB_PROTOS
+                                or _fd not in ("publish", "subscribe")):
+                            continue
+                        _sv = _svc_of(_f.get("file") or "")
+                        if _sv:
+                            _sem_dir.setdefault(_sv, set()).add(_fd)
+
+            _existing_topics = {
+                (str(t.get("topic", "")).lower(), str(t.get("protocol", "")).lower())
+                for t in (messaging_topology or [])
+                if isinstance(t, dict)
+            }
+            # broker name → {"pub":set, "sub":set, "any":set}
+            _btopo: dict[tuple[str, str], dict[str, set]] = {}
+            for _e in fixed_edges:
+                _ef = (_e.service_from or "")
+                _et = (_e.service_to or "")
+                _ep = (getattr(_e, "protocol", "") or "").lower()
+                _ecp = (getattr(_e, "communication_pattern", "") or "").lower()
+                # Identify the broker side + protocol.
+                _broker = ""
+                if _et.lower() in _broker_proto:
+                    _broker, _part = _et, _ef
+                elif _ef.lower() in _broker_proto:
+                    _broker, _part = _ef, _et
+                elif _ep in _PUBSUB_PROTOS and _et:
+                    _broker, _part = _et, _ef
+                if not _broker or not _part:
+                    continue
+                _proto = (_broker_proto.get(_broker.lower())
+                          or (_ep if _ep in _PUBSUB_PROTOS else "kafka"))
+                if _proto == "queue":
+                    _proto = "kafka"
+                _key = (_broker.lower(), _proto)
+                if _key in _existing_topics:
+                    continue
+                _slot = _btopo.setdefault(
+                    _key, {"pub": set(), "sub": set(), "any": set()})
+                # Prefer the semgrep-captured direction (authoritative —
+                # it saw the actual produce/consume call); fall back to
+                # the structural-edge keyword heuristic; else orphan.
+                _pd = (_sem_dir.get(_part)
+                       or _sem_dir.get(_part.lower()) or set())
+                _blob = (_ep + " " + _ecp)
+                if _pd:
+                    if "publish" in _pd:
+                        _slot["pub"].add(_part)
+                    if "subscribe" in _pd:
+                        _slot["sub"].add(_part)
+                elif any(k in _blob for k in ("produc", "publish", "pub_", "sink", "egress")):
+                    _slot["pub"].add(_part)
+                elif any(k in _blob for k in ("consum", "subscrib", "sub_", "source", "ingress")):
+                    _slot["sub"].add(_part)
+                else:
+                    _slot["any"].add(_part)
+
+            def _mk_eps(names):
+                return [{"service": n, "file": "", "line": 0}
+                        for n in sorted(names)]
+
+            for (_brk, _proto), _slot in _btopo.items():
+                # A participant seen on a specific side shouldn't also be
+                # double-listed as orphan.
+                _known = _slot["pub"] | _slot["sub"]
+                _orph = _slot["any"] - _known
+                if not (_slot["pub"] or _slot["sub"] or _orph):
+                    continue
+                messaging_topology.append({
+                    "topic":            _brk,   # broker-level (no topic name from structural edges)
+                    "protocol":         _proto,
+                    "publishers":       _mk_eps(_slot["pub"]),
+                    "subscribers":      _mk_eps(_slot["sub"]),
+                    "orphan_endpoints": _mk_eps(_orph),
+                })
+            if _btopo:
+                logger.info(
+                    "[code_intelligence] messaging fallback: +%d broker topic(s) "
+                    "(%s)", len(_btopo),
+                    ", ".join(f"{b}:{p}" for b, p in _btopo),
+                )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] messaging fallback failed: %r", _exc,
+            )
+
+        # ── 9g. Route extraction (Phase 6A: real Ingress + probe paths) ───────
+        # Resolve raw route_finder findings into a per-service route table,
+        # an Ingress path prefix, and a health endpoint.  This is the
+        # authoritative source for those over the topology-derived guesses.
+        report_route_table: list[RouteInfo] = []
+        _route_by_name: dict[str, dict] = {}   # service_name → resolved blob
+        _route_health_hint: str | None = None
+        if isinstance(route_facts, dict) and route_facts.get("services"):
+            try:
+                from backend.orchestrator.agents.code_intelligence.route_resolver import (
+                    resolve_routes,
+                )
+                _rr = resolve_routes(route_facts, scip_facts or {})
+                # route_facts is keyed by service PATH (paths_to_scan);
+                # map back to service name like Step 9f does.
+                _path_to_name: dict[str, str] = {}
+                for _s in new_services:
+                    _pp = (_s.path or "").replace("\\", "/").strip("/")
+                    _path_to_name[_pp] = _s.name
+                    if not _s.path:
+                        _path_to_name["."] = _s.name
+                # Canonicalize the repo-ROOT scan key.  route_facts keys a
+                # root-located service "."; that service may carry path
+                # "."/"" (or, if discovery mis-stored it, its name) so the
+                # bare "." would otherwise orphan its routes.  Resolve the
+                # root service deterministically: the one whose path is
+                # ""/".", else the single service NOT matched by any
+                # subdir scan key.  Alias both "" and "." to it so its
+                # routes attribute to the real name (e.g. "proshop"), and
+                # ingress/health/SPA→API all agree.
+                _root_name = next(
+                    (s.name for s in new_services
+                     if (s.path or "").replace("\\", "/").strip("/")
+                     in ("", ".")),
+                    None,
+                )
+                if _root_name is None:
+                    _scan_keys = {
+                        (k or "").strip("/")
+                        for k in (_rr.get("by_service") or {})
+                    }
+                    _unclaimed = [
+                        s.name for s in new_services
+                        if (s.path or "").replace("\\", "/").strip("/")
+                        not in _scan_keys
+                    ]
+                    if len(_unclaimed) == 1:
+                        _root_name = _unclaimed[0]
+                if _root_name:
+                    _path_to_name.setdefault(".", _root_name)
+                    _path_to_name.setdefault("", _root_name)
+                # A PURE client-side SPA (CRA React / Vue / Angular /
+                # Svelte / Preact / Solid / Gatsby / Vite) exposes no
+                # server endpoints — semgrep's "routes" there are
+                # React-Router-style `<Route path=…>` client declarations,
+                # not deployable HTTP routes.  Skip them so they don't
+                # pollute the route table / health / ingress.  SSR meta-
+                # frameworks (Next.js, Nuxt, SvelteKit, Remix, Astro) DO
+                # serve routes and are deliberately NOT skipped.
+                _PURE_SPA = ("react", "vue", "angular", "svelte", "preact",
+                             "solid", "ember", "gatsby", "vite",
+                             "create-react-app", "backbone", "alpine")
+                _SSR_KEEP = ("next", "nuxt", "sveltekit", "remix", "astro",
+                             "express", "koa", "fastify", "hapi", "nest")
+                _pure_spa_names = {
+                    s.name for s in new_services
+                    if (lambda fw: any(t in fw for t in _PURE_SPA)
+                        and not any(t in fw for t in _SSR_KEEP))
+                       ((s.framework or "").lower())
+                }
+                for _svc_key, _blob in (_rr.get("by_service") or {}).items():
+                    _norm = _svc_key.strip("/") if _svc_key != "." else "."
+                    _sname = (_path_to_name.get(_norm)
+                              or _path_to_name.get(_svc_key)
+                              or (new_services[0].name
+                                  if len(new_services) == 1 else _svc_key))
+                    if _sname in _pure_spa_names:
+                        logger.info(
+                            "[code_intelligence] skipped %d client-side "
+                            "route(s) for SPA frontend %r (not server "
+                            "endpoints)", len(_blob.get("routes") or []),
+                            _sname,
+                        )
+                        continue
+                    _route_by_name[_sname] = _blob
+                    for _r in (_blob.get("routes") or []):
+                        report_route_table.append(RouteInfo(
+                            service_name=_sname,
+                            method=_r.get("method") or "any",
+                            path=_r.get("path") or "/",
+                            file=_r.get("file") or "",
+                            line=_r.get("line") or 0,
+                            is_health=bool(_r.get("is_health")),
+                            registered=bool(_r.get("registered", True)),
+                        ))
+                # Pick a global health hint: prefer the primary web/app
+                # service's health path, else any service's.
+                for _s in new_services:
+                    _b = _route_by_name.get(_s.name)
+                    if _b and _b.get("health_path"):
+                        _route_health_hint = _b["health_path"]
+                        break
+                if not _route_health_hint:
+                    for _b in _route_by_name.values():
+                        if _b.get("health_path"):
+                            _route_health_hint = _b["health_path"]
+                            break
+                logger.info(
+                    "[code_intelligence] routes: services=%d total=%d health=%r",
+                    len(_route_by_name), len(report_route_table),
+                    _route_health_hint,
+                )
+            except Exception as _exc:
+                logger.warning(
+                    "[code_intelligence] route resolution failed: %r", _exc,
+                )
+
+        # ── 10. Exposed ports (framework-default → language-default fallback) ─
+        # Framework-default ports are MUCH more accurate than the generic
+        # language fallback below.  e.g. FastAPI's actual default is 8000,
+        # not 8080; Vite is 5173, not 3000; Echo is 1323, etc.
+        _FRAMEWORK_PORT: dict[str, int] = {
+            # Python web frameworks
+            "FastAPI": 8000, "Flask": 5000, "Django": 8000, "Quart": 5000,
+            "Sanic": 8000, "Starlette": 8000, "Bottle": 8080, "Tornado": 8888,
+            "Falcon": 8000,
+            # Node web frameworks.  Express/Koa/Fastify/Hapi have NO
+            # built-in port (the app picks one, conventionally via
+            # process.env.PORT) — the de-facto MERN/tutorial default is
+            # 5000, which also keeps a backend off the frontend dev
+            # ports (React 3000, Vite 5173) it's usually co-located with.
+            "Express": 5000, "Fastify": 5000, "Koa": 5000, "Hapi": 5000,
+            "NestJS": 3000, "Next.js": 3000,
+            # Frontend dev / build servers
+            "Vite": 5173, "React": 3000, "Nuxt.js": 3000,
+            # JVM frameworks
+            "Spring Boot": 8080, "Spring": 8080, "Quarkus": 8080,
+            "Micronaut": 8080, "Vert.x": 8080, "Dropwizard": 8080,
+            "Play": 9000, "JAX-RS": 8080,
+            # Go frameworks
+            "Gin": 8080, "Echo": 1323, "Fiber": 3000, "Chi": 8080,
+            "Gorilla Mux": 8080, "Iris": 8080,
+        }
         _DEFAULT_PORT: dict[str, int] = {
             "Go": 8080, "Python": 8080, "TypeScript": 3000, "JavaScript": 3000,
             "Java": 8080, "Kotlin": 8080, "C#": 8080, "Rust": 8080,
             "PHP": 80, "Ruby": 3000, "Elixir": 4000,
         }
+        # Ports already claimed by REAL (detected) configs are
+        # authoritative and reserved; backfilled defaults must not
+        # collide with them or with each other (two services on one
+        # port → invalid Service/Ingress).
+        _used_ports: set[int] = set()
+        for svc in new_services:
+            for p in (svc.exposed_ports or []):
+                _used_ports.add(int(p))
+
         _backfilled: list[ServiceInfo] = []
         for svc in new_services:
-            if not svc.exposed_ports and svc.language in _DEFAULT_PORT:
-                svc = svc.model_copy(update={"exposed_ports": [_DEFAULT_PORT[svc.language]]})
+            if not svc.exposed_ports:
+                # Prefer framework default — most accurate signal for "what
+                # port would this app bind to if launched with no flags".
+                fw = (svc.framework or "").strip()
+                port = _FRAMEWORK_PORT.get(fw)
+                if port is None:
+                    port = _DEFAULT_PORT.get(svc.language or "")
+                if port is not None:
+                    # Deterministic de-collision: if the default is taken
+                    # (by a real port or an earlier backfill), step up to
+                    # the next free port so co-located services (e.g. a
+                    # MERN backend + React frontend) stay distinct.
+                    _p = int(port)
+                    while _p in _used_ports and _p < 65535:
+                        _p += 1
+                    _used_ports.add(_p)
+                    svc = svc.model_copy(update={"exposed_ports": [_p]})
             _backfilled.append(svc)
         new_services = _backfilled
 
@@ -2260,21 +3444,110 @@ class CodeIntelligenceAgent(BaseAgent):
             "opensearch": "/usr/share/opensearch/data",
             "jaeger":     "/badger",
         }
+        # Engine/subtype → the data directory of that engine's official
+        # container image.  The broad `type` (database/cache/…) is too
+        # coarse — every DB would otherwise inherit Postgres's data dir.
+        # `subtype` is captured at detection, so use it as the most
+        # specific signal for the mount path.
+        _ENGINE_STORAGE: dict[str, str] = {
+            "postgres": "/var/lib/postgresql/data",
+            "postgresql": "/var/lib/postgresql/data",
+            "mysql": "/var/lib/mysql",
+            "mariadb": "/var/lib/mysql",
+            "mongodb": "/data/db", "mongo": "/data/db",
+            "redis": "/data", "valkey": "/data",
+            "elasticsearch": "/usr/share/elasticsearch/data",
+            "opensearch": "/usr/share/opensearch/data",
+            "cassandra": "/var/lib/cassandra",
+            "clickhouse": "/var/lib/clickhouse",
+            "cockroachdb": "/cockroach/cockroach-data",
+            "cockroach": "/cockroach/cockroach-data",
+            "mssql": "/var/opt/mssql", "sqlserver": "/var/opt/mssql",
+            "influxdb": "/var/lib/influxdb2", "neo4j": "/data",
+            "rabbitmq": "/var/lib/rabbitmq", "kafka": "/var/lib/kafka/data",
+            "minio": "/data", "etcd": "/etcd-data",
+        }
         storage_specs: list[StorageSpec] = []
         existing_storage: set[str] = set()
         for ext in ext_svcs:
             if ext.name in existing_storage:
                 continue
             _stype = str(ext.type.value if hasattr(ext.type, "value") else ext.type).lower()
+            _esrc = (getattr(ext, "source", "") or "")
+            # A service known ONLY from an env-var prefix (a DSN /
+            # connection string / API key) is reached over the network —
+            # the repo never self-hosts it. That covers SaaS observability
+            # (Sentry/Datadog) AND a managed/online datastore like MongoDB
+            # Atlas behind MONGO_URI. Either way it must never get a PVC:
+            # there is no in-cluster workload to mount it, and a managed
+            # datastore manages its own storage.
+            if _esrc.startswith("env-prefix:"):
+                continue
             if _stype in _EXT_STORAGE:
                 _mp, _sz, _sc, _am = _EXT_STORAGE[_stype]
-                _mp = _SERVICE_STORAGE_PATHS.get(ext.name.lower(), _mp)
+                # Path precedence: engine/subtype (most specific) →
+                # service name → broad type default.
+                _eng = (getattr(ext, "subtype", "") or "").lower()
+                _mp = (_ENGINE_STORAGE.get(_eng)
+                       or _SERVICE_STORAGE_PATHS.get(ext.name.lower())
+                       or _ENGINE_STORAGE.get(ext.name.lower())
+                       or _mp)
                 storage_specs.append(StorageSpec(
                     service_name=ext.name, mount_path=_mp, size=_sz,
                     storage_class=_sc, access_mode=_am,
                     retention_on_delete=(_stype == "database"),
                 ))
                 existing_storage.add(ext.name)
+
+        # ── 12b. Code/config-derived storage (Phase 6C Tier 1) ────────────────
+        # The external-service loop only covers managed datastores we
+        # inferred (postgres, redis…).  Apps ALSO persist state directly:
+        # an embedded sqlite file, an UPLOAD_DIR, a chromadb path.  Mine
+        # those from already-collected config values + dependency
+        # corroboration — host-side, no sandbox rebuild.  Dedupe against
+        # the inferred specs by (service, mount_path).
+        try:
+            from backend.orchestrator.agents.code_intelligence.storage_resolver import (
+                resolve_storage,
+            )
+            _stor_p2n: dict[str, str] = {}
+            for _s in new_services:
+                _pp = (_s.path or "").replace("\\", "/").strip("/")
+                _stor_p2n[_pp] = _s.name
+                if not _s.path:
+                    _stor_p2n["."] = _s.name
+            _default_svc = (new_services[0].name if len(new_services) == 1
+                            else (new_services[0].name if new_services else "app"))
+            _existing_mp = {(s.service_name, s.mount_path) for s in storage_specs}
+            for _cs in resolve_storage(
+                config_facts, dependencies, _stor_p2n, _default_svc,
+                storage_facts=storage_facts,
+            ):
+                _k = (_cs["service_name"], _cs["mount_path"])
+                if _k in _existing_mp:
+                    continue
+                _existing_mp.add(_k)
+                storage_specs.append(StorageSpec(
+                    service_name=_cs["service_name"],
+                    mount_path=_cs["mount_path"],
+                    size=_cs["size"],
+                    storage_class=_cs["storage_class"],
+                    access_mode=_cs["access_mode"],
+                    retention_on_delete=_cs["retention_on_delete"],
+                ))
+                logger.info(
+                    "[code_intelligence] storage: %s %s (%s, %s)",
+                    _cs["service_name"], _cs["mount_path"],
+                    _cs["kind"], _cs["source"],
+                )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] storage resolution failed: %r", _exc,
+            )
+
+        # Container mount-path list (ArchitectureReport.volume_mounts):
+        # the distinct paths every PVC/volume must back.
+        volume_mounts = sorted({s.mount_path for s in storage_specs if s.mount_path})
 
         # ── 13. Ingress routes ─────────────────────────────────────────────────
         _proxy_names = {
@@ -2327,6 +3600,148 @@ class CodeIntelligenceAgent(BaseAgent):
             ))
             existing_route_svcs.add(_target)
 
+        # ── 13b. Ingress from REAL routes (authoritative over topology) ───────
+        # When Phase-6A found actual route declarations, the per-service
+        # path prefix is the truth — replace the edge-graph guesses.  Keep
+        # the topology fallback only when no routes were detected at all.
+        if _route_by_name:
+            # The API mount is frequently a settings constant
+            # (`app.include_router(api, prefix=settings.API_V1_STR)`)
+            # that semgrep cannot resolve to a literal, so a multi-router
+            # service legitimately collapses to "/".  Recover the real
+            # prefix from the captured config value of a conventional
+            # API-base var when one exists.
+            _API_PREFIX_KEYS = (
+                "API_V1_STR", "API_PREFIX", "API_BASE_PATH", "API_ROOT_PATH",
+                "API_ROOT", "ROOT_PATH", "BASE_PATH",
+            )
+            _api_prefix = ""
+            for _scfg in ((config_facts or {}).get("services") or {}).values():
+                if not isinstance(_scfg, dict):
+                    continue
+                _vals = dict(_scfg.get("env_examples") or {})
+                for _ref in (_scfg.get("env_refs") or []):
+                    _rn = (_ref or {}).get("name")
+                    if _rn and _rn not in _vals:
+                        _vals[_rn] = _ref.get("default")
+                for _kk in _API_PREFIX_KEYS:
+                    _vv = _vals.get(_kk)
+                    if isinstance(_vv, str) and _vv.startswith("/") and len(_vv) > 1:
+                        _api_prefix = "/" + _vv.strip("/")
+                        break
+                if _api_prefix:
+                    break
+
+            # Route-bearing services (the APIs).  A prefix that collapsed
+            # to "/" is the unresolvable-settings-constant case above.
+            _api_entries: list[tuple[str, str]] = []
+            for _s in new_services:
+                _b = _route_by_name.get(_s.name)
+                if not _b:
+                    continue
+                if not any(r.get("registered", True)
+                           for r in (_b.get("routes") or [])):
+                    continue
+                _api_entries.append((_s.name, _b.get("prefix") or "/"))
+
+            # SPA / static frontends declare NO server routes, so the loop
+            # above skips them — yet they MUST own "/" to serve the UI
+            # (client-side router).  Detect web-language, non-proxy,
+            # non-datastore services with no detected route blob.
+            _api_names = {n for n, _ in _api_entries}
+            _DATASTORE_LC = ("postgres", "mysql", "redis", "mongo", "rabbit",
+                              "kafka", "elastic", "db", "cache", "queue")
+            _spa_names: list[str] = []
+            for _s in new_services:
+                if _s.name in _api_names or _s.name in _proxy_names:
+                    continue
+                if _route_by_name.get(_s.name):
+                    continue
+                if (_s.language or "") not in _web_langs:
+                    continue
+                if any(t in _s.name.lower() for t in _DATASTORE_LC):
+                    continue
+                _spa_names.append(_s.name)
+            _have_spa = bool(_spa_names)
+
+            _real_ingress: list[IngressRoute] = []
+            for _name, _pfx in _api_entries:
+                # Backend at "/" while an SPA also needs "/" would shadow
+                # the UI: give the API its recovered prefix, else a
+                # conventional /api (prefix-matches /api/v1/* too).
+                if _pfx == "/":
+                    _pfx = _api_prefix or ("/api" if _have_spa else "/")
+                _real_ingress.append(IngressRoute(
+                    path=_pfx, service_name=_name,
+                    service_port=_svc_port_map.get(_name, 8080),
+                    protocols=["http", "https"],
+                    tls_enabled=False, auth_required=False,
+                ))
+            for _name in _spa_names:
+                _real_ingress.append(IngressRoute(
+                    path="/", service_name=_name,
+                    service_port=_svc_port_map.get(_name, 3000),
+                    protocols=["http", "https"],
+                    tls_enabled=False, auth_required=False,
+                ))
+            if _real_ingress:
+                ingress_routes = _real_ingress
+
+        # ── 13c. Public-surface normalization (P3) ────────────────────────────
+        # The route/topology heuristics above suit a small app (frontend
+        # + API), but a service mesh has ONE public entry: its reverse
+        # proxy / API gateway.  Envoy/nginx/Traefik/Kong terminates
+        # ingress and routes to every backend internally, so emitting a
+        # per-service Ingress for 10+ internal (often gRPC) services is
+        # wrong.  Evidence of "this is THE public entry": a proxy/gateway
+        # role service that ALSO fans out to other services (a real
+        # reverse proxy has many downstream targets).  When present it
+        # owns "/" and is the sole Ingress; everything else is private
+        # mesh traffic.  No proxy (small app) → leave the
+        # frontend/API result untouched (FastAPI unaffected).
+        _PROXY_TOK = ("proxy", "gateway", "envoy", "nginx", "traefik",
+                      "haproxy", "kong", "apisix", "ingress", "edge-router")
+        _proxy_cands = [
+            s.name for s in new_services
+            if any(tok in s.name.lower() for tok in _PROXY_TOK)
+        ]
+        if _proxy_cands:
+            # Prefer the proxy that actually fans out (real reverse
+            # proxy); tie-break deterministically by name.
+            _fanout = {
+                n: sum(1 for e in fixed_edges if e.service_from == n)
+                for n in _proxy_cands
+            }
+            _entry = max(sorted(_proxy_cands),
+                         key=lambda n: _fanout.get(n, 0))
+            # Only collapse if it's a believable entry: it fans out, OR
+            # it's the only public-ish HTTP candidate.  A lone "router"
+            # microservice with zero downstreams shouldn't hijack "/".
+            if _fanout.get(_entry, 0) >= 1 or len(new_services) <= 3 \
+                    or len(_proxy_cands) == 1:
+                ingress_routes = [IngressRoute(
+                    path="/", service_name=_entry,
+                    service_port=_svc_port_map.get(_entry, 8080),
+                    protocols=["http", "https"],
+                    tls_enabled=False, auth_required=False,
+                )]
+                logger.info(
+                    "[code_intelligence] ingress collapsed to proxy "
+                    "entry: %s (fanout=%d, %d services)",
+                    _entry, _fanout.get(_entry, 0), len(new_services),
+                )
+        if not _proxy_cands and len(ingress_routes) > 1:
+            # No proxy: never emit conflicting "/" routes — keep the
+            # first owner of "/" and all distinct non-"/" prefixes.
+            _seen_paths: set[str] = set()
+            _dedup: list[IngressRoute] = []
+            for _r in ingress_routes:
+                if _r.path in _seen_paths:
+                    continue
+                _seen_paths.add(_r.path)
+                _dedup.append(_r)
+            ingress_routes = _dedup
+
         # ── 14. Health endpoint ────────────────────────────────────────────────
         health_endpoint: str | None = None
         if parsed_service_data:
@@ -2340,8 +3755,64 @@ class CodeIntelligenceAgent(BaseAgent):
                     _hc_paths.append(hc_m.group(1))
             if _hc_paths:
                 health_endpoint = max(set(_hc_paths), key=_hc_paths.count)
+        # Priority after an explicit Dockerfile/compose HEALTHCHECK:
+        #   1. a REAL health route detected in code (Phase 6A)
+        #   2. Spring actuator hint from config (Phase 3)
+        #   3. generic /health default
+        if not health_endpoint and _route_health_hint:
+            health_endpoint = _route_health_hint
+        if not health_endpoint and _config_health_hint:
+            health_endpoint = _config_health_hint
+        # Was a REAL health endpoint detected (Dockerfile HEALTHCHECK,
+        # an actual code route, or a Spring actuator)?  If not, "/health"
+        # below is a GUESS — downstream must NOT emit an HTTP GET probe
+        # against it (it would 404 and crash-loop a service that has no
+        # such route); it should fall back to a TCP probe instead.
+        _health_is_real = bool(health_endpoint)
         if not health_endpoint:
             health_endpoint = "/health"
+
+        # Health port = the exposed port of the service that actually
+        # serves `health_endpoint` (its resolved route table contains
+        # that path / picked it as its health_path).  Ports are already
+        # framework-backfilled by Step 10, so this resolves the real
+        # number (e.g. backend FastAPI → 8000) instead of the schema
+        # sentinel 0 ("same as first exposed port", which for a
+        # backend+frontend repo would wrongly mean the frontend port).
+        health_port = 0
+        for _hs in new_services:
+            _hb = _route_by_name.get(_hs.name)
+            if not _hb:
+                continue
+            _hpaths = {r.get("path") for r in (_hb.get("routes") or [])}
+            if health_endpoint in _hpaths or _hb.get("health_path") == health_endpoint:
+                if _hs.exposed_ports:
+                    health_port = _hs.exposed_ports[0]
+                break
+
+        # Fallback `/health` (no real route): the loop above won't match,
+        # so health_port stays 0.  Still point it at the primary backend
+        # (route-richest service, else first non-SPA service with a port)
+        # so a downstream TCP probe targets the right service:port.
+        if health_port == 0 and not _health_is_real:
+            _SPA_FW = ("react", "vue", "angular", "svelte", "preact",
+                       "solid", "ember", "gatsby", "vite",
+                       "create-react-app")
+            _ranked = sorted(
+                (s for s in new_services if s.exposed_ports),
+                key=lambda s: -sum(
+                    1 for r in (_route_by_name.get(s.name, {}).get("routes") or [])
+                    if r.get("registered", True)
+                ),
+            )
+            for _s in _ranked:
+                _fw = (_s.framework or "").lower()
+                if any(t in _fw for t in _SPA_FW):
+                    continue  # skip pure-SPA frontends
+                health_port = _s.exposed_ports[0]
+                break
+            if health_port == 0 and _ranked:   # only SPA(s) present
+                health_port = _ranked[0].exposed_ports[0]
 
         # ── 15. API gateway detection ──────────────────────────────────────────
         _PROXY_NAME_HINTS = {"proxy", "gateway", "router", "ingress", "edge", "lb"}
@@ -2398,9 +3869,199 @@ class CodeIntelligenceAgent(BaseAgent):
         build_command    = _primary_svc.build_command    if _primary_svc else ""
         build_output_dir = _primary_svc.build_output_dir if _primary_svc else ""
 
-        # ── 19. HPA / single-service dockerfile_path ──────────────────────────
+        # ── 19. HPA / dockerfile_path ─────────────────────────────────────────
         enable_hpa      = any(p.recommended_replicas >= 2 for p in workload_profiles)
-        dockerfile_path = next(iter(dockerfile_map.values()), "") if len(new_services) == 1 else ""
+        # Surface the primary service's Dockerfile path even in multi-service
+        # repos — synthesizers need a concrete anchor to compare generated
+        # output against.  Previously this only populated for single-service
+        # repos which left the field empty for everything else.
+        # Precedence: explicit dockerfile_map for the primary svc → the
+        # primary svc's Step-9e-parsed path → any parsed path → any map
+        # entry → "".
+        if _primary_svc and _primary_svc.name in dockerfile_map:
+            dockerfile_path = dockerfile_map[_primary_svc.name]
+        elif _primary_svc and _primary_svc.name in _parsed_df_paths:
+            dockerfile_path = _parsed_df_paths[_primary_svc.name]
+        elif report_dockerfile_path:
+            dockerfile_path = report_dockerfile_path
+        else:
+            dockerfile_path = next(iter(dockerfile_map.values()), "")
+
+        # Convert messaging topology + unresolved findings into the typed
+        # top-level report fields.  These used to live in a stringified
+        # JSON blob on the primary service's `dependencies` dict; now
+        # they're first-class report fields with proper Pydantic types.
+        from backend.shared.schemas.pipeline_state import (
+            MessagingTopic, MessagingEndpoint, UnresolvedEdge,
+        )
+
+        def _eps(lst):
+            return [
+                MessagingEndpoint(
+                    service = e.get("service") or "",
+                    file    = e.get("file") or "",
+                    line    = e.get("line") or 0,
+                )
+                for e in (lst or [])
+                if isinstance(e, dict) and e.get("service")
+            ]
+
+        report_messaging_topology: list[MessagingTopic] = [
+            MessagingTopic(
+                topic            = t.get("topic") or "",
+                protocol         = t.get("protocol") or "",
+                publishers       = _eps(t.get("publishers")),
+                subscribers      = _eps(t.get("subscribers")),
+                orphan_endpoints = _eps(t.get("orphan_endpoints")),
+            )
+            for t in (messaging_topology or [])
+            if isinstance(t, dict) and t.get("topic")
+        ]
+        # ── 9h. Internal frontend↔backend liaison + unresolved cleanup ───────
+        # A SPA frontend calls its own backend via relative/baseURL/axios
+        # paths (no host, no env) — the resolver can't map those, so they
+        # land as contentless `unresolved` shells.  That's NOT external
+        # traffic; it's the in-repo frontend→API link.  Deterministically:
+        #   * synthesize one ServiceEdge(frontend → backend, http) per SPA
+        #     frontend that emitted unresolved HTTP calls, where the
+        #     backend = the route-richest non-frontend service;
+        #   * drop truly contentless unresolved entries (no raw_value AND
+        #     no hostname AND no env-var) — pure noise for operator,
+        #     synthesizer, and the SaaS enricher alike.
+        # Genuine external unresolved (has host/env, e.g. Stripe) is kept.
+        try:
+            _SPA_FW = ("react", "vue", "angular", "svelte", "sveltekit",
+                       "next", "nuxt", "vite", "preact", "solid", "gatsby",
+                       "astro", "remix", "ember", "create-react-app")
+            _spa_fe = {
+                s.name for s in new_services
+                if any(t in (s.framework or "").lower() for t in _SPA_FW)
+            }
+            # Backend = the non-frontend service serving the most routes;
+            # fallback to a non-frontend service that exposes a port.
+            _route_counts = {
+                n: sum(1 for r in (b.get("routes") or [])
+                       if r.get("registered", True))
+                for n, b in (_route_by_name or {}).items()
+                if n not in _spa_fe
+            }
+            _backend = ""
+            if _route_counts and max(_route_counts.values()) > 0:
+                _backend = max(sorted(_route_counts),
+                               key=lambda n: _route_counts[n])
+            if not _backend:
+                for s in new_services:
+                    if s.name not in _spa_fe and (s.exposed_ports or []):
+                        _backend = s.name
+                        break
+
+            _http_protos = {"http", "https", "rest", "", "unknown"}
+            _fe_with_http_unres = {
+                u.get("from") for u in (unresolved_edge_findings or [])
+                if isinstance(u, dict)
+                and (u.get("protocol") or "").lower() in _http_protos
+                and u.get("from") in _spa_fe
+            }
+            if _backend:
+                _ekeys = {
+                    (e.service_from, e.service_to,
+                     getattr(e, "protocol", "") or "http")
+                    for e in fixed_edges
+                }
+                for _fe in sorted(x for x in _fe_with_http_unres if x):
+                    if _fe == _backend:
+                        continue
+                    _k = (_fe, _backend, "http")
+                    if _k in _ekeys:
+                        continue
+                    fixed_edges.append(ServiceEdge(
+                        service_from=_fe, service_to=_backend,
+                        protocol="http", frequency_per_sec=1.0,
+                        is_critical=False,
+                    ))
+                    _ekeys.add(_k)
+                    logger.info(
+                        "[code_intelligence] synthesized internal edge "
+                        "%s → %s (http, SPA→API)", _fe, _backend,
+                    )
+
+            # Drop contentless unresolved shells.
+            _before = len(unresolved_edge_findings or [])
+            unresolved_edge_findings = [
+                u for u in (unresolved_edge_findings or [])
+                if isinstance(u, dict) and (
+                    (u.get("raw_value") or "").strip()
+                    or u.get("attempted_hostname")
+                    or u.get("attempted_env_var")
+                )
+            ]
+            _dropped = _before - len(unresolved_edge_findings)
+            if _dropped:
+                logger.info(
+                    "[code_intelligence] dropped %d contentless unresolved "
+                    "edge(s) (no raw_value/host/env)", _dropped,
+                )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] frontend↔backend resolution failed: %r",
+                _exc,
+            )
+
+        report_unresolved_edges: list[UnresolvedEdge] = [
+            UnresolvedEdge(
+                from_service       = u.get("from"),
+                raw_value          = u.get("raw_value") or "",
+                protocol           = u.get("protocol") or "",
+                file               = u.get("file") or "",
+                line               = u.get("line") or 0,
+                attempted_hostname = u.get("attempted_hostname"),
+                attempted_env_var  = u.get("attempted_env_var"),
+                closest_match      = u.get("closest_match"),
+            )
+            for u in (unresolved_edge_findings or [])[:50]
+            if isinstance(u, dict)
+        ]
+
+        # ── Phase 5: secret / config / review env-var classification ──────────
+        # Aggregate the example/default values config_parser already
+        # collected (.env values + Spring `${VAR:default}` refs) so the
+        # classifier's value-tiebreaker can fire.  Then bucket every var;
+        # drives the K8s ConfigMap-vs-Secret split + Terraform secret store.
+        _env_defaults: dict[str, str] = {}
+        for _svc_cfg in ((config_facts or {}).get("services") or {}).values():
+            if not isinstance(_svc_cfg, dict):
+                continue
+            for _k, _v in (_svc_cfg.get("env_examples") or {}).items():
+                _env_defaults.setdefault(_k, _v if _v is not None else "")
+            for _ref in (_svc_cfg.get("env_refs") or []):
+                _rn = (_ref or {}).get("name")
+                if _rn and _rn not in _env_defaults:
+                    _rd = _ref.get("default")
+                    _env_defaults[_rn] = _rd if _rd is not None else ""
+        try:
+            from backend.orchestrator.agents.code_intelligence.secret_classifier import (
+                classify_env_vars,
+            )
+            _cls = classify_env_vars(
+                required_env_vars, optional_env_vars, _env_defaults,
+            )
+        except Exception as _exc:
+            logger.warning("[code_intelligence] secret classify failed: %r", _exc)
+            # Fail safe: everything unknown → review (synthesizer → Secret).
+            _cls = {
+                "secret": [], "config": [],
+                "review": sorted(set(required_env_vars) | set(optional_env_vars)),
+            }
+        logger.info(
+            "[code_intelligence] env classification: secret=%d config=%d review=%d",
+            len(_cls["secret"]), len(_cls["config"]), len(_cls["review"]),
+        )
+
+        # Evidence-based classification — now that services, edges,
+        # messaging, and external services are all resolved.
+        arch_type = self._classify_architecture(
+            new_services, fixed_edges, report_messaging_topology, ext_svcs,
+        )
 
         logger.info(
             "[code_intelligence] assembled report: services=%d languages=%s arch=%s ci=%s",
@@ -2418,8 +4079,14 @@ class CodeIntelligenceAgent(BaseAgent):
             services_edges            = fixed_edges,
             services_workload_profiles= workload_profiles,
             dependencies              = dependencies,
+            messaging_topology        = report_messaging_topology,
+            unresolved_edges          = report_unresolved_edges,
+            route_table               = report_route_table,
             required_env_vars         = sorted(required_env_vars),
             Optional_env_vars         = sorted(optional_env_vars),
+            secret_env_vars           = _cls["secret"],
+            config_env_vars           = _cls["config"],
+            review_env_vars           = _cls["review"],
             exposed_ports             = exposed_ports,
             external_services         = ext_svcs,
             entry_point               = entry_point,
@@ -2427,7 +4094,7 @@ class CodeIntelligenceAgent(BaseAgent):
             build_command             = build_command,
             build_output_dir          = build_output_dir,
             health_endpoint           = health_endpoint,
-            health_port               = 0,
+            health_port               = health_port,
             test_command              = None,
             test_framework            = None,
             has_dockerfile            = has_dockerfile,
@@ -2442,11 +4109,11 @@ class CodeIntelligenceAgent(BaseAgent):
             ci_cd_platform            = ci_cd_platform,
             ci_cd_config_path         = ci_cd_config_path,
             deployment_target         = deployment_target,
-            base_image                = "",
+            base_image                = report_base_image,
             dockerfile_path           = dockerfile_path,
             compose_path              = compose_path,
-            healthcheck_path          = "",
-            volume_mounts             = [],
+            healthcheck_path          = health_endpoint or "",
+            volume_mounts             = volume_mounts,
             storage_specs             = storage_specs,
             config_specs              = config_specs,
             ingress_routes            = ingress_routes,
@@ -2468,7 +4135,7 @@ if __name__ == "__main__":
         agent = CodeIntelligenceAgent()
 
         state = PipelineState(
-            repo_url="https://github.com/open-telemetry/opentelemetry-demo",
+            repo_url="https://github.com/Huihfzioj/ProjetTest",
             run_id=str(uuid4()),
             user_id="test_user"
         )

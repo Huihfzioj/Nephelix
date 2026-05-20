@@ -10,5 +10,7 @@ tfplan
 debug_output/
 frontend/public/
 frontend/src/assets/
-output.txt
 frontend/dist/
+output.txt
+artifact_output/
+

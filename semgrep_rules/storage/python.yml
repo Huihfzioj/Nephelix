@@ -1,0 +1,86 @@
+# Storage DEFINITION detection (Phase 6C Tier 2) — embedded DBs, file
+# stores, and upload/media dirs declared in SOURCE (not .env, which the
+# host-side storage_resolver already mines).  The persisted PATH is
+# captured in $PATH; host-side strips sqlite:/// / file: schemes and
+# maps to the volume mount directory.  helex_subtype drives the kind:
+#   sqlite|duckdb -> database ; embedded -> data ; upload -> uploads
+#
+# Precision over recall: only library-qualified calls (the route-rule
+# saga showed generic `$X.connect(...)` matches everything).
+
+rules:
+  # SQLAlchemy file DB: create_engine("sqlite:///./app.db")
+  - id: helex-storage-py-sqlalchemy
+    languages: [python]
+    severity: INFO
+    message: SQLAlchemy file database
+    metadata: {helex_kind: storage, helex_subtype: sqlite}
+    patterns:
+      - pattern-either:
+          - pattern: create_engine($PATH, ...)
+          - pattern: create_async_engine($PATH, ...)
+      - metavariable-regex:
+          metavariable: $PATH
+          regex: "(?i)(sqlite|duckdb)"
+
+  # Stdlib / async sqlite + duckdb driver connect()
+  - id: helex-storage-py-sqlite-connect
+    languages: [python]
+    severity: INFO
+    message: sqlite/duckdb driver connect
+    metadata: {helex_kind: storage, helex_subtype: sqlite}
+    patterns:
+      - pattern-either:
+          - pattern: sqlite3.connect($PATH, ...)
+          - pattern: aiosqlite.connect($PATH, ...)
+          - pattern: apsw.Connection($PATH, ...)
+          - pattern: duckdb.connect($PATH, ...)
+
+  # Embedded vector / KV / doc stores with an on-disk path
+  - id: helex-storage-py-embedded
+    languages: [python]
+    severity: INFO
+    message: Embedded on-disk store
+    metadata: {helex_kind: storage, helex_subtype: embedded}
+    patterns:
+      - pattern-either:
+          - pattern: chromadb.PersistentClient(path=$PATH, ...)
+          - pattern: chromadb.PersistentClient($PATH, ...)
+          - pattern: lancedb.connect($PATH, ...)
+          - pattern: lmdb.open($PATH, ...)
+          - pattern: plyvel.DB($PATH, ...)
+          - pattern: TinyDB($PATH, ...)
+          - pattern: shelve.open($PATH, ...)
+          - pattern: dbm.open($PATH, ...)
+
+  # Flask upload dir: app.config['UPLOAD_FOLDER'] = "..."
+  - id: helex-storage-py-flask-upload
+    languages: [python]
+    severity: INFO
+    message: Flask upload folder
+    metadata: {helex_kind: storage, helex_subtype: upload}
+    patterns:
+      - pattern-either:
+          - pattern: $APP.config['UPLOAD_FOLDER'] = $PATH
+          - pattern: $APP.config["UPLOAD_FOLDER"] = $PATH
+          - pattern: UPLOAD_FOLDER = $PATH
+
+  # Django persisted dirs (settings.py top-level assignments)
+  - id: helex-storage-py-django-dirs
+    languages: [python]
+    severity: INFO
+    message: Django media/static root
+    metadata: {helex_kind: storage, helex_subtype: upload}
+    patterns:
+      - pattern-either:
+          - pattern: MEDIA_ROOT = $PATH
+          - pattern: STATIC_ROOT = $PATH
+
+  # Starlette/FastAPI mounted directory (often the upload/serve dir)
+  - id: helex-storage-py-staticfiles
+    languages: [python]
+    severity: INFO
+    message: Mounted static/upload directory
+    metadata: {helex_kind: storage, helex_subtype: upload}
+    patterns:
+      - pattern: StaticFiles(directory=$PATH, ...)

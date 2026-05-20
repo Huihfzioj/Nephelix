@@ -1,0 +1,257 @@
+# Asynchronous messaging — produces a SEPARATE `messaging_topology` graph,
+# NOT direct service edges.  Producer→topic and topic→consumer are recorded
+# as two halves; the host resolver matches topics by name to infer A→B
+# edges that the K8s synthesizer can then translate into:
+#   * NetworkPolicy allowing producer → broker
+#   * NetworkPolicy allowing broker → consumer
+#   * Kafka/RabbitMQ topic provisioning in Terraform
+#
+# Topic names are usually string literals; the host resolver records them
+# verbatim and lets the synthesizer decide on naming conventions.
+
+rules:
+  # ── Kafka (Python) ──────────────────────────────────────────────────────
+  - id: helex-edge-kafka-py-produce
+    languages: [python]
+    severity: INFO
+    message: Kafka producer call
+    metadata:
+      helex_protocol: kafka
+      helex_direction: publish
+    patterns:
+      - pattern-either:
+          - pattern: $P.send($TOPIC, ...)
+          - pattern: $P.produce($TOPIC, ...)
+          - pattern: $P.send_and_wait($TOPIC, ...)
+          - pattern: await $P.send($TOPIC, ...)
+          - pattern: await $P.send_and_wait($TOPIC, ...)
+
+  - id: helex-edge-kafka-py-subscribe
+    languages: [python]
+    severity: INFO
+    message: Kafka consumer subscription
+    metadata:
+      helex_protocol: kafka
+      helex_direction: subscribe
+    patterns:
+      - pattern-either:
+          - pattern: $C.subscribe([$TOPIC, ...])
+          - pattern: $C.subscribe($TOPICS)
+          - pattern: $C.assign([$TOPIC, ...])
+
+  # ── Kafka (Node) ────────────────────────────────────────────────────────
+  # NOTE: JS object literals contain `key: value` colons.  YAML scalars
+  # must be quoted to prevent the parser from treating those colons as
+  # nested mappings (got "mapping values are not allowed here" at build
+  # time before the quoting).
+  - id: helex-edge-kafka-js-produce
+    languages: [javascript, typescript]
+    severity: INFO
+    message: Kafka producer call
+    metadata:
+      helex_protocol: kafka
+      helex_direction: publish
+    patterns:
+      - pattern-either:
+          - pattern: "$P.send({topic: $TOPIC, ...})"
+          - pattern: "$P.sendBatch({topicMessages: [{topic: $TOPIC, ...}, ...]})"
+          - pattern: "await $P.send({topic: $TOPIC, ...})"
+
+  - id: helex-edge-kafka-js-subscribe
+    languages: [javascript, typescript]
+    severity: INFO
+    message: Kafka consumer subscription
+    metadata:
+      helex_protocol: kafka
+      helex_direction: subscribe
+    patterns:
+      - pattern-either:
+          - pattern: "$C.subscribe({topic: $TOPIC, ...})"
+          - pattern: "$C.subscribe({topics: [$TOPIC, ...]})"
+
+  # ── Kafka (Go segmentio) ────────────────────────────────────────────────
+  - id: helex-edge-kafka-go
+    languages: [go]
+    severity: INFO
+    message: Kafka writer/reader
+    metadata:
+      helex_protocol: kafka
+      helex_direction: any
+    patterns:
+      # Go struct literals also use `Field: Value` colons — must quote.
+      - pattern-either:
+          - pattern: "kafka.WriterConfig{Topic: $TOPIC, ...}"
+          - pattern: "kafka.ReaderConfig{Topic: $TOPIC, ...}"
+          - pattern: "kafka.WriterConfig{Topic: $TOPIC}"
+          - pattern: "kafka.ReaderConfig{Topic: $TOPIC}"
+
+  # ── Kafka (Go — confluent-kafka-go / IBM sarama) ────────────────────────
+  # otel-demo `checkout` produces via confluent-kafka-go; struct literals
+  # carry `Field: Value` colons → patterns MUST be quoted scalars.
+  - id: helex-edge-kafka-go-confluent-produce
+    languages: [go]
+    severity: INFO
+    message: Kafka producer (confluent-kafka-go / sarama)
+    metadata:
+      helex_protocol: kafka
+      helex_direction: publish
+    patterns:
+      - pattern-either:
+          - pattern: "$P.Produce(&kafka.Message{TopicPartition: kafka.TopicPartition{Topic: $TOPIC, ...}, ...}, ...)"
+          - pattern: "kafka.TopicPartition{Topic: $TOPIC, ...}"
+          - pattern: "sarama.ProducerMessage{Topic: $TOPIC, ...}"
+          - pattern: "&sarama.ProducerMessage{Topic: $TOPIC, ...}"
+
+  - id: helex-edge-kafka-go-confluent-consume
+    languages: [go]
+    severity: INFO
+    message: Kafka consumer (confluent-kafka-go / sarama)
+    metadata:
+      helex_protocol: kafka
+      helex_direction: subscribe
+    patterns:
+      - pattern-either:
+          - pattern: $C.Subscribe($TOPIC, ...)
+          - pattern: $C.SubscribeTopics([]string{$TOPIC, ...}, ...)
+          - pattern: $C.ConsumePartition($TOPIC, ...)
+          - pattern: $H.Consume($CTX, []string{$TOPIC, ...}, ...)
+
+  # ── Kafka (C# / .NET — Confluent.Kafka) ─────────────────────────────────
+  # otel-demo `accounting` consumes via Confluent.Kafka.
+  - id: helex-edge-kafka-csharp-produce
+    languages: [csharp]
+    severity: INFO
+    message: Kafka producer (Confluent.Kafka)
+    metadata:
+      helex_protocol: kafka
+      helex_direction: publish
+    patterns:
+      - pattern-either:
+          - pattern: $P.Produce($TOPIC, ...)
+          - pattern: $P.ProduceAsync($TOPIC, ...)
+          - pattern: await $P.ProduceAsync($TOPIC, ...)
+
+  - id: helex-edge-kafka-csharp-consume
+    languages: [csharp]
+    severity: INFO
+    message: Kafka consumer (Confluent.Kafka)
+    metadata:
+      helex_protocol: kafka
+      helex_direction: subscribe
+    patterns:
+      - pattern-either:
+          - pattern: $C.Subscribe($TOPIC)
+          - pattern: $C.Subscribe(new[] { $TOPIC, ... })
+          - pattern: $C.Assign($TP)
+
+  # ── Kafka (Java + Kotlin — kafka-clients) ───────────────────────────────
+  # One rule set for BOTH languages: otel-demo `fraud-detection` is Kotlin;
+  # the Java `[java]`-only rule never fired on it.
+  # `new` exists in Java but NOT Kotlin, so a combined [java,kotlin]
+  # rule with `new ProducerRecord(...)` fails the Kotlin parser at
+  # `semgrep --validate`.  Split by language: Java uses `new`, Kotlin
+  # uses a bare constructor call.
+  - id: helex-edge-kafka-java-produce
+    languages: [java]
+    severity: INFO
+    message: Kafka producer (kafka-clients)
+    metadata:
+      helex_protocol: kafka
+      helex_direction: publish
+    patterns:
+      - pattern-either:
+          - pattern: new ProducerRecord($TOPIC, ...)
+          - pattern: $P.send(new ProducerRecord($TOPIC, ...))
+
+  - id: helex-edge-kafka-kotlin-produce
+    languages: [kotlin]
+    severity: INFO
+    message: Kafka producer (kafka-clients)
+    metadata:
+      helex_protocol: kafka
+      helex_direction: publish
+    patterns:
+      - pattern-either:
+          - pattern: ProducerRecord($TOPIC, ...)
+          - pattern: $P.send(ProducerRecord($TOPIC, ...))
+
+  - id: helex-edge-kafka-jvm-consume
+    languages: [java, kotlin]
+    severity: INFO
+    message: Kafka consumer (kafka-clients)
+    metadata:
+      helex_protocol: kafka
+      helex_direction: subscribe
+    patterns:
+      - pattern-either:
+          - pattern: $C.subscribe(Arrays.asList($TOPIC, ...))
+          - pattern: $C.subscribe(Collections.singletonList($TOPIC))
+          - pattern: $C.subscribe(List.of($TOPIC, ...))
+          - pattern: $C.subscribe(Set.of($TOPIC, ...))
+          - pattern: $C.subscribe(listOf($TOPIC, ...))
+          - pattern: $C.subscribe(mutableListOf($TOPIC, ...))
+          - pattern: $C.subscribe(setOf($TOPIC, ...))
+
+  # ── Annotation-driven messaging (Spring Kafka / Spring Cloud Stream /
+  #    Quarkus & MicroProfile Reactive Messaging) — Java + Kotlin ────────────
+  # otel-demo `fraud-detection` (Kotlin) consumes via Spring `@KafkaListener`,
+  # NOT the raw `consumer.subscribe(...)` API, so the kafka-clients rule
+  # never fired.  The topic is usually a `${...}` property placeholder we
+  # can't resolve — but the host resolver only needs the DIRECTION, so a
+  # bare `@KafkaListener(...)` match is enough.  `@Anno(...)` uses no
+  # `new` / `[]` / `{}` so it parses in BOTH the Java and Kotlin grammars
+  # (one combined rule, unlike the produce split above).
+  - id: helex-edge-kafka-annotation-consume
+    languages: [java, kotlin]
+    severity: INFO
+    message: Kafka/stream consumer (annotation)
+    metadata:
+      helex_protocol: kafka
+      helex_direction: subscribe
+    patterns:
+      - pattern-either:
+          - pattern: "@KafkaListener(...)"
+          - pattern: "@KafkaHandler(...)"
+          - pattern: "@StreamListener(...)"
+          - pattern: "@Incoming($TOPIC)"
+          - pattern: "@Incoming(...)"
+
+  - id: helex-edge-kafka-annotation-produce
+    languages: [java, kotlin]
+    severity: INFO
+    message: Kafka/stream producer (annotation)
+    metadata:
+      helex_protocol: kafka
+      helex_direction: publish
+    patterns:
+      - pattern-either:
+          - pattern: "@Outgoing($TOPIC)"
+          - pattern: "@Outgoing(...)"
+          - pattern: "@SendTo($TOPIC)"
+          - pattern: "@SendTo(...)"
+
+  - id: helex-edge-rabbitmq-annotation
+    languages: [java, kotlin]
+    severity: INFO
+    message: RabbitMQ consumer (annotation)
+    metadata:
+      helex_protocol: rabbitmq
+      helex_direction: subscribe
+    patterns:
+      - pattern-either:
+          - pattern: "@RabbitListener(...)"
+          - pattern: "@RabbitHandler(...)"
+
+  # ── RabbitMQ (Python aio-pika / pika) ───────────────────────────────────
+  - id: helex-edge-rabbitmq-py
+    languages: [python]
+    severity: INFO
+    message: RabbitMQ publish/consume
+    metadata:
+      helex_protocol: rabbitmq
+      helex_direction: any
+    patterns:
+      - pattern-either:
+          - pattern: $CHANNEL.basic_publish(exchange=$EX, routing_key=$RK, ...)
+          - pattern: $CHANNEL.queue_declare(queue=$Q, ...)
+          - pattern: $CHANNEL.basic_consume(queue=$Q, ...)

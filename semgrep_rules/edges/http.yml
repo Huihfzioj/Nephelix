@@ -1,0 +1,137 @@
+# HTTP client call detection — populates services_edges (protocol="http").
+#
+# DESIGN RULE (learned the hard way): only match calls where the RECEIVER
+# is the literal library name (`requests.get`, `httpx.post`, `axios.get`,
+# `http.Get`) or a method that is unambiguously client-only
+# (`getForObject` = Spring RestTemplate).  NEVER use generic
+# `$VAR.method()` patterns — `$CLIENT.get($URL,...)` matched FastAPI's
+# `@router.get("/items")` route decorators and `new $CLIENT($T,...)`
+# matched `new CancelablePromise()`, producing 42 false positives with
+# zero real edges.  We accept missing instance-variable client calls
+# (`c = httpx.Client(); c.get(url)`) rather than poison the graph.
+
+rules:
+  # ── Python ──────────────────────────────────────────────────────────────
+  - id: helex-edge-http-python-requests
+    languages: [python]
+    severity: INFO
+    message: HTTP call via requests
+    metadata: {helex_protocol: http, helex_lib: requests}
+    patterns:
+      - pattern-either:
+          - pattern: requests.get($URL, ...)
+          - pattern: requests.post($URL, ...)
+          - pattern: requests.put($URL, ...)
+          - pattern: requests.delete($URL, ...)
+          - pattern: requests.patch($URL, ...)
+          - pattern: requests.head($URL, ...)
+          - pattern: requests.request($METHOD, $URL, ...)
+          - pattern: requests.Session().get($URL, ...)
+          - pattern: requests.Session().post($URL, ...)
+
+  - id: helex-edge-http-python-httpx
+    languages: [python]
+    severity: INFO
+    message: HTTP call via httpx
+    metadata: {helex_protocol: http, helex_lib: httpx}
+    patterns:
+      - pattern-either:
+          - pattern: httpx.get($URL, ...)
+          - pattern: httpx.post($URL, ...)
+          - pattern: httpx.put($URL, ...)
+          - pattern: httpx.delete($URL, ...)
+          - pattern: httpx.patch($URL, ...)
+          - pattern: httpx.request($METHOD, $URL, ...)
+          # Client constructed with an explicit base_url is a strong edge
+          # signal (the URL is right there).
+          - pattern: httpx.Client(base_url=$URL, ...)
+          - pattern: httpx.AsyncClient(base_url=$URL, ...)
+
+  - id: helex-edge-http-python-aiohttp
+    languages: [python]
+    severity: INFO
+    message: HTTP call via aiohttp
+    metadata: {helex_protocol: http, helex_lib: aiohttp}
+    patterns:
+      - pattern-either:
+          - pattern: aiohttp.ClientSession(base_url=$URL, ...)
+          - pattern: aiohttp.request($METHOD, $URL, ...)
+
+  # ── JS / TS ──────────────────────────────────────────────────────────────
+  - id: helex-edge-http-js-axios
+    languages: [javascript, typescript]
+    severity: INFO
+    message: HTTP call via axios
+    metadata: {helex_protocol: http, helex_lib: axios}
+    patterns:
+      - pattern-either:
+          - pattern: axios.get($URL, ...)
+          - pattern: axios.post($URL, ...)
+          - pattern: axios.put($URL, ...)
+          - pattern: axios.delete($URL, ...)
+          - pattern: axios.patch($URL, ...)
+          - pattern: axios($URL, ...)
+          - pattern: "axios.create({baseURL: $URL, ...})"
+
+  - id: helex-edge-http-js-fetch
+    languages: [javascript, typescript]
+    severity: INFO
+    message: HTTP call via fetch
+    metadata: {helex_protocol: http, helex_lib: fetch}
+    # `fetch` is a global — safe to match unqualified.  The first arg is
+    # always the resource URL.
+    pattern: fetch($URL, ...)
+
+  - id: helex-edge-http-js-ky-got
+    languages: [javascript, typescript]
+    severity: INFO
+    message: HTTP call via ky/got
+    metadata: {helex_protocol: http, helex_lib: ky}
+    patterns:
+      - pattern-either:
+          - pattern: ky.get($URL, ...)
+          - pattern: ky.post($URL, ...)
+          - pattern: got($URL, ...)
+          - pattern: got.get($URL, ...)
+          - pattern: got.post($URL, ...)
+
+  # ── Go ───────────────────────────────────────────────────────────────────
+  - id: helex-edge-http-go-stdlib
+    languages: [go]
+    severity: INFO
+    message: HTTP call via net/http
+    metadata: {helex_protocol: http, helex_lib: net/http}
+    patterns:
+      - pattern-either:
+          - pattern: http.Get($URL)
+          - pattern: http.Post($URL, ...)
+          - pattern: http.PostForm($URL, ...)
+          - pattern: http.Head($URL)
+          - pattern: http.NewRequest($METHOD, $URL, ...)
+          - pattern: http.NewRequestWithContext($CTX, $METHOD, $URL, ...)
+
+  # ── Java ─────────────────────────────────────────────────────────────────
+  - id: helex-edge-http-java-resttemplate
+    languages: [java]
+    severity: INFO
+    message: HTTP call via RestTemplate
+    # These method names are RestTemplate-specific — safe with a generic
+    # receiver because nothing else exposes `getForObject` etc.
+    metadata: {helex_protocol: http, helex_lib: RestTemplate}
+    patterns:
+      - pattern-either:
+          - pattern: $R.getForObject($URL, ...)
+          - pattern: $R.getForEntity($URL, ...)
+          - pattern: $R.postForObject($URL, ...)
+          - pattern: $R.postForEntity($URL, ...)
+          - pattern: $R.exchange($URL, ...)
+
+  - id: helex-edge-http-java-webclient
+    languages: [java]
+    severity: INFO
+    message: HTTP call via WebClient
+    metadata: {helex_protocol: http, helex_lib: WebClient}
+    patterns:
+      - pattern-either:
+          - pattern: WebClient.create($URL)
+          - pattern: HttpRequest.newBuilder().uri($URL)
