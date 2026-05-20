@@ -322,6 +322,7 @@ class PipelineConfig(BaseModel):
     """User-defined at pipeline invocation"""
     enable_transformation : bool = False # only runs if True and monolith
     enable_migration : bool = False
+    enable_deep_security_scan : bool = False  # Joern moved to separate CodeBadger integration
     enable_finops : bool = True
     enable_qa : bool = True
     preferred_cloud : Optional[CloudProvider] = None
