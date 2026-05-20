@@ -166,19 +166,31 @@ def _primary_service(report: Any):
     return (svcs[0] if svcs else None), "generic"
 
 
-def _synth_dockerfile(report: Any) -> str:
-    svc, kind = _primary_service(report)
+def _service_kind(svc: Any) -> str:
+    """Classify ONE service for Dockerfile synthesis."""
+    if _is_spa_service(svc):
+        return "spa"
+    fw = (getattr(svc, "framework", "") or "").lower()
+    lang = (getattr(svc, "language", "") or "").lower()
+    if (any(t in fw for t in _SSR_SERVER)
+            or (lang not in ("javascript", "typescript", "")
+                and getattr(svc, "exposed_ports", None))):
+        return "server"
+    return "generic"
+
+
+def _synth_dockerfile_for(svc: Any, report: Any) -> str:
+    """Deterministic Dockerfile for ONE specific service."""
+    kind = _service_kind(svc)
     fw = (getattr(svc, "framework", "") or report.primary_language or "")
     lang = (getattr(svc, "language", "") or report.primary_language or "").lower()
-    ports = (getattr(svc, "exposed_ports", None) or report.exposed_ports or [])
-    build_cmd = (getattr(svc, "build_command", "")
-                 or report.build_command or "").strip()
+    ports = (getattr(svc, "exposed_ports", None) or [])
+    build_cmd = (getattr(svc, "build_command", "") or "").strip()
     start_cmd = (getattr(svc, "start_command", "")
-                 or report.start_command or report.entry_point or "").strip()
+                 or getattr(svc, "entry_point", "") or "").strip()
     hdr = (f"# Synthesized for service "
            f"{getattr(svc, 'name', '?')!r} ({fw or lang or 'unknown'}, "
-           f"kind={kind}).  Per-service Dockerfiles are the correct model;"
-           f" this targets the primary deployable unit.")
+           f"kind={kind}).")
 
     # ── Pure SPA → multi-stage: Node build → static nginx ─────────────
     # nginx-UNPRIVILEGED runs as uid 101 and listens on 8080, so the
@@ -252,7 +264,9 @@ def _synth_dockerfile(report: Any) -> str:
     return "\n".join(lines) + "\n"
 
 
-def build_dockerfile_prompt(report: Any) -> str:
+def build_dockerfile_prompt(report: Any, svc: Any = None) -> str:
+    """Grounded facts for ONE service (falls back to report-level
+    fields when a per-service value is absent)."""
     deps = report.dependencies or {}
     top: list[str] = []
     if isinstance(deps, dict):
@@ -261,24 +275,33 @@ def build_dockerfile_prompt(report: Any) -> str:
                 top += list(v.keys())[:15]
             elif isinstance(v, (list, tuple)):
                 top += [str(x) for x in list(v)[:15]]
+    _g = lambda a: getattr(svc, a, "") if svc is not None else ""
+    name = _g("name") or "(primary)"
+    fw = _g("framework") or ""
+    lang = (_g("language") or report.primary_language or "unknown")
+    ports = (_g("exposed_ports") or report.exposed_ports or [])
+    build_cmd = (_g("build_command") or report.build_command or "(none)")
+    start_cmd = (_g("start_command") or _g("entry_point")
+                 or report.start_command or report.entry_point or "(none)")
+    kind = _service_kind(svc) if svc is not None else "server"
     base = (report.base_image or "").strip() or _LANG_BASE.get(
-        (report.primary_language or "").lower(), "debian:stable-slim")
-    probe = ""
-    hp = report.health_port or (report.exposed_ports[0] if report.exposed_ports else 0)
-    if (report.health_endpoint or report.healthcheck_path) and hp:
-        probe = f"{report.health_endpoint or report.healthcheck_path} on port {hp}"
+        str(lang).lower(), "debian:stable-slim")
     return "\n".join([
-        f"Language: {report.primary_language or 'unknown'}",
+        f"Service: {name}  (kind={kind})",
+        f"Language / framework: {lang} / {fw or '(none)'}",
         f"Package managers: {report.package_managers or {}}",
         f"Runtime versions: {report.runtime_versions or {}}",
         f"Base image to use: {base}",
-        f"Build command: {report.build_command or '(none)'}",
-        f"Start command: {report.start_command or report.entry_point or '(none)'}",
-        f"Ports to EXPOSE: {report.exposed_ports or []}",
-        f"Health probe: {probe or '(none — no HEALTHCHECK)'}",
+        f"Build command: {build_cmd}",
+        f"Start command: {start_cmd}",
+        f"Ports to EXPOSE: {ports}",
         f"Key dependencies: {', '.join(sorted(set(top))[:30]) or '(none)'}",
+        ("Pure client SPA — produce a multi-stage build (Node build "
+         "stage → static files served by an UNPRIVILEGED nginx on 8080)."
+         if kind == "spa" else
+         "Run as a non-root USER; install deps before copying source."),
         "",
-        "Produce the Dockerfile.",
+        "Produce the Dockerfile for THIS service only.",
     ])
 
 
@@ -664,21 +687,22 @@ class ArtifactGeneratorAgent(BaseAgent):
                         self._MAX_ATTEMPTS)
         return cur
 
-    async def _gen_dockerfile(self, report) -> str:
+    async def _gen_one_dockerfile(self, svc, report) -> str:
+        """One service's Dockerfile: deterministic synth, then (if a
+        key is set) an LLM validate+fix loop; deterministic is always
+        the fallback."""
+        det = _synth_dockerfile_for(svc, report)
         if not self._llm_enabled:
-            return _synth_dockerfile(report)
+            return det
         text = ""
         for attempt in range(1, self._MAX_ATTEMPTS + 1):
             try:
                 if attempt == 1 or not text:
                     text = await call_llm(self._build_llm(attempt),
                                           DOCKERFILE_SYSTEM_PROMPT,
-                                          build_dockerfile_prompt(report))
+                                          build_dockerfile_prompt(report, svc))
                 v = dockerfile_validate(text)
                 if v.passed:
-                    logger.info("[artifact_generator] dockerfile ok "
-                                "(attempt %d, %s)", attempt,
-                                v.error or "hadolint clean")
                     return text
                 text = await call_llm(self._build_llm(attempt),
                                       DOCKERFILE_FIX_SYSTEM_PROMPT,
@@ -686,9 +710,20 @@ class ArtifactGeneratorAgent(BaseAgent):
             except Exception as exc:
                 logger.warning("[artifact_generator] dockerfile attempt %d "
                                "errored: %r", attempt, exc)
-        logger.warning("[artifact_generator] dockerfile LLM exhausted — "
-                        "deterministic fallback")
-        return _synth_dockerfile(report)
+        logger.warning("[artifact_generator] dockerfile LLM exhausted for "
+                        "%s — deterministic fallback", getattr(svc, "name", "?"))
+        return det
+
+    async def _gen_dockerfiles(self, report) -> dict[str, str]:
+        """One Dockerfile per service — a polyglot repo needs one image
+        each (the earlier single-Dockerfile model silently dropped the
+        frontend's)."""
+        out: dict[str, str] = {}
+        for svc in (report.services or []):
+            if not getattr(svc, "name", ""):
+                continue
+            out[svc.name] = await self._gen_one_dockerfile(svc, report)
+        return out
 
     async def _execute(self, state: PipelineState) -> dict[str, Any]:
         report = state.architecture_report
@@ -707,22 +742,32 @@ class ArtifactGeneratorAgent(BaseAgent):
         k8s = await self._gen_k8s(base, report, source)
 
         if getattr(report, "has_dockerfile", False):
-            dockerfile = ""           # repo ships its own — leave it
+            dockerfiles: dict[str, str] = {}   # repo ships its own
         else:
-            dockerfile = await self._gen_dockerfile(report)
+            dockerfiles = await self._gen_dockerfiles(report)
+
+        # `dockerfile` (singular) kept as the primary service's content
+        # for back-compat with single-image consumers (e.g. the iac
+        # security scan).
+        _primary, _ = _primary_service(report)
+        _primary_df = (
+            dockerfiles.get(getattr(_primary, "name", ""), "")
+            if _primary else ""
+        ) or next(iter(dockerfiles.values()), "")
 
         prev = state.iac_output or IaCOutput()
         out = IaCOutput(
-            dockerfile=dockerfile or prev.dockerfile,
+            dockerfiles=dockerfiles or prev.dockerfiles,
+            dockerfile=_primary_df or prev.dockerfile,
             k8s_manifests=k8s or prev.k8s_manifests,
             helm_chart=prev.helm_chart,
             terraform_script=prev.terraform_script,
             validation_passed=prev.validation_passed,
         )
         logger.info(
-            "[artifact_generator] k8s=%d files (source=%s) dockerfile=%s",
-            len(k8s), source,
-            "synthesised/llm" if dockerfile else "repo-provided",
+            "[artifact_generator] k8s=%d files (source=%s) dockerfiles=%d (%s)",
+            len(k8s), source, len(dockerfiles),
+            ", ".join(dockerfiles) or "repo-provided",
         )
         return {"iac_output": out}
 
@@ -788,11 +833,18 @@ async def _amain(repo_url: str, out_dir: str, run_id: str, user_id: str) -> int:
     from pathlib import Path as _Path
     base = _Path(out_dir) / run_id
     (base / "k8s").mkdir(parents=True, exist_ok=True)
-    if io.dockerfile:
-        (base / "Dockerfile").write_text(io.dockerfile, encoding="utf-8")
-        print(f"[main] wrote {base / 'Dockerfile'}")
+    # One Dockerfile per service → dockerfiles/<service>/Dockerfile
+    if io.dockerfiles:
+        for _svc, _content in io.dockerfiles.items():
+            _safe = "".join(c if (c.isalnum() or c in "-_") else "-"
+                            for c in _svc) or "service"
+            _dfdir = base / "dockerfiles" / _safe
+            _dfdir.mkdir(parents=True, exist_ok=True)
+            (_dfdir / "Dockerfile").write_text(_content, encoding="utf-8")
+        print(f"[main] wrote {len(io.dockerfiles)} Dockerfile(s) → "
+              f"{base / 'dockerfiles'}: {', '.join(io.dockerfiles)}")
     else:
-        print("[main] Dockerfile: repo ships its own (none synthesized)")
+        print("[main] Dockerfiles: repo ships its own (none synthesized)")
     for fname, content in (io.k8s_manifests or {}).items():
         p = base / "k8s" / fname
         p.write_text(content, encoding="utf-8")

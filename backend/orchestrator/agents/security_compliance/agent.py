@@ -118,7 +118,7 @@ class SecurityAndComplianceAgent(BaseAgent):
             else:
                 logger.info("[iac_security] no terraform input - skipping terraform plan initialization")
             
-            if self.trivy_available and iac.dockerfile:
+            if self.trivy_available and (iac.dockerfiles or iac.dockerfile):
                 trivy_findings = self.run_trivy(tmp_dir)
                 all_findings.extend(trivy_findings)
                 logger.info(f"[iac_security] trivy: {len(trivy_findings)} findings")
@@ -387,7 +387,17 @@ class SecurityAndComplianceAgent(BaseAgent):
 
     def write_iac_files(self, iac: IaCOutput, tmp_dir: str, provider: str):
         root = Path(tmp_dir)
-        if iac.dockerfile:
+        # Per-service Dockerfiles → dockerfiles/<service>/Dockerfile so
+        # trivy's filesystem scan picks up every image.  Fall back to
+        # the single `dockerfile` for older single-image output.
+        if iac.dockerfiles:
+            for _svc, _content in iac.dockerfiles.items():
+                _safe = "".join(c if (c.isalnum() or c in "-_") else "-"
+                                for c in str(_svc)) or "service"
+                _d = root / "dockerfiles" / _safe
+                _d.mkdir(parents=True, exist_ok=True)
+                (_d / "Dockerfile").write_text(_content, encoding="utf-8")
+        elif iac.dockerfile:
             (root / "Dockerfile").write_text(iac.dockerfile, encoding="utf-8")
 
         if iac.k8s_manifests:

@@ -428,6 +428,7 @@ class IacGeneratorAgent(BaseAgent):
             _prev = state.iac_output or IaCOutput()
             return {
                 "iac_output": IaCOutput(
+                    dockerfiles       = _prev.dockerfiles,
                     dockerfile        = _prev.dockerfile,
                     k8s_manifests     = _prev.k8s_manifests,
                     helm_chart        = _prev.helm_chart,

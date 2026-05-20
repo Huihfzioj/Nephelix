@@ -566,6 +566,11 @@ class TransformationReport(BaseModel):
 
 class IaCOutput(BaseModel):
     """Output of IaC Generator Agent"""
+    # Per-service Dockerfiles {service_name: content} — a polyglot repo
+    # has one image per service, so a single Dockerfile can't represent
+    # it.  `dockerfile` is kept as the primary service's content for
+    # back-compat with single-image consumers.
+    dockerfiles: dict[str, str] = Field(default_factory=dict)
     dockerfile: str = ""
     k8s_manifests: dict[str, str] = Field(default_factory=dict)
     helm_chart: dict[str, str] = Field(default_factory=dict)
