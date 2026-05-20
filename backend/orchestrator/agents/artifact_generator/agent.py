@@ -60,20 +60,39 @@ _LANG_BASE: dict[str, str] = {
     "elixir": "elixir:1.16-slim",
 }
 
-DOCKERFILE_SYSTEM_PROMPT = """You are an expert Docker engineer.
-Output ONLY a Dockerfile — no markdown, no backticks, no prose.
-Rules:
-- Use the EXACT base image / language / package manager given. Pin the base tag.
-- Multi-stage build if a build command is given (build stage → slim runtime stage).
-- Create and run as a non-root USER.
-- EXPOSE only the given ports. Add a HEALTHCHECK only if a probe path+port is given.
-- CMD must run the given start command. Do not invent dependencies or steps.
+DOCKERFILE_SYSTEM_PROMPT = """You are an expert Docker engineer. Output ONLY a \
+Dockerfile — no markdown, no backticks, no prose.
+
+Hard rules:
+- Use the EXACT base image given; pin its tag.
+- Install dependencies ONLY with the lockfile-aware package-manager command
+  (`npm ci`, `pip install -r requirements.txt`, `go mod download`, …).
+  NEVER `npm install <named packages>` / `pip install <pkgs>` — the manifest
+  (package.json / requirements.txt / …) already declares every dependency;
+  listing packages manually downgrades or conflicts with them.
+- Multi-stage when a build command is given: build stage → slim runtime stage
+  that COPYs only the build output + production deps.
+- To run a build, use `RUN npm run build` (the package.json script). NEVER
+  invoke a project-local binary directly (`react-scripts build`, `vite build`,
+  `tsc`, `nest build`, …): node_modules/.bin is not on PATH in a RUN line,
+  so a bare binary fails with "command not found".
+- Run as a NON-ROOT user (a Kubernetes Deployment will set
+  `runAsNonRoot: true` and reject a root image):
+    * Node images: `USER node` (the built-in user) — do NOT create one.
+    * Other images: create a user, or use `USER <uid>`.
+    * For a static site: serve it with `nginxinc/nginx-unprivileged`
+      (already non-root, listens on 8080) — NEVER plain `nginx` with a
+      `USER` line: standard nginx cannot run as non-root.
+- EXPOSE only the given port(s); it must equal the port the process binds.
+- HEALTHCHECK: only if a probe is given. On an Alpine base use `wget`
+  (busybox ships it), not `curl` (Alpine has no curl unless you apk-add it).
+- CMD must run the given start command. Invent no dependencies or steps.
 """
 
-DOCKERFILE_FIX_SYSTEM_PROMPT = """You are an expert Docker engineer fixing a Dockerfile.
-You are given the Dockerfile and hadolint findings.
-Output ONLY the corrected Dockerfile — no markdown, no prose.
-Fix ONLY the reported issues; preserve everything else.
+DOCKERFILE_FIX_SYSTEM_PROMPT = """You are an expert Docker engineer fixing a \
+Dockerfile. You are given the Dockerfile and a list of validation issues \
+(semantic checks + hadolint). Output ONLY the corrected Dockerfile — no \
+markdown, no prose. Fix EVERY reported issue; preserve everything else.
 """
 
 K8S_FIX_SYSTEM_PROMPT = """You are an expert Kubernetes engineer fixing manifests.
@@ -205,7 +224,11 @@ def _synth_dockerfile_for(svc: Any, report: Any) -> str:
             "COPY package*.json ./",
             "RUN npm ci",
             "COPY . .",
-            f"RUN {build_cmd or 'npm run build'}",
+            # Always invoke via `npm run build`, never the raw script body:
+            # `build_command` holds the package.json script text (e.g.
+            # "react-scripts build"), and bare bundler binaries are not on
+            # PATH in a `RUN` line — only `npm run` adds node_modules/.bin.
+            "RUN npm run build",
             "",
             "FROM nginxinc/nginx-unprivileged:1.27-alpine",
             f"COPY --from=build /app/{bdir} /usr/share/nginx/html",
@@ -279,13 +302,25 @@ def build_dockerfile_prompt(report: Any, svc: Any = None) -> str:
     name = _g("name") or "(primary)"
     fw = _g("framework") or ""
     lang = (_g("language") or report.primary_language or "unknown")
-    ports = (_g("exposed_ports") or report.exposed_ports or [])
-    build_cmd = (_g("build_command") or report.build_command or "(none)")
-    start_cmd = (_g("start_command") or _g("entry_point")
-                 or report.start_command or report.entry_point or "(none)")
+    # Per-service prompts must NOT fall back to the report-level
+    # build/start/port fields. In a multi-service repo those hold ONE
+    # service's values — e.g. a MERN root reports the frontend's
+    # `react-scripts build` / `react-scripts start` — so leaking them
+    # into the backend's prompt yields a Dockerfile with a bogus
+    # frontend build stage. Only the legacy single-service path
+    # (svc is None) may use the report-level fields.
+    if svc is not None:
+        ports = _g("exposed_ports") or []
+        build_cmd = _g("build_command") or "(none)"
+        start_cmd = _g("start_command") or _g("entry_point") or "(none)"
+    else:
+        ports = report.exposed_ports or []
+        build_cmd = report.build_command or "(none)"
+        start_cmd = report.start_command or report.entry_point or "(none)"
     kind = _service_kind(svc) if svc is not None else "server"
     base = (report.base_image or "").strip() or _LANG_BASE.get(
         str(lang).lower(), "debian:stable-slim")
+    _dep_count = len(set(top))
     return "\n".join([
         f"Service: {name}  (kind={kind})",
         f"Language / framework: {lang} / {fw or '(none)'}",
@@ -295,28 +330,108 @@ def build_dockerfile_prompt(report: Any, svc: Any = None) -> str:
         f"Build command: {build_cmd}",
         f"Start command: {start_cmd}",
         f"Ports to EXPOSE: {ports}",
-        f"Key dependencies: {', '.join(sorted(set(top))[:30]) or '(none)'}",
-        ("Pure client SPA — produce a multi-stage build (Node build "
-         "stage → static files served by an UNPRIVILEGED nginx on 8080)."
-         if kind == "spa" else
-         "Run as a non-root USER; install deps before copying source."),
+        # Dependencies are intentionally NOT listed: they live in the
+        # repo's manifest and must be installed via the package manager,
+        # never enumerated in the Dockerfile.
+        f"Dependencies: {_dep_count} package(s), all declared in the "
+        f"manifest — install them with the package manager "
+        f"(npm ci / pip install -r / …); do NOT name packages.",
+        ("Run as a non-root USER; copy the manifest and install deps "
+         "BEFORE copying source (layer caching)."),
         "",
         "Produce the Dockerfile for THIS service only.",
     ])
 
 
 def build_dockerfile_fix_prompt(dockerfile: str, errors: str) -> str:
-    return (f"## hadolint findings\n{errors}\n\n"
+    return (f"## Validation issues to fix\n{errors}\n\n"
             f"## Dockerfile\n{dockerfile}\n\nReturn the corrected Dockerfile.")
+
+
+def _dockerfile_semantic_checks(text: str) -> list[str]:
+    """Deterministic 'will this actually run?' checks — the class of
+    defect hadolint (a style linter) cannot see: a non-root standard
+    nginx that won't start, a curl HEALTHCHECK on Alpine, re-installing
+    manifest deps, a root container a K8s `runAsNonRoot` would reject."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    low = text.lower()
+    froms = [ln for ln in lines if ln.upper().startswith("FROM ")]
+    final_from = froms[-1].lower() if froms else ""
+    has_user = any(ln.upper().startswith("USER ") for ln in lines)
+    issues: list[str] = []
+
+    # 1. standard nginx + USER → master process can't drop to non-root.
+    if ("nginx" in final_from and "unprivileged" not in final_from
+            and has_user):
+        issues.append(
+            "Final stage is standard `nginx` with a `USER` directive — "
+            "standard nginx cannot run as non-root (it can't write "
+            "/var/run or /var/cache/nginx). Use "
+            "`nginxinc/nginx-unprivileged` (non-root, listens on 8080) "
+            "and remove the USER line.")
+
+    # 2. curl HEALTHCHECK on an Alpine base with no curl install.
+    if "healthcheck" in low and "curl" in low and "alpine" in low \
+            and not (("apk add" in low and "curl" in low)
+                     or "apk add --no-cache curl" in low):
+        issues.append(
+            "HEALTHCHECK uses `curl` on an Alpine base, which has no "
+            "curl. Use `wget` (busybox provides it) or "
+            "`apk add --no-cache curl`.")
+
+    # 3. `RUN npm/pip install <versioned packages>` — re-installing
+    #    dependencies the manifest already declares.
+    for ln in lines:
+        m = re.match(r"RUN\s+(?:npm\s+install|pip\s+install|yarn\s+add)\s+"
+                     r"(.+)$", ln, re.I)
+        if m and re.search(r"[\w./-]+@[\d~^]|==[\d]", m.group(1)):
+            issues.append(
+                f"`{ln[:70]}…` re-installs named, version-pinned "
+                "dependencies — the manifest + a lockfile-aware install "
+                "(npm ci / pip install -r) already provides them; this "
+                "downgrades/conflicts. Remove it.")
+            break
+
+    # 4. no USER at all → runs as root; a K8s `runAsNonRoot: true`
+    #    Deployment rejects it.  (nginx-unprivileged is already non-root.)
+    if not has_user and "nginx-unprivileged" not in low:
+        issues.append(
+            "No `USER` directive — the container runs as root, which "
+            "the Deployment's `runAsNonRoot: true` rejects. Add a "
+            "non-root USER (`USER node` for Node images).")
+
+    # 5. bare project-local CLI in a RUN line — `react-scripts`, `vite`,
+    #    `tsc`, `nest`… live in node_modules/.bin, which is NOT on PATH
+    #    in a `RUN`. They must be invoked via `npm run <script>` (or npx).
+    _NODE_BINS = (r"react-scripts|vite|ng|webpack|parcel|gatsby|craco|"
+                  r"vue-cli-service|tsc|nest|next|nuxt|svelte-kit|"
+                  r"rollup|esbuild")
+    for ln in lines:
+        m = re.match(rf"RUN\s+({_NODE_BINS})\b", ln, re.I)
+        if m:
+            issues.append(
+                f"`{ln[:60]}…` invokes the project-local binary "
+                f"`{m.group(1)}` directly — node_modules/.bin is not on "
+                "PATH in a RUN line, so this fails with 'command not "
+                "found'. Use `npm run build` (or the matching script).")
+            break
+    return issues
 
 
 def dockerfile_validate(text: str) -> ValidationResult:
     if not text.strip():
         return ValidationResult(passed=False, layer="dockerfile",
                                 error="empty Dockerfile")
+    # Deterministic semantic checks FIRST — they need no tool and catch
+    # the real 'won't run' bugs hadolint misses.
+    sem = _dockerfile_semantic_checks(text)
+    if sem:
+        return ValidationResult(passed=False, layer="dockerfile",
+                                error="Semantic issues:\n- "
+                                      + "\n- ".join(sem))
     if not shutil.which("hadolint"):
         return ValidationResult(passed=True, layer="dockerfile",
-                                error="skipped — hadolint not installed")
+                                error="semantic ok; hadolint not installed")
     tmp = tempfile.mkdtemp(prefix="nephelix_df_")
     try:
         p = Path(tmp) / "Dockerfile"
@@ -551,6 +666,14 @@ def _datastore_workloads(report: Any) -> dict[str, str]:
         etype = str(getattr(ext.type, "value", ext.type) or "").lower()
         if etype not in _DATASTORE_TYPES:
             continue
+        # A datastore known ONLY from an env-var connection string
+        # (source `env-prefix:…`, e.g. MongoDB behind MONGO_URI) is an
+        # externally-hosted/managed instance — the repo never self-hosts
+        # it. Don't synthesize a StatefulSet: the app reaches it over the
+        # network via the URI. (Matches the storage_specs skip in
+        # code_intelligence.)
+        if str(getattr(ext, "source", "") or "").startswith("env-prefix:"):
+            continue
         eng = (getattr(ext, "subtype", "") or ext.name or "").lower()
         img_port = _DATASTORE_IMG.get(eng)
         if not img_port:
@@ -693,6 +816,15 @@ class ArtifactGeneratorAgent(BaseAgent):
         the fallback."""
         det = _synth_dockerfile_for(svc, report)
         if not self._llm_enabled:
+            return det
+        # A pure client SPA has exactly one correct shape (Node build →
+        # nginx-unprivileged:8080).  The deterministic synth nails it;
+        # the LLM repeatedly breaks it (standard nginx + USER, curl
+        # HEALTHCHECK, port mismatch).  So SPAs skip the LLM entirely.
+        if _service_kind(svc) == "spa":
+            logger.info("[artifact_generator] %s is a pure SPA — using the "
+                        "deterministic Dockerfile (LLM skipped)",
+                        getattr(svc, "name", "?"))
             return det
         text = ""
         for attempt in range(1, self._MAX_ATTEMPTS + 1):

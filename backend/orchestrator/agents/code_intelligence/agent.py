@@ -3467,10 +3467,6 @@ class CodeIntelligenceAgent(BaseAgent):
             "rabbitmq": "/var/lib/rabbitmq", "kafka": "/var/lib/kafka/data",
             "minio": "/data", "etcd": "/etcd-data",
         }
-        # SaaS observability (Sentry/Datadog/New Relic) is detected from a
-        # DSN/key env-prefix and reached over the network — it is NOT a
-        # self-hosted stateful workload, so it must never get a PVC.
-        _SAAS_NO_STORAGE = {"monitoring", "tracing"}
         storage_specs: list[StorageSpec] = []
         existing_storage: set[str] = set()
         for ext in ext_svcs:
@@ -3478,7 +3474,14 @@ class CodeIntelligenceAgent(BaseAgent):
                 continue
             _stype = str(ext.type.value if hasattr(ext.type, "value") else ext.type).lower()
             _esrc = (getattr(ext, "source", "") or "")
-            if _stype in _SAAS_NO_STORAGE and _esrc.startswith("env-prefix:"):
+            # A service known ONLY from an env-var prefix (a DSN /
+            # connection string / API key) is reached over the network —
+            # the repo never self-hosts it. That covers SaaS observability
+            # (Sentry/Datadog) AND a managed/online datastore like MongoDB
+            # Atlas behind MONGO_URI. Either way it must never get a PVC:
+            # there is no in-cluster workload to mount it, and a managed
+            # datastore manages its own storage.
+            if _esrc.startswith("env-prefix:"):
                 continue
             if _stype in _EXT_STORAGE:
                 _mp, _sz, _sc, _am = _EXT_STORAGE[_stype]
