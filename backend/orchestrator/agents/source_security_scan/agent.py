@@ -1,10 +1,9 @@
 import base64
+import gzip
 import json
 import logging
 import asyncio
 import re
-import time
-from pathlib import Path
 from typing import Any
 from backend.orchestrator.agents.base import BaseAgent
 from backend.shared.schemas.pipeline_state import PipelineState, AuditReport
@@ -13,6 +12,17 @@ logger = logging.getLogger(__name__)
 
 # TODO: Look into integrating codebadger's mcp server.
 # TODO: Look into LLM x CPG.
+
+# ANSI / control-sequence stripper for PTY-polluted exec stdout.
+_ANSI_RE = re.compile(
+    r'\x1b(?:'
+    r'\[[\x20-\x3f]*[\x40-\x7e]'
+    r'|[\x20-\x2f]+[\x40-\x7e]'
+    r'|\][^\x07\x1b]*(?:\x07|\x1b\\)'
+    r'|[P\^_X][^\x1b]*\x1b\\'
+    r'|[@-~]'
+    r')'
+)
 
 
 class SourceSecurityScanAgent(BaseAgent):
@@ -61,663 +71,150 @@ class SourceSecurityScanAgent(BaseAgent):
             )
         }
 
+    # ── Baked-script transport ─────────────────────────────────────────────────
+    #
+    # Trivy and Semgrep run via scripts pre-installed in the sandbox image at
+    # /opt/helex/scripts/ — the same mechanism code_intelligence uses for
+    # svc_parse / syft_filter / scip_index.  The host passes config as a single
+    # URL-safe-b64 argv token and reads back a gzip+b64 framed result.
+    #
+    # The previous design inline-wrote runner + parser scripts via
+    # `python3 -c "open(...).write(b64decode(b'<STD-B64>'))"`.  ACI joins argv
+    # with spaces and runs it through /bin/sh -c, so the `+` chars in standard
+    # base64 were URL-decoded to spaces, corrupting the script; the scan then
+    # crashed or emitted truncated JSON and silently returned no findings.
+
+    @staticmethod
+    def _strip_ansi(raw: str) -> str:
+        """Strip ANSI escapes + non-printable control bytes; keep newlines."""
+        cleaned = _ANSI_RE.sub("", raw or "")
+        return re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', cleaned)
+
+    def _decode_framed(self, raw_stdout: str, label: str) -> dict | None:
+        """Decode a ||GZ:<gzip+b64>|| (or ||<b64>||) framed payload.
+
+        A crashed sandbox script emits a PARTIAL main frame followed by the
+        crash-recovery frame, so a single non-greedy `||GZ:(.*?)||` match would
+        grab the truncated first one.  Decode EVERY frame and keep the last that
+        yields valid JSON — identical to svc_parse / dep_collect on the
+        code_intelligence side.
+        """
+        cleaned = self._strip_ansi(raw_stdout)
+        starts = [m.start() for m in re.finditer(r"\|\|(?:GZ:)?", cleaned)]
+        doc: dict | None = None
+        for i, s in enumerate(starts):
+            seg = cleaned[s:(starts[i + 1] if i + 1 < len(starts) else len(cleaned))]
+            is_gz = seg.startswith("||GZ:")
+            body = seg[5:] if is_gz else seg[2:]
+            body = re.sub(r"[^A-Za-z0-9+/]", "", body)
+            if not body:
+                continue
+            body += "=" * ((4 - len(body) % 4) % 4)
+            try:
+                dec = base64.b64decode(body)
+                if is_gz:
+                    dec = gzip.decompress(dec)
+                cand = json.loads(dec.decode("utf-8", errors="replace"))
+                if isinstance(cand, dict):
+                    doc = cand  # last valid wins
+            except Exception:
+                continue
+        if doc is None and starts:
+            logger.warning(
+                "[scan] %s: found %d frame marker(s) but none decoded",
+                label, len(starts),
+            )
+        return doc
+
+    async def _run_baked_script(
+        self,
+        vcs_adapter,
+        script: str,
+        cfg: dict,
+        timeout: int,
+        label: str,
+    ) -> dict | None:
+        """Invoke /opt/helex/scripts/<script> with a URL-safe-b64 argv token
+        and decode its framed stdout.
+
+        Returns the parsed dict, or None when the script is missing from the
+        image or produced no decodable frame.
+        """
+        loop = asyncio.get_running_loop()
+        cfg_b64 = base64.urlsafe_b64encode(json.dumps(cfg).encode()).decode()
+        result = await loop.run_in_executor(
+            None,
+            lambda: vcs_adapter.exec(
+                ["python3", f"/opt/helex/scripts/{script}", cfg_b64],
+                timeout=timeout,
+            ),
+        )
+        raw = result.stdout or ""
+        logger.info(
+            "[scan] %s exec: exit=%s stdout_len=%d has_frame=%s stderr_sample=%r",
+            label,
+            result.exit_code,
+            len(raw),
+            ("||" in raw),
+            (result.stderr or "")[:200],
+        )
+        doc = self._decode_framed(raw, label)
+        if doc is None:
+            logger.warning(
+                "[scan] %s: no framed output — the script may be missing from "
+                "the sandbox image (rebuild Dockerfile.sandbox) or the tool "
+                "exceeded its timeout",
+                label,
+            )
+        return doc
+
     # ── Trivy ─────────────────────────────────────────────────────────────────
 
     async def _run_trivy(self, vcs_adapter) -> list[dict]:
-        output_path = "/tmp/trivy.json"
-        result = self._run_tool_to_file(
+        # Generous host timeout: on a fresh sandbox trivy must download its
+        # vulnerability DB before the scan (the script retries once for that).
+        doc = await self._run_baked_script(
             vcs_adapter,
+            script="trivy_scan.py",
+            cfg={"severity": "HIGH,CRITICAL"},
+            timeout=480,
             label="trivy",
-            cmd=[
-                "trivy", "fs", "/repo",
-                "--format", "json",
-                "--severity", "HIGH,CRITICAL",
-                "--quiet",
-                "-o", output_path,
-            ],
-            timeout=120,
-            env={
-                "TRIVY_DISABLE_VEX_NOTICE": "1",
-                "TRIVY_SKIP_UPDATE": "true",
-            },
         )
-
-        first_run_msg = "cannot be specified on the first run"
-        if first_run_msg in (result.stderr or "") or first_run_msg in (result.stdout or ""):
-            result = self._run_tool_to_file(
-                vcs_adapter,
-                label="trivy",
-                cmd=[
-                    "trivy", "fs", "/repo",
-                    "--format", "json",
-                    "--severity", "HIGH,CRITICAL",
-                    "--quiet",
-                    "-o", output_path,
-                ],
-                timeout=180,
-                env={
-                    "TRIVY_DISABLE_VEX_NOTICE": "1",
-                },
-            )
-
-        if result.exit_code != 0:
-            logger.warning("[trivy] failed: %s", result.stderr[:200])
+        if not doc:
             return []
-
-        findings = self._parse_trivy_in_sandbox(vcs_adapter, output_path)
-        if findings is None:
+        if doc.get("fatal_error"):
+            logger.warning("[trivy] sandbox script crashed:\n%s",
+                           str(doc["fatal_error"])[:1500])
             return []
-        return findings
-
-    def _parse_trivy(self, data: dict) -> list[dict]:
-        findings = []
-        for result in data.get("Results", []):
-            for vuln in result.get("Vulnerabilities", []):
-                findings.append({
-                    "tool":     "trivy",
-                    "type":     "CVE",
-                    "id":       vuln.get("VulnerabilityID", ""),
-                    "title":    vuln.get("Title", ""),
-                    "severity": vuln.get("Severity", "UNKNOWN"),
-                    "package":  vuln.get("PkgName", ""),
-                    "version":  vuln.get("InstalledVersion", ""),
-                    "target":   result.get("Target", ""),
-                })
+        if doc.get("error"):
+            logger.warning("[trivy] %s", doc["error"])
+        findings = doc.get("findings") or []
         logger.info("[trivy] %d findings", len(findings))
         return findings
 
     # ── Semgrep ───────────────────────────────────────────────────────────────
-    # Lightweight rulesets only — secrets + OWASP top 10
-    # p/security-audit is too slow for always-on
+    # Lightweight rulesets only — secrets + OWASP top 10.
+    # p/security-audit is too slow for always-on.
 
     async def _run_semgrep(self, vcs_adapter) -> list[dict]:
-        output_path = "/tmp/semgrep.json"
-        result = self._run_tool_to_file(
+        doc = await self._run_baked_script(
             vcs_adapter,
+            script="semgrep_scan.py",
+            cfg={"configs": ["p/secrets", "p/owasp-top-ten"], "cap": 200},
+            timeout=300,
             label="semgrep",
-            cmd=[
-                "semgrep", "scan",
-                "--config=p/secrets",
-                "--config=p/owasp-top-ten",
-                "/repo",
-                "--json",
-                "--output", output_path,
-                "--quiet",
-                "--metrics=off",
-                "--no-error",
-            ],
-            timeout=180,
-            env={
-                "SEMGREP_SEND_METRICS": "off",
-                "SEMGREP_ENABLE_VERSION_CHECK": "0",
-                "SEMGREP_FORCE_COLOR": "0",
-                "SEMGREP_CI": "1",
-            },
         )
-
-        if result.exit_code != 0:
-            logger.warning("[semgrep] failed: %s", result.stderr[:200])
+        if not doc:
             return []
-
-        findings = self._parse_semgrep_in_sandbox(vcs_adapter, output_path)
-        if findings is None:
+        if doc.get("fatal_error"):
+            logger.warning("[semgrep] sandbox script crashed:\n%s",
+                           str(doc["fatal_error"])[:1500])
             return []
-
+        if doc.get("error"):
+            logger.warning("[semgrep] %s", doc["error"])
+        findings = doc.get("findings") or []
         logger.info("[semgrep] %d findings", len(findings))
         return findings
-
-    def _map_semgrep_severity(self, s: str) -> str:
-        return {"ERROR": "CRITICAL", "WARNING": "HIGH",
-                "NOTE": "MEDIUM", "INFO": "LOW"}.get(s, "MEDIUM")
-
-    # ── Sandbox JSON read helpers ───────────────────────────────────────────-
-
-    def _run_json_tool(
-        self,
-        vcs_adapter,
-        label: str,
-        cmd: list[str],
-        timeout: int,
-        env: dict | None = None,
-        output_mode: str = "sentinel",
-    ):
-        env = env or {}
-        if output_mode == "chunked":
-            script = (
-                "import os,subprocess,base64,sys; "
-                f"cmd={cmd!r}; "
-                "env=os.environ.copy(); env.update({})".format(repr(env)) + "; "
-                "p=subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env); "
-                "sys.stderr.write(p.stderr[:1000].decode('utf-8','ignore')); "
-                "b=base64.b64encode(p.stdout).decode(); "
-                "chunk=2000; "
-                "n=(len(b)+chunk-1)//chunk; "
-                "[sys.stdout.write(f'B64|{i}|'+b[i*chunk:(i+1)*chunk]+'\\n') for i in range(n)]"
-            )
-        else:
-            script = (
-                "import os,subprocess,base64,sys; "
-                f"cmd={cmd!r}; "
-                "env=os.environ.copy(); env.update({})".format(repr(env)) + "; "
-                "p=subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env); "
-                "sys.stderr.write(p.stderr[:1000].decode('utf-8','ignore')); "
-                "zb=__import__('zlib').compress(p.stdout, 9); "
-                "b=base64.b64encode(zb).decode(); "
-                "sys.stdout.write('||Z|'+str(len(b))+'|'+b+'||')"
-            )
-        script_b64 = base64.b64encode(script.encode()).decode()
-        write_expr = (
-            f"open('/tmp/{label}_json.py','wb')"
-            f".write(__import__('base64').b64decode(b'{script_b64}'))"
-        )
-        vcs_adapter.exec(["python3", "-c", write_expr], timeout=20)
-        result = vcs_adapter.exec(["python3", f"/tmp/{label}_json.py"], timeout=timeout)
-        logger.info(
-            "[scan] %s exec: exit=%s stdout_len=%d stderr_len=%d stderr_sample=%r",
-            label,
-            result.exit_code,
-            len(result.stdout or ""),
-            len(result.stderr or ""),
-            (result.stderr or "")[:200],
-        )
-        return result
-
-    def _run_tool_to_file(
-        self,
-        vcs_adapter,
-        label: str,
-        cmd: list[str],
-        timeout: int,
-        env: dict | None = None,
-    ):
-        env = env or {}
-        script = (
-            "import os,subprocess,sys; "
-            f"cmd={cmd!r}; "
-            "env=os.environ.copy(); env.update({})".format(repr(env)) + "; "
-            "p=subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env); "
-            "sys.stderr.write(p.stderr[:1000].decode('utf-8','ignore'))"
-        )
-        script_b64 = base64.b64encode(script.encode()).decode()
-        write_expr = (
-            f"open('/tmp/{label}_run.py','wb')"
-            f".write(__import__('base64').b64decode(b'{script_b64}'))"
-        )
-        vcs_adapter.exec(["python3", "-c", write_expr], timeout=20)
-        result = vcs_adapter.exec(["python3", f"/tmp/{label}_run.py"], timeout=timeout)
-        logger.info(
-            "[scan] %s exec: exit=%s stdout_len=%d stderr_len=%d stderr_sample=%r",
-            label,
-            result.exit_code,
-            len(result.stdout or ""),
-            len(result.stderr or ""),
-            (result.stderr or "")[:200],
-        )
-        return result
-
-    def _clean_pty(self, raw: str) -> str:
-        ansi_re = re.compile(
-            r'\x1b(?:'
-            r'\[[\x20-\x3f]*[\x40-\x7e]'
-            r'|[\x20-\x2f]+[\x40-\x7e]'
-            r'|\][^\x07\x1b]*(?:\x07|\x1b\\)'
-            r'|[P\^_X][^\x1b]*\x1b\\'
-            r'|[@-~]'
-            r')'
-        )
-        cleaned = ansi_re.sub("", raw)
-        return re.sub(r'[\x00-\x1f\x7f�]', '', cleaned).strip()
-
-    def _extract_b64(self, raw: str) -> tuple[str, bool]:
-        matches = list(re.finditer(r'\|\|B64\|(\d+)\|(.*?)\|\|', raw, re.DOTALL))
-        if matches:
-            match = matches[-1]
-            expected_len = int(match.group(1))
-            data = re.sub(r'[^A-Za-z0-9+/]', '', match.group(2))
-            if 0 < expected_len <= len(data) and expected_len % 4 != 1:
-                data = data[:expected_len]
-            if len(data) % 4 == 1:
-                data = data[:-1]
-            return data + '=' * ((4 - len(data) % 4) % 4), False
-
-        matches = list(re.finditer(r'\|\|Z\|(\d+)\|(.*?)\|\|', raw, re.DOTALL))
-        if matches:
-            match = matches[-1]
-            expected_len = int(match.group(1))
-            data = re.sub(r'[^A-Za-z0-9+/]', '', match.group(2))
-            if 0 < expected_len <= len(data) and expected_len % 4 != 1:
-                data = data[:expected_len]
-            if len(data) % 4 == 1:
-                data = data[:-1]
-            return data + '=' * ((4 - len(data) % 4) % 4), True
-
-        matches = list(re.finditer(r'\|\|(\d+)\|(.*?)\|\|', raw, re.DOTALL))
-        if matches:
-            match = matches[-1]
-            expected_len = int(match.group(1))
-            data = re.sub(r'[^A-Za-z0-9+/]', '', match.group(2))
-            if 0 < expected_len <= len(data) and expected_len % 4 != 1:
-                data = data[:expected_len]
-            if len(data) % 4 == 1:
-                data = data[:-1]
-            return data + '=' * ((4 - len(data) % 4) % 4), False
-
-        fallback = re.search(r'\|\|(.*?)\|\|', raw, re.DOTALL)
-        if not fallback:
-            return "", False
-        data = re.sub(r'[^A-Za-z0-9+/]', '', fallback.group(1))
-        if len(data) % 4 == 1:
-            data = data[:-1]
-        return data + '=' * ((4 - len(data) % 4) % 4), False
-
-    def _decode_b64_json(self, raw_out: str, label: str) -> dict | None:
-        cleaned = self._clean_pty(raw_out)
-        b64_payload, is_compressed = self._extract_b64(raw_out)
-        if not b64_payload:
-            b64_payload, is_compressed = self._extract_b64(cleaned)
-        if not b64_payload:
-            logger.warning(
-                "[scan] %s stdout missing b64 sentinel: raw_len=%d cleaned_len=%d sample=%r",
-                label,
-                len(raw_out or ""),
-                len(cleaned or ""),
-                (cleaned or ""),
-            )
-            return None
-        try:
-            decoded = base64.b64decode(b64_payload)
-        except Exception as exc:
-            logger.warning("[scan] base64 decode error for %s: %s", label, exc)
-            return None
-
-        if is_compressed:
-            try:
-                decoded = __import__("zlib").decompress(decoded)
-            except Exception as exc:
-                logger.warning("[scan] zlib decode error for %s: %s", label, exc)
-                is_compressed = False
-
-        try:
-            return json.loads(decoded.decode("utf-8"))
-        except UnicodeDecodeError:
-            try:
-                return json.loads(decoded.decode("utf-8", errors="ignore"))
-            except json.JSONDecodeError as exc:
-                logger.warning(
-                    "[scan] json parse error for %s: %s (cleaned_sample=%r)",
-                    label,
-                    exc,
-                    (cleaned or "")[:240],
-                )
-                return None
-        except json.JSONDecodeError as exc:
-            logger.warning(
-                "[scan] json parse error for %s: %s (cleaned_sample=%r)",
-                label,
-                exc,
-                (cleaned or "")[:240],
-            )
-            return None
-
-    def _parse_trivy_in_sandbox(self, vcs_adapter, path: str) -> list[dict] | None:
-        script = (
-            "import json, base64, sys\n"
-            "out = []\n"
-            "try:\n"
-            f"    d = json.load(open('{path}'))\n"
-            "    for result in d.get('Results', []):\n"
-            "        for vuln in result.get('Vulnerabilities', []):\n"
-            "            out.append({\n"
-            "                'tool': 'trivy',\n"
-            "                'type': 'CVE',\n"
-            "                'id': vuln.get('VulnerabilityID', ''),\n"
-            "                'title': vuln.get('Title', ''),\n"
-            "                'severity': vuln.get('Severity', 'UNKNOWN'),\n"
-            "                'package': vuln.get('PkgName', ''),\n"
-            "                'version': vuln.get('InstalledVersion', ''),\n"
-            "                'target': result.get('Target', ''),\n"
-            "            })\n"
-            "except Exception as e:\n"
-            "    sys.stderr.write(str(e))\n"
-            "b = base64.b64encode(json.dumps(out).encode()).decode()\n"
-            "chunk = 1000\n"
-            "n = (len(b) + chunk - 1) // chunk\n"
-            "print(f'B64META|{n}|{len(b)}')\n"
-            "[print(f'B64|{i}|{len(b[i*chunk:(i+1)*chunk])}|' + b[i*chunk:(i+1)*chunk]) for i in range(n)]\n"
-        )
-        result = self._run_python_script(
-            vcs_adapter,
-            label="trivy_parse",
-            script=script,
-            timeout=60,
-        )
-        if result.exit_code != 0:
-            logger.warning("[trivy] parse failed: %s", result.stderr[:200])
-            return None
-        data = self._decode_b64_list(result.stdout or "", "trivy")
-        if data is None:
-            # Retry once in case PTY dropped chunk lines
-            result = self._run_python_script(
-                vcs_adapter,
-                label="trivy_parse_retry",
-                script=script,
-                timeout=60,
-            )
-            if result.exit_code != 0:
-                logger.warning("[trivy] parse retry failed: %s", result.stderr[:200])
-                return None
-            data = self._decode_b64_list(result.stdout or "", "trivy")
-        return data
-
-    def _parse_semgrep_in_sandbox(self, vcs_adapter, path: str) -> list[dict] | None:
-        script = (
-            "import json, base64, sys\n"
-            "out = []\n"
-            "try:\n"
-            f"    d = json.load(open('{path}'))\n"
-            "    for r in d.get('results', [])[:200]:\n"
-            "        out.append({\n"
-            "            'tool': 'semgrep',\n"
-            "            'type': 'CODE_PATTERN',\n"
-            "            'id': r.get('check_id', ''),\n"
-            "            'title': (r.get('message', '') or '')[:200],\n"
-            "            'severity': r.get('extra', {}).get('severity', r.get('severity', 'WARNING')),\n"
-            "            'description': r.get('message', ''),\n"
-            "            'file': r.get('path', ''),\n"
-            "            'line': r.get('start', {}).get('line', 0),\n"
-            "            'code': r.get('extra', {}).get('lines', ''),\n"
-            "        })\n"
-            "except Exception as e:\n"
-            "    sys.stderr.write(str(e))\n"
-            "b = base64.b64encode(json.dumps(out).encode()).decode()\n"
-            "chunk = 1000\n"
-            "n = (len(b) + chunk - 1) // chunk\n"
-            "print(f'B64META|{n}|{len(b)}')\n"
-            "[print(f'B64|{i}|{len(b[i*chunk:(i+1)*chunk])}|' + b[i*chunk:(i+1)*chunk]) for i in range(n)]\n"
-        )
-        result = self._run_python_script(
-            vcs_adapter,
-            label="semgrep_parse",
-            script=script,
-            timeout=60,
-        )
-        if result.exit_code != 0:
-            logger.warning("[semgrep] parse failed: %s", result.stderr[:200])
-            return None
-        data = self._decode_b64_list(result.stdout or "", "semgrep")
-        if data is None:
-            result = self._run_python_script(
-                vcs_adapter,
-                label="semgrep_parse_retry",
-                script=script,
-                timeout=60,
-            )
-            if result.exit_code != 0:
-                logger.warning("[semgrep] parse retry failed: %s", result.stderr[:200])
-                return None
-            data = self._decode_b64_list(result.stdout or "", "semgrep")
-        return data
-
-    def _decode_b64_list(self, raw_out: str, label: str) -> list[dict] | None:
-        chunked = self._decode_b64_list_chunked(raw_out, label)
-        if chunked is not None:
-            return chunked
-
-        cleaned = self._clean_pty(raw_out)
-        b64_payload, _ = self._extract_b64(raw_out)
-        if not b64_payload:
-            b64_payload, _ = self._extract_b64(cleaned)
-        if not b64_payload:
-            logger.warning(
-                "[scan] %s parse: missing b64 payload raw_len=%d cleaned_len=%d raw_sample=%r cleaned_sample=%r",
-                label,
-                len(raw_out or ""),
-                len(cleaned or ""),
-                (raw_out or "")[:200],
-                (cleaned or "")[:200],
-            )
-            return None
-        try:
-            decoded = base64.b64decode(b64_payload)
-        except Exception as exc:
-            logger.warning(
-                "[scan] %s parse: base64 decode error: %s raw_sample=%r",
-                label,
-                exc,
-                (raw_out or "")[:200],
-            )
-            self._dump_parse_debug(label, (raw_out or "").encode())
-            return None
-        start = decoded.find(b"[")
-        end = decoded.rfind(b"]")
-        if start != -1 and end > start:
-            decoded = decoded[start:end + 1]
-
-        try:
-            text = decoded.decode("utf-8")
-            text = re.sub(r"[\x00-\x1f\x7f]", "", text)
-            data = json.loads(text)
-        except UnicodeDecodeError:
-            try:
-                text = decoded.decode("utf-8", errors="ignore")
-                text = re.sub(r"[\x00-\x1f\x7f]", "", text)
-                data = json.loads(text)
-            except json.JSONDecodeError as exc:
-                logger.warning(
-                    "[scan] %s parse error: %s decoded_sample=%r",
-                    label,
-                    exc,
-                    decoded[:200],
-                )
-                self._dump_parse_debug(label, decoded)
-                return None
-        except json.JSONDecodeError as exc:
-            logger.warning(
-                "[scan] %s parse error: %s decoded_sample=%r",
-                label,
-                exc,
-                decoded[:200],
-            )
-            self._dump_parse_debug(label, decoded)
-            return None
-        if not isinstance(data, list):
-            return None
-        return data
-
-    def _decode_b64_list_chunked(self, raw_out: str, label: str) -> list[dict] | None:
-        meta_match = re.search(r'B64META\|(\d+)\|(\d+)', raw_out or "")
-        expected_chunks = int(meta_match.group(1)) if meta_match else None
-
-        chunks: dict[int, str] = {}
-        for match in re.finditer(r'B64\|(\d+)\|(\d+)\|([A-Za-z0-9+/=]+)', raw_out or ""):
-            idx = int(match.group(1))
-            expected_len = int(match.group(2))
-            chunk = re.sub(r'[^A-Za-z0-9+/=]', '', match.group(3))
-            if expected_len and len(chunk) != expected_len:
-                continue
-            chunks[idx] = chunk
-
-        if not chunks:
-            for match in re.finditer(r'B64\|(\d+)\|([A-Za-z0-9+/=]+)', raw_out or ""):
-                idx = int(match.group(1))
-                chunk = re.sub(r'[^A-Za-z0-9+/=]', '', match.group(2))
-                chunks[idx] = chunk
-
-        if not chunks:
-            return None
-
-        if expected_chunks is not None:
-            missing = [i for i in range(expected_chunks) if i not in chunks]
-            if missing:
-                logger.warning("[scan] %s parse: missing %d/%d chunks", label, len(missing), expected_chunks)
-                return None
-
-        data = "".join(chunks[i] for i in sorted(chunks))
-        if len(data) % 4 == 1:
-            data = data[:-1]
-        data += '=' * ((4 - len(data) % 4) % 4)
-        try:
-            decoded = base64.b64decode(data)
-        except Exception as exc:
-            logger.warning("[scan] %s parse: base64 decode error: %s", label, exc)
-            self._dump_parse_debug(label, (raw_out or "").encode())
-            return None
-
-        start = decoded.find(b"[")
-        end = decoded.rfind(b"]")
-        if start != -1 and end > start:
-            decoded = decoded[start:end + 1]
-
-        try:
-            text = decoded.decode("utf-8")
-            text = re.sub(r"[\x00-\x1f\x7f]", "", text)
-            data = json.loads(text)
-        except UnicodeDecodeError:
-            try:
-                text = decoded.decode("utf-8", errors="ignore")
-                text = re.sub(r"[\x00-\x1f\x7f]", "", text)
-                data = json.loads(text)
-            except json.JSONDecodeError as exc:
-                logger.warning("[scan] %s parse error: %s", label, exc)
-                self._dump_parse_debug(label, decoded)
-                return None
-        except json.JSONDecodeError as exc:
-            logger.warning("[scan] %s parse error: %s", label, exc)
-            self._dump_parse_debug(label, decoded)
-            return None
-        if not isinstance(data, list):
-            return None
-        return data
-
-    def _dump_parse_debug(self, label: str, decoded: bytes) -> None:
-        try:
-            dbg_dir = Path(__file__).resolve().parents[4] / "debug_output" / "source_security_scan"
-            dbg_dir.mkdir(parents=True, exist_ok=True)
-            dbg_file = dbg_dir / f"{label}_decoded_{int(time.time())}.txt"
-            dbg_file.write_bytes(decoded)
-            logger.warning("[scan] %s parse debug saved: %s", label, dbg_file)
-        except Exception as exc:
-            logger.warning("[scan] %s parse debug save failed: %s", label, exc)
-
-    def _read_file_chunked(self, vcs_adapter, path: str, label: str, chunk_size: int = 2048) -> bytes:
-        size = self._get_file_size(vcs_adapter, path, label)
-        if size <= 0:
-            return b""
-        offset = 0
-        parts: list[bytes] = []
-        for _ in range(20000):
-            if offset >= size:
-                break
-            read_expr = (
-                "import base64,sys;"
-                f"f=open('{path}','rb');f.seek({offset});"
-                f"d=f.read({min(chunk_size, max(size - offset, 0))});"
-                "sys.stdout.write('B64|'+str(len(d))+'|'+base64.b64encode(d).decode())"
-            )
-            result = self._run_python_script(
-                vcs_adapter,
-                label=f"{label}_read_{offset}",
-                script=read_expr.replace(';', '\n'),
-                timeout=20,
-            )
-            if result.exit_code != 0:
-                logger.warning("[scan] %s read chunk failed: %s", label, result.stderr[:200])
-                break
-            match = re.findall(r'B64\|(\d+)\|([A-Za-z0-9+/=]+)', result.stdout or "")
-            if not match:
-                break
-            size_str, data = match[-1]
-            try:
-                size = int(size_str)
-            except ValueError:
-                break
-            if size <= 0:
-                break
-            if len(data) % 4 == 1:
-                data = data[:-1]
-            try:
-                chunk = base64.b64decode(data)
-            except Exception:
-                break
-            parts.append(chunk)
-            offset += size
-        combined = b"".join(parts)
-        if len(combined) < size:
-            logger.warning(
-                "[scan] %s read incomplete: got=%d expected=%d",
-                label,
-                len(combined),
-                size,
-            )
-        return combined
-
-    def _get_file_size(self, vcs_adapter, path: str, label: str) -> int:
-        check = self._run_python_script(
-            vcs_adapter,
-            label=f"{label}_size",
-            script=(
-                "import os\n"
-                f"p = '{path}'\n"
-                "print(os.path.getsize(p) if os.path.exists(p) else 0)\n"
-            ),
-            timeout=10,
-        )
-        try:
-            return int((check.stdout or "").strip() or "0")
-        except ValueError:
-            return 0
-
-    def _run_python_script(self, vcs_adapter, label: str, script: str, timeout: int):
-        import uuid
-
-        suffix = uuid.uuid4().hex[:8]
-        script_name = f"/tmp/{label}_{suffix}.py"
-        script_b64 = base64.b64encode(script.encode()).decode()
-        write_expr = (
-            f"open('{script_name}','wb')"
-            f".write(__import__('base64').b64decode(b'{script_b64}'))"
-        )
-        vcs_adapter.exec(["python3", "-c", write_expr], timeout=20)
-        return vcs_adapter.exec(["python3", script_name], timeout=timeout)
-
-    def _decode_b64_json_chunked(self, raw_out: str, label: str) -> dict | None:
-        chunks: dict[int, str] = {}
-        for line in (raw_out or "").splitlines():
-            if not line.startswith("B64|"):
-                continue
-            parts = line.split("|", 2)
-            if len(parts) != 3:
-                continue
-            try:
-                idx = int(parts[1])
-            except ValueError:
-                continue
-            chunk = re.sub(r'[^A-Za-z0-9+/=]', '', parts[2])
-            chunks[idx] = chunk
-
-        if not chunks:
-            return self._decode_b64_json(raw_out, label)
-
-        data = "".join(chunks[i] for i in sorted(chunks))
-        if len(data) % 4 == 1:
-            data = data[:-1]
-        try:
-            decoded = base64.b64decode(data)
-        except Exception as exc:
-            logger.warning("[scan] base64 decode error for %s: %s", label, exc)
-            return None
-
-        try:
-            return json.loads(decoded.decode("utf-8"))
-        except UnicodeDecodeError:
-            try:
-                return json.loads(decoded.decode("utf-8", errors="ignore"))
-            except json.JSONDecodeError as exc:
-                logger.warning("[scan] json parse error for %s: %s", label, exc)
-                return None
-        except json.JSONDecodeError as exc:
-            logger.warning("[scan] json parse error for %s: %s", label, exc)
-            return None
 
     # ── Joern ─────────────────────────────────────────────────────────────────
 
@@ -881,10 +378,10 @@ import ujson._
 async def main():
     """
     Test the SourceSecurityScanAgent with a real GitHub repository.
-    
+
     Usage:
         python -m backend.orchestrator.agents.source_security_scan.agent
-    
+
     This will:
     1. Clone a sample repository into an ACI sandbox
     2. Run Trivy vulnerability scan
@@ -892,23 +389,23 @@ async def main():
     4. (Optionally) Run Joern deep analysis
     5. Display all findings
     """
-    
+
     # ── Setup logging ─────────────────────────────────────────────────────────
     logging.basicConfig(
         level=logging.INFO,
         format='%(asctime)s | %(name)s | %(levelname)s | %(message)s'
     )
     logger_main = logging.getLogger("test_main")
-    
+
     try:
         # ── Import VCS adapter ────────────────────────────────────────────────
         from backend.vcs_adapter.github import GitHubAdapter
         from backend.shared.config import settings
-        
+
         logger_main.info("════════════════════════════════════════════════════════════")
         logger_main.info("  SOURCE SECURITY SCAN AGENT TEST")
         logger_main.info("════════════════════════════════════════════════════════════")
-        
+
         # ── Create VCS adapter (clone repo into sandbox) ────────────────────
         logger_main.info("[setup] Creating sandbox...")
 
@@ -944,21 +441,21 @@ async def main():
 
             agent = SourceSecurityScanAgent()
             result = await agent._execute(state)
-        
+
         # ── Display findings ──────────────────────────────────────────────────
         audit_report = result.get("source_security_report")
-        
+
         logger_main.info("════════════════════════════════════════════════════════════")
         logger_main.info("  SCAN RESULTS")
         logger_main.info("════════════════════════════════════════════════════════════")
-        
+
         if audit_report:
             print(f"\n📊 Summary:")
             print(f"   Total Findings:  {len(audit_report.findings)}")
             print(f"   Critical:        {audit_report.critical_count}")
             print(f"   High:            {audit_report.high_count}")
             print(f"   Compliance Pass: {audit_report.compliance_passed}")
-            
+
             if audit_report.findings:
                 print(f"\n🔍 Top 10 Findings:\n")
                 for i, finding in enumerate(audit_report.findings[:10], 1):
@@ -968,11 +465,11 @@ async def main():
                         "MEDIUM": "🟡",
                         "LOW": "🟢",
                     }.get(finding.get("severity"), "⚪")
-                    
+
                     print(f"{i}. {severity_emoji} [{finding.get('tool', 'unknown').upper()}] "
                           f"{finding.get('severity', 'UNKNOWN')} - "
                           f"{finding.get('title', 'No title')[:80]}")
-                    
+
                     if finding.get("package"):
                         print(f"   Package: {finding['package']} @ {finding.get('version', 'unknown')}")
                     if finding.get("file"):
@@ -980,15 +477,15 @@ async def main():
                     if finding.get("id"):
                         print(f"   ID: {finding['id']}")
                     print()
-        
+
         logger_main.info("════════════════════════════════════════════════════════════")
         logger_main.info("  TEST COMPLETE ✓")
         logger_main.info("════════════════════════════════════════════════════════════")
-        
+
     except Exception as e:
         logger_main.error("❌ Test failed: %s", e, exc_info=True)
         raise
-    
+
     finally:
         pass
 
