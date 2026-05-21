@@ -9,10 +9,9 @@ import {
   Loader2,
   Lock,
   RefreshCw,
-  Shield,
   User,
 } from 'lucide-react';
-import type { OrganizationPolicy, SecurityProfile, UserPolicy } from '@/types/pipeline-ui';
+import type { OrganizationPolicy, UserPolicy } from '@/types/pipeline-ui';
 import {
   getAuthIds,
   getCurrentUserEmail,
@@ -20,12 +19,6 @@ import {
   type PolicyResponse,
 } from '@/api/policyApi';
 import { listMyOrgs } from '@/api/settingsApi';
-
-const profiles: { id: SecurityProfile; label: string; desc: string }[] = [
-  { id: 'STRICT', label: 'Strict', desc: 'Maximum security, all policies enforced' },
-  { id: 'STANDARD', label: 'Standard', desc: 'Balanced security and flexibility' },
-  { id: 'MINIMAL', label: 'Minimal', desc: 'Essential security only' },
-];
 
 function parseTags(raw: string | undefined): Record<string, string> {
   if (!raw) return {};
@@ -37,17 +30,6 @@ function parseTags(raw: string | undefined): Record<string, string> {
         : [tag.slice(0, idx).trim(), tag.slice(idx + 1).trim()];
     }),
   );
-}
-
-function appliesToProfile(tags: Record<string, string>): SecurityProfile[] {
-  const raw = tags.profile || tags.profiles || 'ALL';
-  const values = raw.split('|').map((value) => value.trim().toUpperCase());
-  const valid: SecurityProfile[] = ['STRICT', 'STANDARD', 'MINIMAL'];
-  if (values.includes('ALL')) return valid;
-  const selected = values.filter((value): value is SecurityProfile =>
-    valid.includes(value as SecurityProfile),
-  );
-  return selected.length ? selected : valid;
 }
 
 function isOrgPolicy(policy: PolicyResponse): boolean {
@@ -65,14 +47,12 @@ function isMandatoryPolicy(policy: PolicyResponse): boolean {
 }
 
 function toOrganizationPolicy(policy: PolicyResponse, canDisable: boolean): OrganizationPolicy {
-  const tags = parseTags(policy.tags);
   return {
     id: policy.id,
     name: policy.name,
     description: policy.description,
     canDisable,
     enabledBy: 'Organization',
-    appliesTo: appliesToProfile(tags),
     enabled: policy.enabled,
   };
 }
@@ -96,7 +76,6 @@ const PipelineStep1: React.FC = () => {
 
   const [repoUrl, setRepoUrl] = useState(config.repositoryUrl);
   const [cloudPref, setCloudPref] = useState<'aws' | 'gcp' | 'azure'>(config.cloudPreference);
-  const [profile, setProfile] = useState<SecurityProfile>(config.selectedProfile);
   const [orgName, setOrgName] = useState('Organization');
   const [obligatoryPolicies, setObligatoryPolicies] = useState<OrganizationPolicy[]>([]);
   const [optionalPolicies, setOptionalPolicies] = useState<OrganizationPolicy[]>([]);
@@ -184,16 +163,6 @@ const PipelineStep1: React.FC = () => {
       policy.id === id ? { ...policy, enabled: !policy.enabled } : policy,
     ));
 
-  const profileMatches = (appliesTo?: SecurityProfile[]) =>
-    !appliesTo || appliesTo.includes(profile);
-
-  const visibleObligatoryPolicies = obligatoryPolicies.filter((policy) =>
-    profileMatches(policy.appliesTo),
-  );
-  const visibleOptionalPolicies = optionalPolicies.filter((policy) =>
-    profileMatches(policy.appliesTo),
-  );
-
   return (
     <div className="max-w-4xl mx-auto space-y-6">
       <div>
@@ -235,26 +204,6 @@ const PipelineStep1: React.FC = () => {
       </div>
 
       <div className="nephele-card">
-        <h2 className="text-lg font-semibold text-foreground mb-4 flex items-center gap-2">
-          <Shield className="w-5 h-5 text-accent" /> Security Profile
-        </h2>
-        <div className="grid grid-cols-3 gap-3">
-          {profiles.map((p) => (
-            <button
-              key={p.id}
-              onClick={() => setProfile(p.id)}
-              className={`p-4 rounded-xl border-2 text-left transition-all ${
-                profile === p.id ? 'border-accent bg-accent/5' : 'border-gray-200 hover:border-gray-400'
-              }`}
-            >
-              <p className="font-semibold text-foreground">{p.label}</p>
-              <p className="text-xs text-muted-foreground mt-1">{p.desc}</p>
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <div className="nephele-card">
         <div className="flex items-start justify-between gap-3 mb-4">
           <div>
             <h2 className="text-lg font-semibold text-foreground flex items-center gap-2">
@@ -286,9 +235,9 @@ const PipelineStep1: React.FC = () => {
             <div className="flex items-center justify-center py-6 text-sm text-muted-foreground">
               <Loader2 className="w-4 h-4 animate-spin mr-2" /> Loading policies
             </div>
-          ) : visibleObligatoryPolicies.length === 0 ? (
-            <p className="text-sm text-muted-foreground py-3">No mandatory organization policies for this profile.</p>
-          ) : visibleObligatoryPolicies.map((policy) => (
+          ) : obligatoryPolicies.length === 0 ? (
+            <p className="text-sm text-muted-foreground py-3">No mandatory organization policies.</p>
+          ) : obligatoryPolicies.map((policy) => (
             <div key={policy.id} className="flex items-center justify-between py-2.5 px-3 rounded-lg bg-gray-50">
               <div>
                 <p className="text-sm font-medium text-foreground">{policy.name}</p>
@@ -311,9 +260,9 @@ const PipelineStep1: React.FC = () => {
             <div className="flex items-center justify-center py-6 text-sm text-muted-foreground">
               <Loader2 className="w-4 h-4 animate-spin mr-2" /> Loading policies
             </div>
-          ) : visibleOptionalPolicies.length === 0 ? (
-            <p className="text-sm text-muted-foreground py-3">No optional organization policies for this profile.</p>
-          ) : visibleOptionalPolicies.map((policy) => (
+          ) : optionalPolicies.length === 0 ? (
+            <p className="text-sm text-muted-foreground py-3">No optional organization policies.</p>
+          ) : optionalPolicies.map((policy) => (
             <div key={policy.id} className="flex items-center justify-between py-2.5 px-3 rounded-lg bg-gray-50/50">
               <div>
                 <p className="text-sm font-medium text-foreground">{policy.name}</p>

@@ -35,7 +35,7 @@ export interface OrganizationPolicy {
   description: string;
   canDisable: boolean;
   enabledBy: string;
-  appliesTo: SecurityProfile[];
+  appliesTo?: SecurityProfile[];   // legacy — security profiles dropped from the pipeline
   enabled?: boolean;
 }
 
