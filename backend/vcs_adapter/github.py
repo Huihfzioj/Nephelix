@@ -2,6 +2,7 @@ from __future__ import annotations
 import base64
 import logging
 import os
+import ssl
 import time
 import uuid
 import threading
@@ -14,6 +15,29 @@ from base64 import b64decode
 from contextlib import asynccontextmanager
 
 import websocket
+
+try:
+    import certifi
+except ImportError:                       # pragma: no cover
+    certifi = None
+
+
+def _ws_sslopt() -> dict:
+    """SSL options for the ACI exec websocket.
+
+    websocket-client otherwise falls back to the OS trust store, which on
+    some Windows setups cannot build the chain to Azure's certificate
+    ("CERTIFICATE_VERIFY_FAILED: unable to get local issuer certificate").
+    Build a context that trusts BOTH the OS store and the certifi bundle —
+    the same roots the Azure management SDK already validates against.
+    """
+    ctx = ssl.create_default_context()
+    if certifi is not None:
+        try:
+            ctx.load_verify_locations(certifi.where())
+        except Exception:                 # pragma: no cover
+            pass
+    return {"context": ctx}
 from azure.identity import DefaultAzureCredential
 from azure.mgmt.containerinstance import ContainerInstanceManagementClient
 from azure.mgmt.containerinstance.models import (
@@ -1614,7 +1638,7 @@ class GitHubAdapter(BaseVCSAdapter):
 
         thread = threading.Thread(
             target=app.run_forever,
-            kwargs={"ping_interval": 0},
+            kwargs={"ping_interval": 0, "sslopt": _ws_sslopt()},
             daemon=True,
         )
         thread.start()

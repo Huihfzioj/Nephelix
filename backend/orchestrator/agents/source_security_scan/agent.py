@@ -6,7 +6,9 @@ import asyncio
 import re
 from typing import Any
 from backend.orchestrator.agents.base import BaseAgent
-from backend.shared.schemas.pipeline_state import PipelineState, AuditReport
+from backend.shared.schemas.pipeline_state import PipelineState
+from backend.shared.finding_classifier import build_audit_report
+from backend.orchestrator.agents.finding_fixer import propose_fixes
 
 logger = logging.getLogger(__name__)
 
@@ -54,22 +56,25 @@ class SourceSecurityScanAgent(BaseAgent):
             logger.info("[scan] tier 2: joern deep analysis (if available)")
             findings.extend(await self._run_joern(vcs_adapter))
 
-        critical = sum(1 for f in findings if f.get("severity") == "CRITICAL")
-        high     = sum(1 for f in findings if f.get("severity") == "HIGH")
-        logger.info("[scan] done: %d critical, %d high, %d total", critical, high, len(findings))
+        # Categorize + build the report through the SHARED classifier so the
+        # source scan and the security_compliance agent agree on what
+        # "fixable" means and on the compliance gate.
+        report = build_audit_report(findings)
 
-        return {
-            "source_security_report": AuditReport(
-                findings           = findings,
-                compliance_passed  = (critical == 0),
-                critical_count     = critical,
-                high_count         = high,
-                fixable_findings   = [],
-                unfixable_findings = [],
-                common_findings    = [],
-                exhausted          = False,
-            )
-        }
+        # Enrich fixable code-change findings with a Groq-proposed fix
+        # (before/after/reasoning) for the frontend to display. Enrichment
+        # only — no-ops without a Groq key; never changes the verdict.
+        await propose_fixes(report.findings)
+
+        logger.info(
+            "[scan] done: %d critical, %d high, %d fixable, %d unfixable, "
+            "%d total (compliance_passed=%s)",
+            report.critical_count, report.high_count,
+            len(report.fixable_findings), len(report.unfixable_findings),
+            len(report.findings), report.compliance_passed,
+        )
+
+        return {"source_security_report": report}
 
     # ── Baked-script transport ─────────────────────────────────────────────────
     #
@@ -193,15 +198,28 @@ class SourceSecurityScanAgent(BaseAgent):
         return findings
 
     # ── Semgrep ───────────────────────────────────────────────────────────────
-    # Lightweight rulesets only — secrets + OWASP top 10.
-    # p/security-audit is too slow for always-on.
+    # Broad, multi-language security coverage. semgrep only applies the rules
+    # that match the languages actually present in the repo, so these packs
+    # generalize across any codebase:
+    #   p/secrets         — hardcoded credentials / keys / tokens
+    #   p/security-audit  — general security audit (the comprehensive pack)
+    #   p/owasp-top-ten   — OWASP Top 10
+    #   p/cwe-top-25      — CWE Top 25 most dangerous weaknesses
 
     async def _run_semgrep(self, vcs_adapter) -> list[dict]:
         doc = await self._run_baked_script(
             vcs_adapter,
             script="semgrep_scan.py",
-            cfg={"configs": ["p/secrets", "p/owasp-top-ten"], "cap": 200},
-            timeout=300,
+            cfg={
+                "configs": [
+                    "p/secrets",
+                    "p/security-audit",
+                    "p/owasp-top-ten",
+                    "p/cwe-top-25",
+                ],
+                "cap": 300,
+            },
+            timeout=420,
             label="semgrep",
         )
         if not doc:
@@ -212,6 +230,41 @@ class SourceSecurityScanAgent(BaseAgent):
             return []
         if doc.get("error"):
             logger.warning("[semgrep] %s", doc["error"])
+
+        # Diagnostics — distinguish "genuinely 0 findings" from "semgrep
+        # scanned nothing / failed to load its rulesets".
+        diag = doc.get("diagnostics") or {}
+        if diag:
+            logger.info(
+                "[semgrep] diagnostics: version=%s returncode=%s "
+                "scanned_files=%s results=%s parse_errors=%s rule_errors=%d",
+                diag.get("semgrep_version"), diag.get("returncode"),
+                diag.get("scanned_files"), diag.get("result_count"),
+                diag.get("parse_errors"), len(diag.get("rule_errors") or []),
+            )
+            # parse_errors = individual files semgrep couldn't parse (e.g.
+            # template HTML) — benign, those files are simply skipped.
+            if diag.get("parse_errors"):
+                logger.info(
+                    "[semgrep] %s file(s) skipped — unparseable for their "
+                    "detected language (benign)", diag["parse_errors"],
+                )
+            # rule_errors = rulesets that failed to load — those rules
+            # genuinely did not run.
+            if diag.get("rule_errors"):
+                logger.warning(
+                    "[semgrep] ruleset load errors (those rules did not run): %s",
+                    diag["rule_errors"],
+                )
+            if diag.get("scanned_files") == 0:
+                logger.warning(
+                    "[semgrep] scanned 0 files — semgrep saw no source to "
+                    "analyze (check the /repo clone and target path)",
+                )
+            stderr_tail = (diag.get("stderr_tail") or "").strip()
+            if stderr_tail and not (doc.get("findings")):
+                logger.info("[semgrep] stderr tail: %s", stderr_tail[-400:])
+
         findings = doc.get("findings") or []
         logger.info("[semgrep] %d findings", len(findings))
         return findings
@@ -354,17 +407,22 @@ import ujson._
 """
 
     def _parse_joern_findings(self, raw: list) -> list[dict]:
+        # Canonical finding schema — see backend/shared/finding_classifier.py.
         findings = []
         for item in raw:
             findings.append({
-                "tool":     "joern",
-                "type":     item.get("type", "UNKNOWN"),
-                "id":       "",
-                "title":    item.get("title", ""),
-                "severity": item.get("severity", "MEDIUM"),
-                "file":     item.get("file", ""),
-                "line":     int(item.get("line", 0) or 0),
-                "code":     item.get("code", ""),
+                "tool":          "joern",
+                "type":          item.get("type", "UNKNOWN"),
+                "rule_id":       "",
+                "severity":      item.get("severity", "MEDIUM"),
+                "title":         item.get("title", ""),
+                "message":       item.get("title", ""),
+                "file":          item.get("file", ""),
+                "line":          int(item.get("line", 0) or 0),
+                "resource":      "",
+                "version":       "",
+                "fixed_version": "",
+                "code":          item.get("code", ""),
             })
         return findings
 
@@ -470,12 +528,14 @@ async def main():
                           f"{finding.get('severity', 'UNKNOWN')} - "
                           f"{finding.get('title', 'No title')[:80]}")
 
-                    if finding.get("package"):
-                        print(f"   Package: {finding['package']} @ {finding.get('version', 'unknown')}")
+                    if finding.get("resource"):
+                        print(f"   Package: {finding['resource']} @ {finding.get('version', 'unknown')}")
                     if finding.get("file"):
                         print(f"   File: {finding['file']}:{finding.get('line', '?')}")
-                    if finding.get("id"):
-                        print(f"   ID: {finding['id']}")
+                    if finding.get("rule_id"):
+                        print(f"   Rule: {finding['rule_id']}")
+                    fixability = "fixable" if finding.get("fixable") else "unfixable"
+                    print(f"   Classification: {fixability} ({finding.get('fix_type', '?')})")
                     print()
 
         logger_main.info("════════════════════════════════════════════════════════════")

@@ -5,11 +5,12 @@ def should_continue_after_source_security(state: PipelineState) -> str:
     report = state.source_security_report
     if report is None:
         return "blocked"
-    if report.critical_count > 0:
-        return "blocked"
+    # compliance_passed already encodes the shared gate: it is False only
+    # when there is an UNFIXABLE finding of HIGH/CRITICAL severity. A
+    # fixable critical (e.g. a CVE with a published patch) does not block.
     if not report.compliance_passed:
         return "blocked"
-    
+
     # Both "continue" and "skip" route to cleanup_sandbox in parallel architecture
     # The skip decision (if preferred_cloud is set) will be checked at cloud_selector
     return "continue"
