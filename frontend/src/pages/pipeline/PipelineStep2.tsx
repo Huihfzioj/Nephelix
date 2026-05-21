@@ -16,7 +16,7 @@ import type {
   FixableVulnerability,
   UnfixableVulnerability,
 } from '@/types/pipeline-ui';
-import type { SecurityScanFinding } from '@/api/client';
+import type { SecurityScanFinding, FixToCommit } from '@/api/client';
 
 // ── Adapters ───────────────────────────────────────────────────────────────────
 // The pipeline's mock findings use the legacy VulnerabilityFindings shape;
@@ -105,6 +105,18 @@ const PipelineStep2: React.FC = () => {
   const declinedCount = fixable.filter((f) => actions[f.__key] === 'declined').length;
   const acknowledgedCount = unfixable.filter((f) => actions[f.__key] === 'acknowledged').length;
 
+  // Approved findings carrying a real proposed code change.
+  const approvedFixes = useMemo<FixToCommit[]>(
+    () => fixable
+      .filter((f) => actions[f.__key] === 'approved' && f.proposed_fix)
+      .map((f) => ({
+        file: f.file,
+        before: f.proposed_fix!.before,
+        after: f.proposed_fix!.after,
+      })),
+    [fixable, actions],
+  );
+
   const setAction = (key: string, action: FindingAction) =>
     setActions((prev) => ({ ...prev, [key]: action }));
 
@@ -151,7 +163,7 @@ const PipelineStep2: React.FC = () => {
             onDecline={(key) => setAction(key, 'declined')}
           />
 
-          <CommitToGitHubCard count={approvedCount} />
+          <CommitToGitHubCard fixes={approvedFixes} />
 
           <div className="nephele-card bg-gray-50">
             <h3 className="font-semibold text-foreground mb-2">Summary</h3>
