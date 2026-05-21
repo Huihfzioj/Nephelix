@@ -10,9 +10,16 @@ import {
   Check,
   X,
   GitBranch,
+  Loader2,
+  ExternalLink,
+  CheckCircle2,
 } from 'lucide-react';
 import { CodeBlock } from './CodeBlock';
-import type { SecurityScanFinding } from '@/api/client';
+import type {
+  SecurityScanFinding,
+  FixToCommit,
+  CommitFixesResponse,
+} from '@/api/client';
 
 // Shared security-findings UI — used by both the Security Analysis page
 // (read-only) and the pipeline's Source Code Analysis step (interactive:
@@ -64,38 +71,114 @@ export const StatCard: React.FC<{ label: string; value: string; color: string }>
 );
 
 // ── Commit-to-GitHub card ──────────────────────────────────────────────────────
-// UI only for now — the checkbox toggles local state and performs no action.
+// Pass `onCommit` to make it functional (it calls the API and renders the
+// result). Without `onCommit` it stays an inert placeholder.
 
 export const CommitToGitHubCard: React.FC<{
-  count: number;
+  fixes: FixToCommit[];
   branch?: string;
-}> = ({ count, branch = 'nephele/security-fixes' }) => {
-  const [commit, setCommit] = useState(false);
-  if (count <= 0) return null;
+  onCommit?: (fixes: FixToCommit[]) => Promise<CommitFixesResponse>;
+}> = ({ fixes, branch = 'nephelix/security-fixes', onCommit }) => {
+  const [phase, setPhase] = useState<'idle' | 'committing' | 'done' | 'error'>('idle');
+  const [result, setResult] = useState<CommitFixesResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [checked, setChecked] = useState(false);   // placeholder mode only
+
+  if (fixes.length === 0) return null;
+  const n = fixes.length;
+  const plural = n !== 1 ? 'es' : '';
+
+  const doCommit = async () => {
+    if (!onCommit) return;
+    setPhase('committing');
+    setError(null);
+    try {
+      const res = await onCommit(fixes);
+      setResult(res);
+      setPhase('done');
+    } catch (e: any) {
+      setError(e?.response?.data?.detail || e?.message || 'Commit failed — check the API logs.');
+      setPhase('error');
+    }
+  };
 
   return (
     <div className="nephele-card">
       <h2 className="text-lg font-semibold text-foreground mb-3 flex items-center gap-2">
         <GitBranch className="w-5 h-5 text-accent" /> Commit Changes to GitHub
       </h2>
-      <p className="text-sm text-muted-foreground mb-3">
-        {count} fix{count !== 1 ? 'es' : ''} ready to commit
-      </p>
-      <button
-        onClick={() => setCommit(!commit)}
-        className={`flex items-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium transition-all ${
-          commit
-            ? 'bg-accent/10 text-accent border border-accent/30'
-            : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
-        }`}
-      >
-        <div className={`w-4 h-4 rounded border flex items-center justify-center ${
-          commit ? 'bg-accent border-accent' : 'border-gray-400'
-        }`}>
-          {commit && <Check className="w-3 h-3 text-white" />}
+
+      {phase === 'done' && result ? (
+        <div className="space-y-2">
+          <p className="text-sm font-medium text-accent flex items-center gap-1">
+            <CheckCircle2 className="w-4 h-4" />
+            Committed {result.applied.length} file{result.applied.length !== 1 ? 's' : ''} to branch {result.branch}
+          </p>
+          {result.pr_url && (
+            <a
+              href={result.pr_url}
+              target="_blank"
+              rel="noreferrer"
+              className="text-sm text-accent hover:underline inline-flex items-center gap-1"
+            >
+              View pull request <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+          )}
+          {result.skipped.length > 0 && (
+            <div className="text-xs text-muted-foreground">
+              <p className="font-medium">
+                {result.skipped.length} fix{result.skipped.length !== 1 ? 'es' : ''} skipped:
+              </p>
+              <ul className="list-disc list-inside">
+                {result.skipped.map((s, i) => (
+                  <li key={i}>
+                    <span className="text-foreground">{s.file || '(unknown file)'}</span> — {s.reason}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </div>
-        Commit fixes to branch {branch}
-      </button>
+      ) : (
+        <>
+          <p className="text-sm text-muted-foreground mb-3">
+            {n} fix{plural} ready to commit to branch{' '}
+            <span className="font-medium text-foreground">{branch}</span>
+          </p>
+          {onCommit ? (
+            <button
+              onClick={doCommit}
+              disabled={phase === 'committing'}
+              className="nephele-gradient-cta text-white px-5 py-2.5 rounded-lg text-sm
+                font-semibold shadow-lg hover:brightness-110 transition-all flex items-center
+                gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {phase === 'committing'
+                ? <><Loader2 className="w-4 h-4 animate-spin" /> Committing…</>
+                : <><GitBranch className="w-4 h-4" /> Commit {n} fix{plural} to GitHub</>}
+            </button>
+          ) : (
+            <button
+              onClick={() => setChecked(!checked)}
+              className={`flex items-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium transition-all ${
+                checked
+                  ? 'bg-accent/10 text-accent border border-accent/30'
+                  : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+              }`}
+            >
+              <div className={`w-4 h-4 rounded border flex items-center justify-center ${
+                checked ? 'bg-accent border-accent' : 'border-gray-400'
+              }`}>
+                {checked && <Check className="w-3 h-3 text-white" />}
+              </div>
+              Commit fixes to branch {branch}
+            </button>
+          )}
+          {phase === 'error' && (
+            <p className="text-xs text-red-600 mt-2">{error}</p>
+          )}
+        </>
+      )}
     </div>
   );
 };

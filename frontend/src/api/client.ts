@@ -81,6 +81,22 @@ export interface SecurityScanStatusResponse {
   error: string | null;
 }
 
+// One approved fix to commit — `before` is replaced with `after` in `file`.
+export interface FixToCommit {
+  file: string;
+  before: string;
+  after: string;
+}
+
+export interface CommitFixesResponse {
+  branch: string;
+  commit_sha: string | null;
+  commit_url: string | null;
+  pr_url: string | null;
+  applied: string[];
+  skipped: { file: string; reason: string }[];
+}
+
 class ApiClient {
   private instance: AxiosInstance;
 
@@ -146,6 +162,21 @@ class ApiClient {
     const response = await this.instance.get<SecurityScanStatusResponse>(
       `/security-scan/status/${scanId}`,
     );
+    return response.data;
+  }
+
+  /** Commit the approved LLM-proposed fixes to a branch on GitHub. */
+  async commitSecurityFixes(
+    repoUrl: string,
+    fixes: FixToCommit[],
+    options: { branch?: string; openPr?: boolean } = {},
+  ): Promise<CommitFixesResponse> {
+    const response = await this.instance.post<CommitFixesResponse>('/security-scan/commit', {
+      repo_url: repoUrl,
+      fixes,
+      branch: options.branch ?? 'nephelix/security-fixes',
+      open_pr: options.openPr ?? true,
+    });
     return response.data;
   }
 }

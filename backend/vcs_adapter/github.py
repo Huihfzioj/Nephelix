@@ -38,6 +38,26 @@ def _ws_sslopt() -> dict:
         except Exception:                 # pragma: no cover
             pass
     return {"context": ctx}
+
+
+def _apply_fix(content: str, before: str, after: str) -> tuple[str, bool, str]:
+    """Apply one proposed fix to a file's `content` by replacing the `before`
+    snippet with `after`.
+
+    Returns (new_content, applied, skip_reason). A fix whose `before` snippet
+    no longer matches the file is reported, never silently dropped.
+    """
+    before = before or ""
+    after = after or ""
+    if not before.strip():
+        return content, False, "empty 'before' snippet"
+    if before == after:
+        return content, False, "no-op (before == after)"
+    if before not in content:
+        return content, False, "snippet not found in file (source may have drifted)"
+    return content.replace(before, after, 1), True, ""
+
+
 from azure.identity import DefaultAzureCredential
 from azure.mgmt.containerinstance import ContainerInstanceManagementClient
 from azure.mgmt.containerinstance.models import (
@@ -1713,6 +1733,159 @@ class GitHubAdapter(BaseVCSAdapter):
         if data.get("encoding") == "base64":
             return b64decode(data["content"]).decode("utf-8", errors="replace")
         return data.get("content")
+
+    async def commit_fixes(
+        self,
+        repo_url: str,
+        fixes: list[dict],
+        branch: str = "nephelix/security-fixes",
+        commit_message: str = "",
+        open_pr: bool = True,
+    ) -> dict:
+        """Apply approved LLM-proposed fixes to the repo and commit them to a
+        branch on GitHub, optionally opening a pull request.
+
+        `fixes` — each item: {"file": <repo-relative path>, "before": <snippet>,
+        "after": <snippet>}. Multiple fixes for the same file are applied in
+        order; a fix whose `before` snippet no longer matches is skipped and
+        reported, never silently dropped.
+
+        All changes land in a SINGLE commit via the Git Data API. Returns
+        {branch, commit_sha, commit_url, pr_url, applied, skipped}.
+        """
+        owner, repo = self.parse_owner_repo(repo_url)
+        api = f"{GITHUB_API_BASE}/repos/{owner}/{repo}"
+        applied: list[str] = []
+        skipped: list[dict] = []
+
+        async with self.get_client() as client:
+            # ── 1. Resolve the default branch + its head commit/tree ──────────
+            r = await client.get(api)
+            r.raise_for_status()
+            base_branch = r.json().get("default_branch", "main")
+
+            r = await client.get(f"{api}/git/ref/heads/{base_branch}")
+            r.raise_for_status()
+            base_sha = r.json()["object"]["sha"]
+
+            r = await client.get(f"{api}/git/commits/{base_sha}")
+            r.raise_for_status()
+            base_tree = r.json()["tree"]["sha"]
+
+            # ── 2. Apply each file's fixes, create a blob per changed file ────
+            by_file: dict[str, list[dict]] = {}
+            for fx in fixes:
+                by_file.setdefault((fx.get("file") or "").strip(), []).append(fx)
+
+            tree_entries: list[dict] = []
+            for path, file_fixes in by_file.items():
+                if not path:
+                    skipped.append({"file": "", "reason": "missing file path"})
+                    continue
+
+                cr = await client.get(f"{api}/contents/{path}",
+                                      params={"ref": base_sha})
+                if cr.status_code == 404:
+                    skipped.append({"file": path, "reason": "file not found in repo"})
+                    continue
+                cr.raise_for_status()
+                content = b64decode(cr.json()["content"]).decode(
+                    "utf-8", errors="replace")
+
+                changed = False
+                for fx in file_fixes:
+                    content, ok, reason = _apply_fix(
+                        content, fx.get("before", ""), fx.get("after", ""))
+                    if ok:
+                        changed = True
+                    else:
+                        skipped.append({"file": path, "reason": reason})
+                if not changed:
+                    continue
+
+                br = await client.post(
+                    f"{api}/git/blobs",
+                    json={"content": content, "encoding": "utf-8"},
+                )
+                br.raise_for_status()
+                tree_entries.append({
+                    "path": path, "mode": "100644", "type": "blob",
+                    "sha": br.json()["sha"],
+                })
+                applied.append(path)
+
+            if not tree_entries:
+                logger.info("[github_adapter] commit_fixes: nothing applied")
+                return {
+                    "branch": branch, "commit_sha": None, "commit_url": None,
+                    "pr_url": None, "applied": [], "skipped": skipped,
+                }
+
+            # ── 3. New tree → commit → branch ref ────────────────────────────
+            tr = await client.post(
+                f"{api}/git/trees",
+                json={"base_tree": base_tree, "tree": tree_entries},
+            )
+            tr.raise_for_status()
+            new_tree = tr.json()["sha"]
+
+            msg = commit_message or (
+                f"Apply {len(applied)} security fix"
+                f"{'es' if len(applied) != 1 else ''} [nephelix]"
+            )
+            cm = await client.post(
+                f"{api}/git/commits",
+                json={"message": msg, "tree": new_tree, "parents": [base_sha]},
+            )
+            cm.raise_for_status()
+            commit = cm.json()
+            commit_sha = commit["sha"]
+
+            # Create the branch, or fast-forward it if it already exists.
+            nr = await client.post(
+                f"{api}/git/refs",
+                json={"ref": f"refs/heads/{branch}", "sha": commit_sha},
+            )
+            if nr.status_code == 422:                       # ref already exists
+                nr = await client.patch(
+                    f"{api}/git/refs/heads/{branch}",
+                    json={"sha": commit_sha, "force": True},
+                )
+            nr.raise_for_status()
+
+            # ── 4. Optionally open a pull request ────────────────────────────
+            pr_url = None
+            if open_pr:
+                pr = await client.post(f"{api}/pulls", json={
+                    "title": "Security fixes (nephelix)",
+                    "head": branch,
+                    "base": base_branch,
+                    "body": "Automated security fixes applied to:\n"
+                            + "\n".join(f"- `{p}`" for p in applied),
+                })
+                if pr.status_code in (200, 201):
+                    pr_url = pr.json().get("html_url")
+                elif pr.status_code == 422:
+                    # A PR for this head already exists — return it.
+                    ex = await client.get(
+                        f"{api}/pulls",
+                        params={"head": f"{owner}:{branch}", "state": "open"},
+                    )
+                    if ex.status_code == 200 and ex.json():
+                        pr_url = ex.json()[0].get("html_url")
+
+        logger.info(
+            "[github_adapter] commit_fixes: %d file(s) committed to %s "
+            "(%d skipped)", len(applied), branch, len(skipped),
+        )
+        return {
+            "branch": branch,
+            "commit_sha": commit_sha,
+            "commit_url": commit.get("html_url"),
+            "pr_url": pr_url,
+            "applied": applied,
+            "skipped": skipped,
+        }
 
     async def find_files(self, repo_url: str, pattern: str) -> list[RepoFile]:
         all_files = await self.list_files(repo_url)
