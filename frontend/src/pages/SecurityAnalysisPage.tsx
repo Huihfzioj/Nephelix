@@ -1,51 +1,35 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   Shield,
   AlertTriangle,
-  ChevronDown,
-  ChevronUp,
   Search,
   Loader2,
   AlertCircle,
   CheckCircle2,
 } from 'lucide-react';
-import { CodeBlock } from '@/components/shared/CodeBlock';
 import { SandboxAnimation } from '@/components/shared/SandboxAnimation';
+import {
+  FindingsSection,
+  StatCard,
+  CommitToGitHubCard,
+  withKeys,
+  type ScanFinding,
+  type FindingAction,
+} from '@/components/shared/SecurityFindings';
 import { apiClient } from '@/api/client';
-import type { SecurityScanFinding, SecurityScanSummary } from '@/api/client';
+import type { SecurityScanSummary } from '@/api/client';
 
 type ScanState = 'idle' | 'pending' | 'running' | 'completed' | 'failed';
-
-const severityColor: Record<string, string> = {
-  CRITICAL: 'bg-red-100 text-red-700 border-red-200',
-  HIGH:     'bg-orange-100 text-orange-600 border-orange-200',
-  MEDIUM:   'bg-yellow-100 text-yellow-600 border-yellow-200',
-  LOW:      'bg-blue-100 text-blue-600 border-blue-200',
-  UNKNOWN:  'bg-gray-100 text-gray-600 border-gray-200',
-};
-
-const EXT_LANG: Record<string, string> = {
-  js: 'javascript', jsx: 'jsx', ts: 'typescript', tsx: 'tsx',
-  py: 'python', go: 'go', java: 'java', rb: 'ruby', php: 'php',
-  cs: 'csharp', yaml: 'yaml', yml: 'yaml', tf: 'hcl', json: 'json',
-};
-
-const langForFile = (file: string): string => {
-  const ext = (file.split('.').pop() || '').toLowerCase();
-  return EXT_LANG[ext] || 'text';
-};
-
-const findingKey = (f: SecurityScanFinding, i: number) =>
-  `${f.rule_id}-${f.file}-${f.line}-${i}`;
 
 const SecurityAnalysisPage: React.FC = () => {
   const [repoUrl, setRepoUrl] = useState('');
   const [scanId, setScanId] = useState<string | null>(null);
   const [state, setState] = useState<ScanState>('idle');
-  const [findings, setFindings] = useState<SecurityScanFinding[]>([]);
+  const [findings, setFindings] = useState<ScanFinding[]>([]);
   const [summary, setSummary] = useState<SecurityScanSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [actions, setActions] = useState<Record<string, FindingAction>>({});
 
   // ── Poll the scan status while it is pending / running ────────────────────
   useEffect(() => {
@@ -55,7 +39,7 @@ const SecurityAnalysisPage: React.FC = () => {
       try {
         const res = await apiClient.getSecurityScanStatus(scanId);
         setState(res.status);
-        setFindings(res.findings || []);
+        setFindings(withKeys(res.findings || []));
         setSummary(res.summary);
         setError(res.error);
       } catch {
@@ -74,6 +58,7 @@ const SecurityAnalysisPage: React.FC = () => {
     setFindings([]);
     setSummary(null);
     setExpandedId(null);
+    setActions({});
     setScanId(null);
     setState('pending');
     try {
@@ -86,8 +71,8 @@ const SecurityAnalysisPage: React.FC = () => {
   };
 
   const scanning = state === 'pending' || state === 'running';
-  const fixable = findings.filter((f) => f.fixable);
-  const unfixable = findings.filter((f) => !f.fixable);
+  const fixable = useMemo(() => findings.filter((f) => f.fixable), [findings]);
+  const unfixable = useMemo(() => findings.filter((f) => !f.fixable), [findings]);
 
   return (
     <div className="max-w-5xl mx-auto space-y-6">
@@ -176,178 +161,34 @@ const SecurityAnalysisPage: React.FC = () => {
             </div>
           )}
 
-          {fixable.length > 0 && (
-            <div className="nephele-card">
-              <h2 className="text-lg font-semibold text-foreground mb-4 flex items-center gap-2">
-                <Shield className="w-5 h-5 text-accent" /> Fixable Vulnerabilities ({fixable.length})
-              </h2>
-              <div className="space-y-3">
-                {fixable.map((f, i) => {
-                  const key = findingKey(f, i);
-                  return (
-                    <FixableCard
-                      key={key}
-                      finding={f}
-                      expanded={expandedId === key}
-                      onToggle={() => setExpandedId(expandedId === key ? null : key)}
-                    />
-                  );
-                })}
-              </div>
-            </div>
-          )}
+          {/* Unfixable first — they need attention and cannot be auto-remediated. */}
+          <FindingsSection
+            title="Unfixable Vulnerabilities"
+            kind="unfixable"
+            findings={unfixable}
+            expandedId={expandedId}
+            setExpandedId={setExpandedId}
+          />
+          <FindingsSection
+            title="Fixable Vulnerabilities"
+            kind="fixable"
+            findings={fixable}
+            expandedId={expandedId}
+            setExpandedId={setExpandedId}
+            actionState={actions}
+            onApprove={(key) => setActions((prev) => ({ ...prev, [key]: 'approved' }))}
+            onDecline={(key) => setActions((prev) => ({ ...prev, [key]: 'declined' }))}
+          />
 
-          {unfixable.length > 0 && (
-            <div className="nephele-card">
-              <h2 className="text-lg font-semibold text-foreground mb-4 flex items-center gap-2">
-                <AlertTriangle className="w-5 h-5 text-orange-500" /> Unfixable Vulnerabilities ({unfixable.length})
-              </h2>
-              <div className="space-y-3">
-                {unfixable.map((f, i) => {
-                  const key = findingKey(f, i);
-                  return (
-                    <UnfixableCard
-                      key={key}
-                      finding={f}
-                      expanded={expandedId === key}
-                      onToggle={() => setExpandedId(expandedId === key ? null : key)}
-                    />
-                  );
-                })}
-              </div>
-            </div>
-          )}
+          {/* UI only for now — wiring to a commit endpoint comes later.
+              count = approved findings that carry a real proposed code fix. */}
+          <CommitToGitHubCard
+            count={fixable.filter((f) => actions[f.__key] === 'approved').length}
+          />
         </>
       )}
     </div>
   );
 };
-
-// ── Cards ─────────────────────────────────────────────────────────────────────
-
-const FixableCard: React.FC<{
-  finding: SecurityScanFinding;
-  expanded: boolean;
-  onToggle: () => void;
-}> = ({ finding, expanded, onToggle }) => {
-  const fix = finding.proposed_fix;
-  return (
-    <div className="rounded-xl border border-gray-200 p-4 transition-all">
-      <div className="flex items-center justify-between cursor-pointer" onClick={onToggle}>
-        <div className="flex items-center gap-3">
-          <span className={`px-2 py-0.5 rounded-full text-xs font-semibold border ${severityColor[finding.severity]}`}>
-            {finding.severity}
-          </span>
-          <div>
-            <p className="text-sm font-medium text-foreground">{finding.title || finding.rule_id}</p>
-            <p className="text-xs text-muted-foreground">
-              {finding.tool} · {finding.type}
-              {finding.file ? ` · ${finding.file}${finding.line ? `:${finding.line}` : ''}` : ''}
-            </p>
-          </div>
-        </div>
-        {expanded
-          ? <ChevronUp className="w-4 h-4 text-gray-400" />
-          : <ChevronDown className="w-4 h-4 text-gray-400" />}
-      </div>
-
-      {expanded && (
-        <div className="mt-4 space-y-3">
-          {finding.message && (
-            <p className="text-sm text-muted-foreground">{finding.message}</p>
-          )}
-
-          {finding.fix_type === 'dependency_upgrade' && finding.resource && (
-            <p className="text-sm text-muted-foreground">
-              Package: <span className="text-foreground">{finding.resource}</span>{' '}
-              {finding.version}
-              {finding.fixed_version && (
-                <> → <span className="text-accent font-medium">{finding.fixed_version}</span></>
-              )}
-            </p>
-          )}
-
-          {fix && (fix.before || fix.after) && (
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <p className="text-xs font-medium text-muted-foreground mb-1">Current</p>
-                <CodeBlock code={fix.before || finding.code} language={langForFile(finding.file)} showLineNumbers={false} />
-              </div>
-              <div>
-                <p className="text-xs font-medium text-accent mb-1">Proposed Fix</p>
-                <CodeBlock code={fix.after} language={langForFile(finding.file)} showLineNumbers={false} />
-              </div>
-            </div>
-          )}
-
-          {!fix && finding.code && (
-            <div>
-              <p className="text-xs font-medium text-muted-foreground mb-1">Offending code</p>
-              <CodeBlock code={finding.code} language={langForFile(finding.file)} showLineNumbers={false} />
-            </div>
-          )}
-
-          <p className="text-xs text-muted-foreground italic">
-            {fix?.reasoning || finding.fix_guidance}
-          </p>
-        </div>
-      )}
-    </div>
-  );
-};
-
-const UnfixableCard: React.FC<{
-  finding: SecurityScanFinding;
-  expanded: boolean;
-  onToggle: () => void;
-}> = ({ finding, expanded, onToggle }) => (
-  <div className="rounded-xl border border-gray-200 p-4 transition-all">
-    <div className="flex items-center justify-between cursor-pointer" onClick={onToggle}>
-      <div className="flex items-center gap-3">
-        <span className={`px-2 py-0.5 rounded-full text-xs font-semibold border ${severityColor[finding.severity]}`}>
-          {finding.severity}
-        </span>
-        <div>
-          <p className="text-sm font-medium text-foreground">{finding.title || finding.rule_id}</p>
-          <p className="text-xs text-muted-foreground">
-            {finding.tool} · {finding.type}
-            {finding.resource ? ` · ${finding.resource}` : ''}
-          </p>
-        </div>
-      </div>
-      {expanded
-        ? <ChevronUp className="w-4 h-4 text-gray-400" />
-        : <ChevronDown className="w-4 h-4 text-gray-400" />}
-    </div>
-
-    {expanded && (
-      <div className="mt-4 space-y-2">
-        {finding.message && (
-          <p className="text-sm text-muted-foreground">{finding.message}</p>
-        )}
-        {finding.version && (
-          <p className="text-xs text-muted-foreground">
-            Installed version: <span className="text-foreground">{finding.version}</span>
-          </p>
-        )}
-        <p className="text-xs text-muted-foreground">
-          Recommended action: <span className="text-foreground">{finding.fix_guidance}</span>
-        </p>
-        {finding.file && (
-          <p className="text-xs text-muted-foreground">
-            Location: {finding.file}{finding.line ? `:${finding.line}` : ''}
-          </p>
-        )}
-      </div>
-    )}
-  </div>
-);
-
-const StatCard: React.FC<{ label: string; value: string; color: string }> = ({ label, value, color }) => (
-  <div className="nephele-card p-4 text-center">
-    <p className={`text-2xl font-bold ${color}`}>{value}</p>
-    <p className="text-xs text-muted-foreground mt-1">{label}</p>
-  </div>
-);
 
 export default SecurityAnalysisPage;
