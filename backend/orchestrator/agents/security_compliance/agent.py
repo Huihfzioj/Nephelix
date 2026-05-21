@@ -1,19 +1,16 @@
-from collections import defaultdict
 from typing import Any
 from backend.orchestrator.agents.base import BaseAgent
-from backend.shared.schemas.pipeline_state import IaCOutput, PipelineState, AuditReport
+from backend.shared.schemas.pipeline_state import IaCOutput, PipelineState
 from backend.shared.workspace import get_workspace
-from backend.orchestrator.config import settings
-from backend.shared.finding_cache import get_finding_cache
+from backend.shared.finding_classifier import build_audit_report
 from backend.security.input_safeguard import guard_custom_policy_request
 import json
 import logging
-import os 
+import os
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-import httpx
 import sys
 
 logger = logging.getLogger(__name__)
@@ -37,15 +34,6 @@ _CHECKOV_PYTHON = (
     else sys.executable   # fallback to main env
 )
 
-OLLAMA_BASE_URL = "http://localhost:11434"
-OLLAMA_MODEL    = "qwen2.5-coder:7b"
-SERPER_API_KEY = settings.SERPER_API_KEY
-SERPER_API_URL = "https://google.serper.dev/search"
-
-ALWAYS_UNFIXABLE_RULE_PREFIXES = (
-    "CVE-",    # actual CVEs — no code fix available
-    "GHSA-",   # GitHub security advisories
-)
 _OPA_BINARY = os.environ.get("OPA_BIN") or (
     r"C:\opa\opa.exe" if os.path.isfile(r"C:\opa\opa.exe") else None
 ) or shutil.which("opa") or shutil.which("opa.exe")
@@ -139,225 +127,21 @@ class SecurityAndComplianceAgent(BaseAgent):
             if not self.opa_available:
                 logger.info("[iac_security] skipping opa")
 
-            classified_findings = await self.classify_findings(all_findings)
-            report = self.build_report(classified_findings)
+            # Categorize + build the report through the SHARED classifier so
+            # this agent and the source_security_scan agent agree on what
+            # "fixable" means and on the compliance gate.
+            report = build_audit_report(all_findings)
             logger.info(
-                f"[iac_security] total={len(all_findings)}"
-                f"fixable={len(report.fixable_findings)}"
-                f"unfixable={len(report.unfixable_findings)}"
-                f"critical={report.critical_count}"
+                f"[iac_security] total={len(all_findings)} "
+                f"fixable={len(report.fixable_findings)} "
+                f"unfixable={len(report.unfixable_findings)} "
+                f"critical={report.critical_count} "
                 f"passed={report.compliance_passed}"
             )
             return {"audit_report": report}
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    async def classify_findings(self, findings: list[dict]) -> list[dict]:
-        classified = []
-        grouped = defaultdict(list)
-        for f in findings:
-            key = f"{f.get("tool")}_{f.get("rule_id")}"
-            grouped[key].append(f)
-
-        cache = get_finding_cache()
-
-        for key, group in grouped.items():
-            sample = group[0]
-            rule_id = sample.get("rule_id", "")
-
-            if rule_id.startswith(ALWAYS_UNFIXABLE_RULE_PREFIXES):
-                classification = self.cve_classification(rule_id)
-
-            elif (cached := cache.get(key)) is not None:
-                logger.info(f"[iac_security] Using cached result for classification")
-                classification = cached
-
-            else:
-                classification = await self.get_classification(sample)
-                cache.set(key, classification)
-
-            for f in group:
-                f.update(classification)
-                classified.append(f)
-        return classified
-    
-    async def get_classification(self, finding: dict) -> dict:
-        search_results = await self.web_search(finding)
-        prompt = self.build_prompt(finding, search_results)
-        try:
-            response = httpx.post(
-                f"{OLLAMA_BASE_URL}/api/generate",
-                json={
-                    "model": OLLAMA_MODEL,
-                    "prompt": prompt,
-                    "stream": False,
-                    "options": {"temperature": 0.1, "num_predict": 500}
-                },
-                timeout=180
-            )
-            response.raise_for_status()
-            result = response.json().get("response", "").strip()
-            print(f"LLM result \n {result}")
-            import re
-            json_match = re.search(r'\{[^{}]*"fixable"[^{}]*\}', result, re.DOTALL)
-            if json_match:
-                classification = json.loads(json_match.group())
-                if 'references' in classification:
-                    # If references is a string, convert to list
-                    if isinstance(classification['references'], str):
-                        classification['references'] = [classification['references']]
-                    # If references is a tuple, convert to list
-                    elif isinstance(classification['references'], tuple):
-                        classification['references'] = list(classification['references'])
-                    # If it's None or empty, set to empty list
-                    elif not classification['references']:
-                        classification['references'] = []
-                    # Ensure it's a list
-                    elif not isinstance(classification['references'], list):
-                        classification['references'] = [str(classification['references'])]
-                else:
-                    classification['references'] = []
-                # Ensure all fields exist
-                required = ['fixable', 'requires_human_intervention', 'fix_type', 
-                           'fix_difficulty', 'fix_guidance', 'references']
-                if all(field in classification for field in required):
-                    return classification
-            return self.fallback_classification(finding)
-            
-        except Exception as e:
-            logger.error(f"[iac_security] LLM Classification failed: {e}")
-            return self.fallback_classification(finding)
-        
-    async def web_search(self, finding: dict) -> str:
-        if not SERPER_API_KEY:
-            return ""
-        rule_id = finding.get("rule_id", "")
-        tool = finding.get("tool", "")
-        message = finding.get("message", "")
-        if rule_id.startswith(('CVE-', 'GHSA-')):
-            query = f"{rule_id} vulnerability fix patch"
-        elif tool == 'checkov':
-            query = f"Checkov {rule_id} fix remediation"
-        elif tool == 'trivy':
-            query = f"Trivy {rule_id} fix solution"
-        else:
-            query = f"{rule_id} {message[:100]} fix"
-        
-        headers = {
-            'X-API-KEY': SERPER_API_KEY,
-            'Content-Type': 'application/json'
-        }
-        
-        payload = {'q': query, 'num': 3}
-        
-        try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                response = await client.post(SERPER_API_URL, headers=headers, json=payload)
-                response.raise_for_status()
-                results = response.json()
-                
-                # Format results as simple text
-                formatted = []
-                for r in results.get('organic', [])[:3]:
-                    title = r.get('title', '')
-                    snippet = r.get('snippet', '')
-                    link = r.get('link', '')
-                    formatted.append(f"• {title}\n  {snippet}\n  Source: {link}")
-                
-                # Add answer box if available
-                if results.get('answerBox'):
-                    answer = results.get('answerBox', {}).get('answer', '')
-                    if answer:
-                        formatted.insert(0, f"Quick Answer: {answer}")
-                
-                return "\n\n".join(formatted)
-                
-        except Exception as e:
-            logger.error(f"[web_search] Error: {e}")
-            return ""
-        
-    def build_prompt(self, finding: dict, search_results: str) -> str:
-        prompt = f"""Classify this security finding:
-
-        Tool: {finding.get('tool')}
-        Rule ID: {finding.get('rule_id')}
-        Severity: {finding.get('severity')}
-        Message: {finding.get('message')}
-        Resource: {finding.get('resource')}
-        """
-            
-        if search_results:
-            prompt += f"""
-        Web Search Results:
-        {search_results}
-
-        Based on the search results, classify this finding.
-        """
-        else:
-            prompt += """
-        Classify this finding based on your knowledge.
-        """
-            
-            prompt += """
-        Return ONLY JSON with:
-        {
-            "fixable": true/false,
-            "requires_human_intervention": true/false,
-            "fix_type": "code_change|configuration_change|infrastructure_change|human_review|upstream_patch",
-            "fix_difficulty": "easy|medium|hard",
-            "fix_guidance": "specific steps to fix",
-            "references": ["url1", "url2"]
-        }
-
-        IMPORTANT: references must be a JSON array of strings, even if empty or only one URL.
-        Return ONLY valid JSON, no other text."""
-    
-        return prompt
-    
-    def cve_classification(self, rule_id: str) -> dict:
-        """Static classification for CVEs"""
-        return {
-            'fixable': False,
-            'requires_human_intervention': True,
-            'fix_type': 'upstream_patch',
-            'fix_difficulty': 'hard',
-            'fix_guidance': f'Update to a version that addresses {rule_id}',
-            'references': [f'https://nvd.nist.gov/vuln/detail/{rule_id}']
-        }
-    
-    def fallback_classification(self, finding: dict) -> dict:
-        """Simple fallback classification"""
-        tool = finding.get('tool', '')
-        
-        if tool == 'checkov':
-            return {
-                'fixable': True,
-                'requires_human_intervention': False,
-                'fix_type': 'code_change',
-                'fix_difficulty': 'medium',
-                'fix_guidance': f'Modify IaC to comply with {finding.get("rule_id")}',
-                'references': ['https://www.checkov.io/']
-            }
-        elif tool == 'trivy':
-            return {
-                'fixable': True,
-                'requires_human_intervention': False,
-                'fix_type': 'code_change',
-                'fix_difficulty': 'medium',
-                'fix_guidance': 'Update configuration to fix finding',
-                'references': ['https://aquasecurity.github.io/trivy/']
-            }
-        else:
-            return {
-                'fixable': True,
-                'requires_human_intervention': False,
-                'fix_type': 'code_change',
-                'fix_difficulty': 'medium',
-                'fix_guidance': 'Review and fix security finding',
-                'references': []
-            }
-        
-        # Add inside SecurityAndComplianceAgent
     def ensure_provider_pinning(self, terraform_script: str, provider: str) -> str:
         """
         Ensure terraform required_providers pinning exists for selected cloud provider.
@@ -480,14 +264,21 @@ class SecurityAndComplianceAgent(BaseAgent):
             except ValueError:
                 file_rel = file_abs
 
+            # Canonical finding schema — see backend/shared/finding_classifier.py.
             findings.append({
                 "tool": "checkov",
+                "type": "MISCONFIG",
                 "rule_id": rule_id,
                 "severity": severity.upper(),
-                "file": file_rel,
-                "resource": resource,
+                "title": name or rule_id,
                 "message": name or message,
-                "guideline": guideline
+                "file": file_rel,
+                "line": 0,
+                "resource": resource,
+                "version": "",
+                "fixed_version": "",
+                "code": "",
+                "guideline": guideline,
             })
         return findings
     
@@ -554,35 +345,53 @@ class SecurityAndComplianceAgent(BaseAgent):
 
             target = res.get("Target", "Dockerfile")
 
+            # Canonical finding schema — see backend/shared/finding_classifier.py.
             for m in res.get("Misconfigurations") or []:
                 if not isinstance(m, dict):
                     continue
                 findings.append({
-                    "tool":      "trivy",
-                    "rule_id":   m.get("ID",         ""),
-                    "severity":  (m.get("Severity") or "MEDIUM").upper(),
-                    "file":      target,
-                    "resource":  "",
-                    "message":   m.get("Message",    ""),
-                    "guideline": m.get("Resolution", ""),
+                    "tool":          "trivy",
+                    "type":          "MISCONFIG",
+                    "rule_id":       m.get("ID", ""),
+                    "severity":      (m.get("Severity") or "MEDIUM").upper(),
+                    "title":         m.get("Title", "") or m.get("ID", ""),
+                    "message":       m.get("Message", ""),
+                    "file":          target,
+                    "line":          0,
+                    "resource":      "",
+                    "version":       "",
+                    "fixed_version": "",
+                    "code":          "",
+                    "guideline":     m.get("Resolution", ""),
                 })
 
             for v in res.get("Vulnerabilities") or []:
                 if not isinstance(v, dict):
                     continue
-                sev = (v.get("Severity") or "UNKNOWN").upper()
+                # VulnerabilityID is already a CVE-…/GHSA-… id — use it as
+                # rule_id verbatim (the old f"CVE-{id}" double-prefixed it).
+                vuln_id = v.get("VulnerabilityID", "")
+                fixed = v.get("FixedVersion", "")
                 findings.append({
-                    "tool":      "trivy",
-                    "rule_id":   f"CVE-{v.get('VulnerabilityID', '')}",
-                    "severity":  sev,
-                    "file":      target,
-                    "resource":  v.get("PkgName", ""),
+                    "tool":          "trivy",
+                    "type":          "CVE",
+                    "rule_id":       vuln_id,
+                    "severity":      (v.get("Severity") or "UNKNOWN").upper(),
+                    "title":         v.get("Title", "") or vuln_id,
                     "message": (
-                        f"{v.get('VulnerabilityID', '')} in "
-                        f"{v.get('PkgName', '')} {v.get('InstalledVersion', '')} — "
-                        f"{v.get('Title', '')}"
+                        f"{vuln_id} in {v.get('PkgName', '')} "
+                        f"{v.get('InstalledVersion', '')} — {v.get('Title', '')}"
                     ),
-                    "guideline": f"Upgrade to {v.get('FixedVersion', 'patched version')}",
+                    "file":          target,
+                    "line":          0,
+                    "resource":      v.get("PkgName", ""),
+                    "version":       v.get("InstalledVersion", ""),
+                    "fixed_version": fixed,
+                    "code":          "",
+                    "guideline": (
+                        f"Upgrade to {fixed}" if fixed
+                        else "No fixed version published."
+                    ),
                 })
 
         return findings
@@ -718,14 +527,22 @@ class SecurityAndComplianceAgent(BaseAgent):
                     value = expr.get("value", [])
                     if isinstance(value, list):
                         for v in value:
+                            # Canonical finding schema — see
+                            # backend/shared/finding_classifier.py.
                             violations.append({
-                                "tool":     "opa",
-                                "rule_id":  v.get("rule_id",  "CUSTOM_POLICY"),
-                                "severity": v.get("severity", "HIGH").upper(),
-                                "file":     "main.tf",
-                                "resource": v.get("resource", ""),
-                                "message":  v.get("message",  "Policy violation"),
-                                "guideline":v.get("guideline",""),
+                                "tool":          "opa",
+                                "type":          "POLICY",
+                                "rule_id":       v.get("rule_id", "CUSTOM_POLICY"),
+                                "severity":      v.get("severity", "HIGH").upper(),
+                                "title":         v.get("message", "Policy violation"),
+                                "file":          "main.tf",
+                                "line":          0,
+                                "resource":      v.get("resource", ""),
+                                "version":       "",
+                                "fixed_version": "",
+                                "code":          "",
+                                "message":       v.get("message", "Policy violation"),
+                                "guideline":     v.get("guideline", ""),
                             })
             return violations
 
@@ -819,26 +636,3 @@ class SecurityAndComplianceAgent(BaseAgent):
             except Exception:
                 continue
         return "--v0-compatible"
-    
-    def build_report(self, findings: list[dict]) -> AuditReport:
-        fixable = [f for f in findings if f.get('fixable', True)]
-        unfixable = [f for f in findings if not f.get('fixable', True)]
-
-        critical_count = sum(
-            1 for f in findings if f.get("severity") == "CRITICAL"
-        )
-        high_count = sum(
-            1 for f in findings if f.get("severity") == "HIGH"
-        )
-
-        # Pipeline is blocked only by unfixable findings
-        # Fixable findings trigger regeneration, not blocking
-        compliance_passed = len(unfixable) == 0
-
-        return AuditReport(
-            compliance_passed  = compliance_passed,
-            critical_count     = critical_count,
-            high_count         = high_count,
-            fixable_findings   = fixable,
-            unfixable_findings = unfixable,
-        )

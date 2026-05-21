@@ -27,6 +27,60 @@ export interface ApprovalPayload {
   comment: string;
 }
 
+// ── Security scan ────────────────────────────────────────────────────────────
+
+export interface ProposedFix {
+  before: string;
+  after: string;
+  reasoning: string;
+}
+
+export interface SecurityScanFinding {
+  tool: string;
+  type: string;
+  rule_id: string;
+  severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW' | 'UNKNOWN';
+  title: string;
+  message: string;
+  file: string;
+  line: number;
+  resource: string;
+  version: string;
+  fixed_version: string;
+  code: string;
+  guideline?: string;
+  fixable: boolean;
+  fix_type: string;
+  fix_difficulty: string;
+  requires_human_intervention: boolean;
+  fix_guidance: string;
+  proposed_fix?: ProposedFix;
+}
+
+export interface SecurityScanSummary {
+  compliance_passed: boolean;
+  total: number;
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+}
+
+export interface SecurityScanRunResponse {
+  scan_id: string;
+  status: string;
+  message: string;
+}
+
+export interface SecurityScanStatusResponse {
+  scan_id: string;
+  status: 'pending' | 'running' | 'completed' | 'failed';
+  repo_url: string;
+  summary: SecurityScanSummary | null;
+  findings: SecurityScanFinding[];
+  error: string | null;
+}
+
 class ApiClient {
   private instance: AxiosInstance;
 
@@ -74,6 +128,24 @@ class ApiClient {
 
   async getHealth(): Promise<{ status: string; service: string }> {
     const response = await this.instance.get('/health');
+    return response.data;
+  }
+
+  async startSecurityScan(
+    repoUrl: string,
+    policyProfile = 'standard',
+  ): Promise<SecurityScanRunResponse> {
+    const response = await this.instance.post<SecurityScanRunResponse>('/security-scan/run', {
+      repo_url: repoUrl,
+      policy_profile: policyProfile,
+    });
+    return response.data;
+  }
+
+  async getSecurityScanStatus(scanId: string): Promise<SecurityScanStatusResponse> {
+    const response = await this.instance.get<SecurityScanStatusResponse>(
+      `/security-scan/status/${scanId}`,
+    );
     return response.data;
   }
 }

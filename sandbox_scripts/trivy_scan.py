@@ -104,18 +104,26 @@ def main():
         })
         return
 
+    # Canonical finding schema — shared with the security_compliance agent;
+    # see backend/shared/finding_classifier.py. `fixed_version` is what makes
+    # a CVE fixable (dependency bump) vs unfixable (no patch published).
     findings = []
     for result in (d.get("Results") or []):
+        target = result.get("Target", "")
         for vuln in (result.get("Vulnerabilities") or []):
             findings.append({
                 "tool": "trivy",
                 "type": "CVE",
-                "id": vuln.get("VulnerabilityID", ""),
-                "title": vuln.get("Title", ""),
+                "rule_id": vuln.get("VulnerabilityID", ""),
                 "severity": vuln.get("Severity", "UNKNOWN"),
-                "package": vuln.get("PkgName", ""),
+                "title": vuln.get("Title", "") or vuln.get("VulnerabilityID", ""),
+                "message": vuln.get("Description", "") or vuln.get("Title", ""),
+                "file": target,
+                "line": 0,
+                "resource": vuln.get("PkgName", ""),
                 "version": vuln.get("InstalledVersion", ""),
-                "target": result.get("Target", ""),
+                "fixed_version": vuln.get("FixedVersion", ""),
+                "code": "",
             })
 
     _frame({"tool": "trivy", "findings": findings})

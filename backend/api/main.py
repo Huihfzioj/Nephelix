@@ -23,6 +23,7 @@ from backend.api.routers.recommendation_actions import router as rec_actions_rou
 from backend.api.routers.audit_log import router as audit_log_router
 from backend.api.routers.inventory import router as inventory_router
 from backend.api.routers.notifications import router as notifications_router
+from backend.api.routers.security_scan import router as security_scan_router
  
 logging.basicConfig(
     level=logging.INFO,
@@ -155,6 +156,7 @@ app.include_router(rec_actions_router)
 app.include_router(audit_log_router)
 app.include_router(inventory_router)
 app.include_router(notifications_router)
+app.include_router(security_scan_router)
  
  
 @app.get("/api/v1/health")
