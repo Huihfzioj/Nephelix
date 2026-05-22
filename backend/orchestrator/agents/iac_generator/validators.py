@@ -195,19 +195,37 @@ class TerraformValidationPipeline:
             error="\n".join(error_lines)
         )
     
+    @staticmethod
+    def _normalize_provider(provider: str) -> str:
+        """Map any cloud / Terraform-provider spelling to a canonical key.
+
+        The agent passes the cloud name ('aws' / 'azure' / 'gcp'), but the
+        old routing compared against Terraform provider names ('azurerm' /
+        'google') — which never matched, so Azure and GCP plan validation
+        was silently skipped on every run.
+        """
+        p = str(provider or "").lower()
+        if "aws" in p:
+            return "aws"
+        if "azur" in p:                       # azure, azurerm
+            return "azure"
+        if "gcp" in p or "google" in p:
+            return "gcp"
+        return p
+
     def validate_plan(self, terraform_script: str, provider: str, workspace: Path | None) -> ValidationResult:
         """Routes to correct plan strategy based on provider and credential availability"""
-
-        if provider == "aws":
+        prov = self._normalize_provider(provider)
+        if prov == "aws":
             return self.plan_aws(terraform_script, workspace)
-        elif provider == "google":
+        elif prov == "gcp":
             return self.plan_google(terraform_script, workspace)
-        elif provider == "azurerm":
+        elif prov == "azure":
             return self.plan_azure(terraform_script, workspace)
         else:
             logger.warning(f"[IaC validation] unknown provider '{provider}' - skipping plan")
             return ValidationResult(
-                passed=True, 
+                passed=True,
                 layer="plan",
                 error=f"skipped - unsupported provider: {provider}"
             )
@@ -358,7 +376,11 @@ class TerraformValidationPipeline:
                             )
             
             if workspace is not None:
-                self.save_plan_json(tmp_dir, script, env, workspace)
+                # Persist the ORIGINAL script as the deliverable main.tf —
+                # never `script`, which on the LocalStack path carries a
+                # provider block pointed at localhost:4566 (not appliable
+                # to a real cloud). plan.json still comes from plan.out.
+                self.save_plan_json(tmp_dir, terraform_script, env, workspace)
 
             return ValidationResult(passed=True, layer="plan")
 
@@ -366,14 +388,35 @@ class TerraformValidationPipeline:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
     def strip_provider_block(self, terraform_script: str) -> str:
-        import re 
-        result = re.sub(
-            r'provider\s+"aws"\s*\{[^}]*\}',
-            "",
-            terraform_script,
-            flags=re.DOTALL,
-        )
-        return result.strip()
+        """Remove every `provider "<name>" { ... }` block so a validation-only
+        provider can be injected without collisions.
+
+        Brace-balanced — the old `\\{[^}]*\\}` regex stopped at the first `}`,
+        so a provider block with a nested block (endpoints {}, assume_role {})
+        was only partially stripped; and it matched `aws` only, leaving
+        azurerm / google provider blocks behind.
+        """
+        import re
+        pat = re.compile(r'provider\s+"[^"]+"\s*\{')
+        out: list[str] = []
+        i = 0
+        while True:
+            m = pat.search(terraform_script, i)
+            if not m:
+                out.append(terraform_script[i:])
+                break
+            out.append(terraform_script[i:m.start()])
+            depth = 1
+            j = m.end()
+            while j < len(terraform_script) and depth:
+                ch = terraform_script[j]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                j += 1
+            i = j
+        return "".join(out).strip()
     
     def save_plan_json(self, tmp_dir: str, script: str, env: dict, workspace: Path) -> None:
         plan_json_path = workspace / "plan.json"

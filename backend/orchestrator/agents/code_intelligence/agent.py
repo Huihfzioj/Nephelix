@@ -3250,6 +3250,17 @@ class CodeIntelligenceAgent(BaseAgent):
                         and not any(t in fw for t in _SSR_KEEP))
                        ((s.framework or "").lower())
                 }
+                # Repo-relative paths of those SPAs.  The repo-root scan ('.')
+                # walks the WHOLE tree, so an `axios.get('/api/…')` inside
+                # frontend/src/ gets picked up and (wrongly) attributed to the
+                # root backend service.  A "route" whose file lives under an
+                # SPA path is a client-side CALL, not a server registration —
+                # drop it below.
+                _spa_paths = tuple(
+                    _p for s in new_services if s.name in _pure_spa_names
+                    for _p in [(s.path or "").replace("\\", "/").strip("/")]
+                    if _p and _p != "."
+                )
                 for _svc_key, _blob in (_rr.get("by_service") or {}).items():
                     _norm = _svc_key.strip("/") if _svc_key != "." else "."
                     _sname = (_path_to_name.get(_norm)
@@ -3264,8 +3275,16 @@ class CodeIntelligenceAgent(BaseAgent):
                             _sname,
                         )
                         continue
-                    _route_by_name[_sname] = _blob
+                    _kept = []
                     for _r in (_blob.get("routes") or []):
+                        # A route file under a pure-SPA path is a client-side
+                        # axios/fetch call, not a server route — drop it.
+                        _rrel = (_r.get("file") or "").replace("\\", "/")
+                        _rrel = _rrel.split("/repo/", 1)[-1].lstrip("/")
+                        if any(_rrel == _sp or _rrel.startswith(_sp + "/")
+                               for _sp in _spa_paths):
+                            continue
+                        _kept.append(_r)
                         report_route_table.append(RouteInfo(
                             service_name=_sname,
                             method=_r.get("method") or "any",
@@ -3275,6 +3294,9 @@ class CodeIntelligenceAgent(BaseAgent):
                             is_health=bool(_r.get("is_health")),
                             registered=bool(_r.get("registered", True)),
                         ))
+                    if len(_kept) != len(_blob.get("routes") or []):
+                        _blob = {**_blob, "routes": _kept}
+                    _route_by_name[_sname] = _blob
                 # Pick a global health hint: prefer the primary web/app
                 # service's health path, else any service's.
                 for _s in new_services:
@@ -3764,13 +3786,13 @@ class CodeIntelligenceAgent(BaseAgent):
         if not health_endpoint and _config_health_hint:
             health_endpoint = _config_health_hint
         # Was a REAL health endpoint detected (Dockerfile HEALTHCHECK,
-        # an actual code route, or a Spring actuator)?  If not, "/health"
-        # below is a GUESS — downstream must NOT emit an HTTP GET probe
-        # against it (it would 404 and crash-loop a service that has no
-        # such route); it should fall back to a TCP probe instead.
+        # an actual code route, or a Spring actuator)?  If not, leave
+        # `health_endpoint` EMPTY — do not fabricate "/health" (a phantom
+        # path that isn't in the route table).  `health_port` below still
+        # resolves, so downstream can TCP-probe the service instead.
         _health_is_real = bool(health_endpoint)
         if not health_endpoint:
-            health_endpoint = "/health"
+            health_endpoint = ""
 
         # Health port = the exposed port of the service that actually
         # serves `health_endpoint` (its resolved route table contains
