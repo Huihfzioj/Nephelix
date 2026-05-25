@@ -13,6 +13,10 @@ VECTOR_DB_PATH = str(_PROJECT_ROOT / "scripts" / "vector_db")
 COLLECTION_NAME = "iac_knowledge_base"
 EMBEDDING_MODEL = "sentence-transformers/all-mpnet-base-v2"
 
+# Cap the RAG section so the prompt stays focused and within budget.
+_MAX_RAG_RESOURCES = 8
+_MAX_EXAMPLES_PER_RESOURCE = 1
+
 @dataclass
 class ResourceResult:
     resource: str
@@ -28,6 +32,9 @@ class ModuleResult:
     source: str
     description: str
     provider: str
+    version: str
+    required_inputs: list[dict]   # [{name, type}, ...]
+    optional_inputs: list[str]
     score: float
 
 @dataclass 
@@ -51,8 +58,25 @@ class NaiveRAGRetriever:
             f"[RAG_IaC_Generator] loaded collection {COLLECTION_NAME}"
         )
 
+    @staticmethod
+    def _kb_provider(raw) -> str:
+        """Cloud name → the provider key the KB is actually indexed under.
+
+        build_rag.py stores every resource/module under the TERRAFORM
+        provider name — 'aws' / 'azurerm' / 'google'.  The pipeline passes
+        the CLOUD name — 'aws' / 'azure' / 'gcp'.  Without this mapping the
+        `where={"provider": ...}` filter never matched for Azure or GCP, so
+        RAG silently returned nothing for two of the three clouds.
+        """
+        p = str(getattr(raw, "value", raw) or "").lower()
+        if "azur" in p:
+            return "azurerm"
+        if "gcp" in p or "google" in p:
+            return "google"
+        return "aws"
+
     def retrieve(self, architecture: ArchitectureReport, cloud: CloudSelection | None, n_modules: int = 4) -> RAGContext:
-        provider = str(cloud.recommended).lower() if cloud else "aws"
+        provider = self._kb_provider(cloud.recommended if cloud else "aws")
         seen: set[str] = set()
         all_resources: list[ResourceResult] = []
 
@@ -83,6 +107,11 @@ class NaiveRAGRetriever:
             if r.resource not in seen:
                 seen.add(r.resource)
                 all_resources.append(r)
+
+        # Rerank globally by similarity and cap — the per-bucket loops above
+        # can over-collect; keep the prompt focused and within budget.
+        all_resources.sort(key=lambda r: r.score)
+        all_resources = all_resources[:_MAX_RAG_RESOURCES]
 
         # ── 4. Modules (cluster-level) ────────────────────────────────────────
         modules = self.retrieve_modules(cluster_query, provider, n_modules)
@@ -175,8 +204,24 @@ class NaiveRAGRetriever:
                 example_hcl   = example_hcl,
                 score         = results["distances"][0][i],
             ))
-        return resources 
-    
+        return resources
+
+    def retrieve_for_error(self, resource_types: list[str], cloud: CloudSelection | None) -> str:
+        """Targeted lookup for the validate/fix loop: given the resource types
+        named in a validation error, fetch their correct schema from the KB
+        so the fix prompt is grounded in real argument lists."""
+        if not resource_types:
+            return ""
+        provider = self._kb_provider(cloud.recommended if cloud else "aws")
+        seen: set[str] = set()
+        hits: list[ResourceResult] = []
+        for rt in resource_types[:4]:
+            for r in self.retrieve_resources(rt, provider, n=1):
+                if r.resource and r.resource not in seen:
+                    seen.add(r.resource)
+                    hits.append(r)
+        return self.format_resources(hits) if hits else ""
+
     def retrieve_modules(self, query: str, provider: str, n: int) -> list[ModuleResult]:
         try:
             results = self.collection.query(
@@ -193,11 +238,22 @@ class NaiveRAGRetriever:
         
         modules = []
         for i, meta in enumerate(results["metadatas"][0]):
+            try:
+                required_inputs = json.loads(meta.get("required_inputs", "[]"))
+            except (json.JSONDecodeError, ValueError):
+                required_inputs = []
+            try:
+                optional_inputs = json.loads(meta.get("optional_inputs", "[]"))
+            except (json.JSONDecodeError, ValueError):
+                optional_inputs = []
             modules.append(ModuleResult(
-                source      = meta.get("source", ""),
-                description = meta.get("description", ""),
-                provider    = meta.get("provider", ""),
-                score       = results["distances"][0][i],
+                source          = meta.get("source", ""),
+                description     = meta.get("description", ""),
+                provider        = meta.get("provider", ""),
+                version         = meta.get("version", ""),
+                required_inputs = required_inputs,
+                optional_inputs = optional_inputs,
+                score           = results["distances"][0][i],
             ))
         return modules
     
@@ -216,8 +272,8 @@ class NaiveRAGRetriever:
             if r.dependencies:
                 lines.append(f"**Also requires:** `{'`, `'.join(r.dependencies)}`")
 
-            # Render each named example with its title
-            for ex in r.example_hcl:
+            # Render named example(s) — capped to keep the prompt focused.
+            for ex in r.example_hcl[:_MAX_EXAMPLES_PER_RESOURCE]:
                 lines.append(f"\n**{ex['title']}**")
                 lines.append(f"```hcl\n{ex['code']}\n```")
 
@@ -227,12 +283,39 @@ class NaiveRAGRetriever:
     
     def format_modules(self, modules: list[ModuleResult]) -> str:
         lines = [
-            "## Reference Modules",
-            "Consider these verified community modules as structural references.",
+            "## Verified Terraform Registry Modules",
+            "Prefer a verified module over hand-writing the equivalent "
+            "resources — it is a vetted, plan-clean composition. If you use "
+            "one, copy the `source` and `version` EXACTLY and set EVERY "
+            "required input listed.",
             "",
         ]
-
         for m in modules:
-            lines.append(f"- **`{m.source}`** — {m.description}")
-
+            if not m.source:
+                continue
+            mod_name = m.source.split("/")[1] if "/" in m.source else m.source
+            mod_name = mod_name.replace("-", "_")
+            lines.append(f"### `{m.source}`")
+            if m.description:
+                lines.append(m.description)
+            lines.append("```hcl")
+            lines.append(f'module "{mod_name}" {{')
+            lines.append(f'  source  = "{m.source}"')
+            if m.version:
+                lines.append(f'  version = "{m.version}"')
+            if m.required_inputs:
+                req = ", ".join(
+                    f'{i.get("name")} ({i.get("type", "string")})'
+                    for i in m.required_inputs
+                )
+                lines.append(f"  # Required — you MUST set every one of these:")
+                lines.append(f"  #   {req}")
+            if m.optional_inputs:
+                lines.append(
+                    "  # Optional (set as needed): "
+                    + ", ".join(m.optional_inputs[:12])
+                )
+            lines.append("}")
+            lines.append("```")
+            lines.append("")
         return "\n".join(lines)

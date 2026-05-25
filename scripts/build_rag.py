@@ -54,6 +54,37 @@ def fetch_verified_modules(provider: str, limit: int = 30) -> list[dict]:
         return r.json().get("modules", [])
     except Exception:
         return []
+
+
+def fetch_module_inputs(namespace: str, name: str, provider: str,
+                        version: str = "") -> tuple[list[dict], list[dict]]:
+    """Fetch a verified module's INPUT schema from the Registry detail API.
+
+    The module list endpoint gives only name/description — without the input
+    schema the LLM cannot write a complete `module {}` block.  The detail
+    endpoint returns `root.inputs`, each `{name, type, default, required}`;
+    a registry input is REQUIRED exactly when it has no `default`.
+
+    Returns (required_inputs, optional_inputs) — each item {name, type}.
+    """
+    base = f"https://registry.terraform.io/v1/modules/{namespace}/{name}/{provider}"
+    url = f"{base}/{version}" if version else base
+    try:
+        r = httpx.get(url, timeout=20, follow_redirects=True)
+        if r.status_code != 200:
+            return [], []
+        root = (r.json() or {}).get("root", {}) or {}
+        required, optional = [], []
+        for inp in (root.get("inputs") or []):
+            nm = inp.get("name", "")
+            if not nm:
+                continue
+            is_req = inp.get("required", "default" not in inp)
+            entry = {"name": nm, "type": str(inp.get("type") or "string")[:60]}
+            (required if is_req else optional).append(entry)
+        return required, optional
+    except Exception:
+        return [], []
     
 def parse_resource_doc(provider: str, resource: str, markdown: str) -> dict:
     resource_id = f"{provider}_{resource}"
@@ -194,28 +225,40 @@ def format_named_examples(named_examples: list[dict]) -> str:
 
     return "\n".join(lines)
 
-def parse_module(module: dict) -> dict:
-    name = module.get("name","")
+def parse_module(module: dict,
+                 required_inputs: list[dict] | None = None,
+                 optional_inputs: list[dict] | None = None) -> dict:
+    name = module.get("name", "")
     namespace = module.get("namespace", "")
     provider = module.get("provider", "")
     description = module.get("description", "")
+    version = str(module.get("version", "") or "")
+    required_inputs = required_inputs or []
+    optional_inputs = optional_inputs or []
 
+    req_names = ", ".join(i["name"] for i in required_inputs) or "none"
     embed_text = f"""
 Terraform module: {namespace}/{name}/{provider}
 Description: {description}
 Use this module for: {name.replace('-', ' ')} on {provider}
+Required inputs: {req_names}
 """.strip()
-    
+
     return {
         "id": f"module_{namespace}_{name}_{provider}",
         "embed_text": embed_text,
         "metadata": {
-            "type":      "module",
-            "name":      name,
-            "namespace": namespace,
-            "provider":  provider,
-            "description": description[:500],
-            "source":    f"{namespace}/{name}/{provider}",
+            "type":            "module",
+            "name":            name,
+            "namespace":       namespace,
+            "provider":        provider,
+            "description":     description[:500],
+            "source":          f"{namespace}/{name}/{provider}",
+            "version":         version,
+            # input schema — what makes the module actually usable by the LLM
+            "required_inputs": json.dumps(required_inputs[:25], ensure_ascii=False),
+            "optional_inputs": json.dumps(
+                [i["name"] for i in optional_inputs[:40]], ensure_ascii=False),
         }
     }
 
@@ -262,11 +305,20 @@ def build_knowledge_base(providers: list[str] = ["aws", "google", "azurerm"], sk
     print("\n[Modules] fetching verified modules")
     for provider in providers:
         modules = fetch_verified_modules(provider, limit=100)
-        for module in modules:
-            parsed = parse_module(module)
+        for j, module in enumerate(modules, 1):
+            # Fetch the input schema so the module is actually usable by the
+            # LLM (it needs the required-input list to write a complete block).
+            req, opt = fetch_module_inputs(
+                module.get("namespace", ""), module.get("name", ""),
+                module.get("provider", ""), str(module.get("version", "") or ""),
+            )
+            parsed = parse_module(module, req, opt)
             documents.append(parsed["embed_text"])
             metadatas.append(parsed["metadata"])
             ids.append(parsed["id"])
+            print(f"  [{j}/{len(modules)}] {parsed['metadata']['source']} "
+                  f"({len(req)} required inputs)")
+            time.sleep(0.25)
         print(f"{len(modules)} modules found for {provider}")
 
     print(f"\n Embedding and storing {len(documents)} documents")

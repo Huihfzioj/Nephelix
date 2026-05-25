@@ -6,6 +6,7 @@ from backend.orchestrator.agents.security_compliance.agent import SecurityAndCom
 from backend.orchestrator.agents.source_security_scan.agent import SourceSecurityScanAgent
 from backend.orchestrator.agents.artifact_generator.agent import ArtifactGeneratorAgent
 from backend.orchestrator.agents.cloud_selector.agent import CloudSelectorAgent
+from backend.orchestrator.agents.architecture_proposer.agent import ArchitectureProposerAgent
 from backend.orchestrator.agents.observability.agent import ObservabilityAgent
 from backend.orchestrator.agents.finops.agent import FinOpsAgent
 from backend.orchestrator.agents.migration.agent import MigrationAgent
@@ -17,6 +18,8 @@ from backend.orchestrator.pipeline.conditions import (
     should_continue_after_iac_generator,
     should_continue_after_iac_security,
     route_after_approval,
+    route_after_architecture_proposer,
+    route_after_architecture_approval,
 )
 code_intelligence = CodeIntelligenceAgent()
 iac_generator = IacGeneratorAgent()
@@ -24,6 +27,7 @@ security_compliance = SecurityAndComplianceAgent()
 source_security_scan = SourceSecurityScanAgent()
 artifact_generator  = ArtifactGeneratorAgent()
 cloud_selector      = CloudSelectorAgent()
+architecture_proposer = ArchitectureProposerAgent()
 observability       = ObservabilityAgent()
 finops              = FinOpsAgent()
 migration           = MigrationAgent()
@@ -71,6 +75,16 @@ async def set_blocked(state: PipelineState) -> dict:
 async def set_rejected(state: PipelineState) -> dict:
     return {"status": "failed", "error": "Pull request rejected."}
 
+
+async def architecture_approval_gate(state: PipelineState) -> dict:
+    """Pause point — the frontend reviews `proposed_architecture` and either
+    flips `architecture_approved=True` (optionally with edits) or rejects."""
+    return {"status": "awaiting_approval"}
+
+
+async def set_architecture_rejected(state: PipelineState) -> dict:
+    return {"status": "failed", "error": "Proposed deployment architecture rejected."}
+
 async def increment_iac_attempt(state: PipelineState) -> dict:
     """Bumps the attempt counter before retrying IaC generation."""
     return {"iac_generation_attempts": state.iac_generation_attempts + 1}
@@ -87,6 +101,8 @@ def build_pipeline() -> StateGraph:
     graph.add_node("iac_generator",        iac_generator.run)
     graph.add_node("iac_security_scan",    security_compliance.run)
     graph.add_node("cloud_selector",       cloud_selector.run)
+    graph.add_node("architecture_proposer", architecture_proposer.run)
+    graph.add_node("architecture_approval", architecture_approval_gate)
     graph.add_node("human_approval",       human_approval_gate)
     graph.add_node("observability",        observability.run)
     graph.add_node("finops",               finops.run)
@@ -118,7 +134,21 @@ def build_pipeline() -> StateGraph:
     graph.add_conditional_edges(
         "cloud_selector",
         should_continue_after_cloud_selector,
-        {"continue": "artifact_generator", "skip": "artifact_generator"},
+        {"continue": "architecture_proposer", "skip": "architecture_proposer"},
+    )
+
+    # ── Architecture proposer → optional approval → artifact generator ────────
+    # Proposer freezes the deployment decisions BEFORE any synthesis runs,
+    # so artifact_generator + iac_generator translate rather than infer.
+    graph.add_conditional_edges(
+        "architecture_proposer",
+        route_after_architecture_proposer,
+        {"continue": "artifact_generator", "await_approval": "architecture_approval"},
+    )
+    graph.add_conditional_edges(
+        "architecture_approval",
+        route_after_architecture_approval,
+        {"approved": "artifact_generator", "rejected": END},
     )
 
     # ── Artifact generator → IaC (Terraform) generator ────────────────────────

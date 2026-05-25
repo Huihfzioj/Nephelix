@@ -1,0 +1,82 @@
+id: gcp_microservices_postgres
+description: GCP GKE + Cloud SQL Postgres inside a fresh VPC.
+match:
+  cloud: gcp
+  architecture_type: [microservices, monolith]
+  external_services_any_of: [postgres, postgresql, sql]
+
+resources:
+  - type: random_id
+    name: suffix
+    inputs:
+      byte_length: '4'
+
+modules:
+  - alias: vpc
+    source: terraform-google-modules/network/google
+    version: "~> 9.0"
+    inputs:
+      project_id: 'var.project_id'
+      network_name: '"${project}-vpc"'
+      subnets: |
+        [
+          {
+            subnet_name   = "${project}-subnet"
+            subnet_ip     = "10.0.0.0/20"
+            subnet_region = var.region
+          }
+        ]
+      secondary_ranges: |
+        {
+          "${project}-subnet" = [
+            { range_name = "pods",     ip_cidr_range = "10.16.0.0/14" },
+            { range_name = "services", ip_cidr_range = "10.20.0.0/20" }
+          ]
+        }
+
+  - alias: gke
+    source: terraform-google-modules/kubernetes-engine/google
+    version: "~> 31.0"
+    inputs:
+      project_id: 'var.project_id'
+      name: '"${project}-gke"'
+      region: 'var.region'
+      network: 'module.vpc.network_name'
+      subnetwork: '"${project}-subnet"'
+      ip_range_pods: '"pods"'
+      ip_range_services: '"services"'
+      kubernetes_version: '"1.30"'
+      remove_default_node_pool: 'true'
+      initial_node_count: '1'
+
+resources_tail:
+  - type: google_sql_database_instance
+    name: db
+    inputs:
+      name: '"${project}-db-${random_id.suffix.hex}"'
+      database_version: '"POSTGRES_15"'
+      region: 'var.region'
+      project: 'var.project_id'
+      deletion_protection: 'false'
+      settings: |
+        {
+          tier = "db-f1-micro"
+          ip_configuration {
+            ipv4_enabled = true
+          }
+        }
+
+  - type: google_sql_database
+    name: app
+    inputs:
+      name: '"appdb"'
+      instance: 'google_sql_database_instance.db.name'
+      project: 'var.project_id'
+
+outputs:
+  - name: cluster_name
+    value: 'module.gke.name'
+  - name: cluster_endpoint
+    value: 'module.gke.endpoint'
+  - name: db_connection_name
+    value: 'google_sql_database_instance.db.connection_name'
