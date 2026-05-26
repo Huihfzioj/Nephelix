@@ -6,7 +6,11 @@ vector_db/
 __pycache__/
 *.json
 tfplan
-frontend/src/assets/
-frontend/public/
+*/node_modules/
 debug_output/
+frontend/public/
+frontend/src/assets/
+frontend/dist/
 output.txt
+artifact_output/
+

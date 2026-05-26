@@ -5,11 +5,12 @@ def should_continue_after_source_security(state: PipelineState) -> str:
     report = state.source_security_report
     if report is None:
         return "blocked"
-    if report.critical_count > 0:
-        return "blocked"
+    # compliance_passed already encodes the shared gate: it is False only
+    # when there is an UNFIXABLE finding of HIGH/CRITICAL severity. A
+    # fixable critical (e.g. a CVE with a published patch) does not block.
     if not report.compliance_passed:
         return "blocked"
-    
+
     # Both "continue" and "skip" route to cleanup_sandbox in parallel architecture
     # The skip decision (if preferred_cloud is set) will be checked at cloud_selector
     return "continue"
@@ -53,3 +54,16 @@ def should_continue_after_iac_security(state: PipelineState) -> str:
 
 def route_after_approval(state: PipelineState) -> str:
     return "approved" if state.pr_approved else "rejected"
+
+
+def route_after_architecture_proposer(state: PipelineState) -> str:
+    """If the user must approve the proposed architecture, pause; else proceed."""
+    if state.proposed_architecture is None:
+        return "continue"  # fallback already ran; don't block on missing artifact
+    if state.architecture_approved:
+        return "continue"
+    return "await_approval"
+
+
+def route_after_architecture_approval(state: PipelineState) -> str:
+    return "approved" if state.architecture_approved else "rejected"

@@ -1,0 +1,101 @@
+id: azure_microservices_postgres
+description: Azure AKS + Flexible-Server PostgreSQL inside a fresh VNet.
+match:
+  cloud: azure
+  architecture_type: [microservices, monolith]
+  external_services_any_of: [postgres, postgresql, sql]
+
+resources:
+  - type: random_id
+    name: suffix
+    inputs:
+      byte_length: '4'
+
+  - type: azurerm_resource_group
+    name: rg
+    inputs:
+      name: '"${project}-rg"'
+      location: 'var.region'
+
+  - type: azurerm_virtual_network
+    name: vnet
+    inputs:
+      name: '"${project}-vnet"'
+      resource_group_name: 'azurerm_resource_group.rg.name'
+      location: 'azurerm_resource_group.rg.location'
+      address_space: '["10.0.0.0/16"]'
+
+  - type: azurerm_subnet
+    name: aks
+    inputs:
+      name: '"aks-subnet"'
+      resource_group_name: 'azurerm_resource_group.rg.name'
+      virtual_network_name: 'azurerm_virtual_network.vnet.name'
+      address_prefixes: '["10.0.1.0/24"]'
+
+  - type: azurerm_subnet
+    name: db
+    inputs:
+      name: '"db-subnet"'
+      resource_group_name: 'azurerm_resource_group.rg.name'
+      virtual_network_name: 'azurerm_virtual_network.vnet.name'
+      address_prefixes: '["10.0.2.0/24"]'
+      service_endpoints: '["Microsoft.Storage"]'
+      delegation: |
+        {
+          name = "fs"
+          service_delegation {
+            name    = "Microsoft.DBforPostgreSQL/flexibleServers"
+            actions = ["Microsoft.Network/virtualNetworks/subnets/join/action"]
+          }
+        }
+
+  - type: azurerm_private_dns_zone
+    name: pg
+    inputs:
+      name: '"${project}.postgres.database.azure.com"'
+      resource_group_name: 'azurerm_resource_group.rg.name'
+
+  - type: azurerm_private_dns_zone_virtual_network_link
+    name: pg
+    inputs:
+      name: '"pg-link"'
+      private_dns_zone_name: 'azurerm_private_dns_zone.pg.name'
+      virtual_network_id: 'azurerm_virtual_network.vnet.id'
+      resource_group_name: 'azurerm_resource_group.rg.name'
+
+modules:
+  - alias: aks
+    source: Azure/aks/azurerm
+    version: "~> 9.0"
+    inputs:
+      prefix: '"${project}"'
+      resource_group_name: 'azurerm_resource_group.rg.name'
+      kubernetes_version: '"1.30"'
+      vnet_subnet_id: 'azurerm_subnet.aks.id'
+      agents_size: '"${node_sku}"'
+      agents_count: '2'
+      network_plugin: '"azure"'
+
+resources_tail:
+  - type: azurerm_postgresql_flexible_server
+    name: db
+    inputs:
+      name: '"${project}-db-${random_id.suffix.hex}"'
+      resource_group_name: 'azurerm_resource_group.rg.name'
+      location: 'azurerm_resource_group.rg.location'
+      version: '"15"'
+      delegated_subnet_id: 'azurerm_subnet.db.id'
+      private_dns_zone_id: 'azurerm_private_dns_zone.pg.id'
+      administrator_login: '"appuser"'
+      administrator_password: 'random_id.suffix.hex'
+      sku_name: '"B_Standard_B1ms"'
+      storage_mb: '32768'
+      zone: '"1"'
+      depends_on: '[azurerm_private_dns_zone_virtual_network_link.pg]'
+
+outputs:
+  - name: cluster_name
+    value: 'module.aks.aks_name'
+  - name: db_fqdn
+    value: 'azurerm_postgresql_flexible_server.db.fqdn'

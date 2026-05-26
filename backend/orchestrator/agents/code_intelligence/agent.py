@@ -2003,10 +2003,22 @@ class CodeIntelligenceAgent(BaseAgent):
         # ── 1. Services ────────────────────────────────────────────────────────
         new_services: list[ServiceInfo] = []
         covered: set[str] = set()
+        # name → discovered directory path (authoritative for WHERE the
+        # code lives — incl. "." for a repo-root service).  Used so a
+        # parsed service whose path the compose map doesn't carry falls
+        # back to its real directory, not its NAME (which made a
+        # root-located backend get path="proshop" instead of ".").
+        _disc_paths: dict[str, str] = {}
+        for _c in (tool_artifacts.get("discovered_services") or []):
+            if isinstance(_c, dict) and _c.get("name"):
+                _disc_paths[str(_c["name"])] = str(_c.get("path") or "").strip()
         for svc_name, det in (parsed_service_data or {}).items():
             new_services.append(ServiceInfo(
                 name=svc_name,
-                path=det.get("path") or svc_paths.get(svc_name, svc_name),
+                path=(det.get("path")
+                      or svc_paths.get(svc_name)
+                      or _disc_paths.get(svc_name)
+                      or svc_name),
                 language=det.get("language", ""),
                 framework=det.get("framework", ""),
                 entry_point=det.get("entry_point", ""),
@@ -2332,6 +2344,7 @@ class CodeIntelligenceAgent(BaseAgent):
             "dockerfile", "makefile", "jinja", "cmake", "shell", "batchfile",
             "css", "scss", "less", "html", "svg", "yaml", "json", "toml",
             "markdown", "text", "nix", "hcl", "terraform",
+            "procfile", "dotenv", "editorconfig", "ignore list", "gitignore",
         }
         api_langs = prefetched_meta.get("languages", {})
         _seen_langs: set[str] = set()
@@ -3188,14 +3201,90 @@ class CodeIntelligenceAgent(BaseAgent):
                     _path_to_name[_pp] = _s.name
                     if not _s.path:
                         _path_to_name["."] = _s.name
+                # Canonicalize the repo-ROOT scan key.  route_facts keys a
+                # root-located service "."; that service may carry path
+                # "."/"" (or, if discovery mis-stored it, its name) so the
+                # bare "." would otherwise orphan its routes.  Resolve the
+                # root service deterministically: the one whose path is
+                # ""/".", else the single service NOT matched by any
+                # subdir scan key.  Alias both "" and "." to it so its
+                # routes attribute to the real name (e.g. "proshop"), and
+                # ingress/health/SPA→API all agree.
+                _root_name = next(
+                    (s.name for s in new_services
+                     if (s.path or "").replace("\\", "/").strip("/")
+                     in ("", ".")),
+                    None,
+                )
+                if _root_name is None:
+                    _scan_keys = {
+                        (k or "").strip("/")
+                        for k in (_rr.get("by_service") or {})
+                    }
+                    _unclaimed = [
+                        s.name for s in new_services
+                        if (s.path or "").replace("\\", "/").strip("/")
+                        not in _scan_keys
+                    ]
+                    if len(_unclaimed) == 1:
+                        _root_name = _unclaimed[0]
+                if _root_name:
+                    _path_to_name.setdefault(".", _root_name)
+                    _path_to_name.setdefault("", _root_name)
+                # A PURE client-side SPA (CRA React / Vue / Angular /
+                # Svelte / Preact / Solid / Gatsby / Vite) exposes no
+                # server endpoints — semgrep's "routes" there are
+                # React-Router-style `<Route path=…>` client declarations,
+                # not deployable HTTP routes.  Skip them so they don't
+                # pollute the route table / health / ingress.  SSR meta-
+                # frameworks (Next.js, Nuxt, SvelteKit, Remix, Astro) DO
+                # serve routes and are deliberately NOT skipped.
+                _PURE_SPA = ("react", "vue", "angular", "svelte", "preact",
+                             "solid", "ember", "gatsby", "vite",
+                             "create-react-app", "backbone", "alpine")
+                _SSR_KEEP = ("next", "nuxt", "sveltekit", "remix", "astro",
+                             "express", "koa", "fastify", "hapi", "nest")
+                _pure_spa_names = {
+                    s.name for s in new_services
+                    if (lambda fw: any(t in fw for t in _PURE_SPA)
+                        and not any(t in fw for t in _SSR_KEEP))
+                       ((s.framework or "").lower())
+                }
+                # Repo-relative paths of those SPAs.  The repo-root scan ('.')
+                # walks the WHOLE tree, so an `axios.get('/api/…')` inside
+                # frontend/src/ gets picked up and (wrongly) attributed to the
+                # root backend service.  A "route" whose file lives under an
+                # SPA path is a client-side CALL, not a server registration —
+                # drop it below.
+                _spa_paths = tuple(
+                    _p for s in new_services if s.name in _pure_spa_names
+                    for _p in [(s.path or "").replace("\\", "/").strip("/")]
+                    if _p and _p != "."
+                )
                 for _svc_key, _blob in (_rr.get("by_service") or {}).items():
                     _norm = _svc_key.strip("/") if _svc_key != "." else "."
                     _sname = (_path_to_name.get(_norm)
                               or _path_to_name.get(_svc_key)
                               or (new_services[0].name
                                   if len(new_services) == 1 else _svc_key))
-                    _route_by_name[_sname] = _blob
+                    if _sname in _pure_spa_names:
+                        logger.info(
+                            "[code_intelligence] skipped %d client-side "
+                            "route(s) for SPA frontend %r (not server "
+                            "endpoints)", len(_blob.get("routes") or []),
+                            _sname,
+                        )
+                        continue
+                    _kept = []
                     for _r in (_blob.get("routes") or []):
+                        # A route file under a pure-SPA path is a client-side
+                        # axios/fetch call, not a server route — drop it.
+                        _rrel = (_r.get("file") or "").replace("\\", "/")
+                        _rrel = _rrel.split("/repo/", 1)[-1].lstrip("/")
+                        if any(_rrel == _sp or _rrel.startswith(_sp + "/")
+                               for _sp in _spa_paths):
+                            continue
+                        _kept.append(_r)
                         report_route_table.append(RouteInfo(
                             service_name=_sname,
                             method=_r.get("method") or "any",
@@ -3205,6 +3294,9 @@ class CodeIntelligenceAgent(BaseAgent):
                             is_health=bool(_r.get("is_health")),
                             registered=bool(_r.get("registered", True)),
                         ))
+                    if len(_kept) != len(_blob.get("routes") or []):
+                        _blob = {**_blob, "routes": _kept}
+                    _route_by_name[_sname] = _blob
                 # Pick a global health hint: prefer the primary web/app
                 # service's health path, else any service's.
                 for _s in new_services:
@@ -3236,8 +3328,12 @@ class CodeIntelligenceAgent(BaseAgent):
             "FastAPI": 8000, "Flask": 5000, "Django": 8000, "Quart": 5000,
             "Sanic": 8000, "Starlette": 8000, "Bottle": 8080, "Tornado": 8888,
             "Falcon": 8000,
-            # Node web frameworks
-            "Express": 3000, "Fastify": 3000, "Koa": 3000, "Hapi": 3000,
+            # Node web frameworks.  Express/Koa/Fastify/Hapi have NO
+            # built-in port (the app picks one, conventionally via
+            # process.env.PORT) — the de-facto MERN/tutorial default is
+            # 5000, which also keeps a backend off the frontend dev
+            # ports (React 3000, Vite 5173) it's usually co-located with.
+            "Express": 5000, "Fastify": 5000, "Koa": 5000, "Hapi": 5000,
             "NestJS": 3000, "Next.js": 3000,
             # Frontend dev / build servers
             "Vite": 5173, "React": 3000, "Nuxt.js": 3000,
@@ -3254,6 +3350,15 @@ class CodeIntelligenceAgent(BaseAgent):
             "Java": 8080, "Kotlin": 8080, "C#": 8080, "Rust": 8080,
             "PHP": 80, "Ruby": 3000, "Elixir": 4000,
         }
+        # Ports already claimed by REAL (detected) configs are
+        # authoritative and reserved; backfilled defaults must not
+        # collide with them or with each other (two services on one
+        # port → invalid Service/Ingress).
+        _used_ports: set[int] = set()
+        for svc in new_services:
+            for p in (svc.exposed_ports or []):
+                _used_ports.add(int(p))
+
         _backfilled: list[ServiceInfo] = []
         for svc in new_services:
             if not svc.exposed_ports:
@@ -3264,7 +3369,15 @@ class CodeIntelligenceAgent(BaseAgent):
                 if port is None:
                     port = _DEFAULT_PORT.get(svc.language or "")
                 if port is not None:
-                    svc = svc.model_copy(update={"exposed_ports": [port]})
+                    # Deterministic de-collision: if the default is taken
+                    # (by a real port or an earlier backfill), step up to
+                    # the next free port so co-located services (e.g. a
+                    # MERN backend + React frontend) stay distinct.
+                    _p = int(port)
+                    while _p in _used_ports and _p < 65535:
+                        _p += 1
+                    _used_ports.add(_p)
+                    svc = svc.model_copy(update={"exposed_ports": [_p]})
             _backfilled.append(svc)
         new_services = _backfilled
 
@@ -3353,10 +3466,29 @@ class CodeIntelligenceAgent(BaseAgent):
             "opensearch": "/usr/share/opensearch/data",
             "jaeger":     "/badger",
         }
-        # SaaS observability (Sentry/Datadog/New Relic) is detected from a
-        # DSN/key env-prefix and reached over the network — it is NOT a
-        # self-hosted stateful workload, so it must never get a PVC.
-        _SAAS_NO_STORAGE = {"monitoring", "tracing"}
+        # Engine/subtype → the data directory of that engine's official
+        # container image.  The broad `type` (database/cache/…) is too
+        # coarse — every DB would otherwise inherit Postgres's data dir.
+        # `subtype` is captured at detection, so use it as the most
+        # specific signal for the mount path.
+        _ENGINE_STORAGE: dict[str, str] = {
+            "postgres": "/var/lib/postgresql/data",
+            "postgresql": "/var/lib/postgresql/data",
+            "mysql": "/var/lib/mysql",
+            "mariadb": "/var/lib/mysql",
+            "mongodb": "/data/db", "mongo": "/data/db",
+            "redis": "/data", "valkey": "/data",
+            "elasticsearch": "/usr/share/elasticsearch/data",
+            "opensearch": "/usr/share/opensearch/data",
+            "cassandra": "/var/lib/cassandra",
+            "clickhouse": "/var/lib/clickhouse",
+            "cockroachdb": "/cockroach/cockroach-data",
+            "cockroach": "/cockroach/cockroach-data",
+            "mssql": "/var/opt/mssql", "sqlserver": "/var/opt/mssql",
+            "influxdb": "/var/lib/influxdb2", "neo4j": "/data",
+            "rabbitmq": "/var/lib/rabbitmq", "kafka": "/var/lib/kafka/data",
+            "minio": "/data", "etcd": "/etcd-data",
+        }
         storage_specs: list[StorageSpec] = []
         existing_storage: set[str] = set()
         for ext in ext_svcs:
@@ -3364,11 +3496,24 @@ class CodeIntelligenceAgent(BaseAgent):
                 continue
             _stype = str(ext.type.value if hasattr(ext.type, "value") else ext.type).lower()
             _esrc = (getattr(ext, "source", "") or "")
-            if _stype in _SAAS_NO_STORAGE and _esrc.startswith("env-prefix:"):
+            # A service known ONLY from an env-var prefix (a DSN /
+            # connection string / API key) is reached over the network —
+            # the repo never self-hosts it. That covers SaaS observability
+            # (Sentry/Datadog) AND a managed/online datastore like MongoDB
+            # Atlas behind MONGO_URI. Either way it must never get a PVC:
+            # there is no in-cluster workload to mount it, and a managed
+            # datastore manages its own storage.
+            if _esrc.startswith("env-prefix:"):
                 continue
             if _stype in _EXT_STORAGE:
                 _mp, _sz, _sc, _am = _EXT_STORAGE[_stype]
-                _mp = _SERVICE_STORAGE_PATHS.get(ext.name.lower(), _mp)
+                # Path precedence: engine/subtype (most specific) →
+                # service name → broad type default.
+                _eng = (getattr(ext, "subtype", "") or "").lower()
+                _mp = (_ENGINE_STORAGE.get(_eng)
+                       or _SERVICE_STORAGE_PATHS.get(ext.name.lower())
+                       or _ENGINE_STORAGE.get(ext.name.lower())
+                       or _mp)
                 storage_specs.append(StorageSpec(
                     service_name=ext.name, mount_path=_mp, size=_sz,
                     storage_class=_sc, access_mode=_am,
@@ -3640,8 +3785,14 @@ class CodeIntelligenceAgent(BaseAgent):
             health_endpoint = _route_health_hint
         if not health_endpoint and _config_health_hint:
             health_endpoint = _config_health_hint
+        # Was a REAL health endpoint detected (Dockerfile HEALTHCHECK,
+        # an actual code route, or a Spring actuator)?  If not, leave
+        # `health_endpoint` EMPTY — do not fabricate "/health" (a phantom
+        # path that isn't in the route table).  `health_port` below still
+        # resolves, so downstream can TCP-probe the service instead.
+        _health_is_real = bool(health_endpoint)
         if not health_endpoint:
-            health_endpoint = "/health"
+            health_endpoint = ""
 
         # Health port = the exposed port of the service that actually
         # serves `health_endpoint` (its resolved route table contains
@@ -3660,6 +3811,30 @@ class CodeIntelligenceAgent(BaseAgent):
                 if _hs.exposed_ports:
                     health_port = _hs.exposed_ports[0]
                 break
+
+        # Fallback `/health` (no real route): the loop above won't match,
+        # so health_port stays 0.  Still point it at the primary backend
+        # (route-richest service, else first non-SPA service with a port)
+        # so a downstream TCP probe targets the right service:port.
+        if health_port == 0 and not _health_is_real:
+            _SPA_FW = ("react", "vue", "angular", "svelte", "preact",
+                       "solid", "ember", "gatsby", "vite",
+                       "create-react-app")
+            _ranked = sorted(
+                (s for s in new_services if s.exposed_ports),
+                key=lambda s: -sum(
+                    1 for r in (_route_by_name.get(s.name, {}).get("routes") or [])
+                    if r.get("registered", True)
+                ),
+            )
+            for _s in _ranked:
+                _fw = (_s.framework or "").lower()
+                if any(t in _fw for t in _SPA_FW):
+                    continue  # skip pure-SPA frontends
+                health_port = _s.exposed_ports[0]
+                break
+            if health_port == 0 and _ranked:   # only SPA(s) present
+                health_port = _ranked[0].exposed_ports[0]
 
         # ── 15. API gateway detection ──────────────────────────────────────────
         _PROXY_NAME_HINTS = {"proxy", "gateway", "router", "ingress", "edge", "lb"}
@@ -3764,6 +3939,96 @@ class CodeIntelligenceAgent(BaseAgent):
             for t in (messaging_topology or [])
             if isinstance(t, dict) and t.get("topic")
         ]
+        # ── 9h. Internal frontend↔backend liaison + unresolved cleanup ───────
+        # A SPA frontend calls its own backend via relative/baseURL/axios
+        # paths (no host, no env) — the resolver can't map those, so they
+        # land as contentless `unresolved` shells.  That's NOT external
+        # traffic; it's the in-repo frontend→API link.  Deterministically:
+        #   * synthesize one ServiceEdge(frontend → backend, http) per SPA
+        #     frontend that emitted unresolved HTTP calls, where the
+        #     backend = the route-richest non-frontend service;
+        #   * drop truly contentless unresolved entries (no raw_value AND
+        #     no hostname AND no env-var) — pure noise for operator,
+        #     synthesizer, and the SaaS enricher alike.
+        # Genuine external unresolved (has host/env, e.g. Stripe) is kept.
+        try:
+            _SPA_FW = ("react", "vue", "angular", "svelte", "sveltekit",
+                       "next", "nuxt", "vite", "preact", "solid", "gatsby",
+                       "astro", "remix", "ember", "create-react-app")
+            _spa_fe = {
+                s.name for s in new_services
+                if any(t in (s.framework or "").lower() for t in _SPA_FW)
+            }
+            # Backend = the non-frontend service serving the most routes;
+            # fallback to a non-frontend service that exposes a port.
+            _route_counts = {
+                n: sum(1 for r in (b.get("routes") or [])
+                       if r.get("registered", True))
+                for n, b in (_route_by_name or {}).items()
+                if n not in _spa_fe
+            }
+            _backend = ""
+            if _route_counts and max(_route_counts.values()) > 0:
+                _backend = max(sorted(_route_counts),
+                               key=lambda n: _route_counts[n])
+            if not _backend:
+                for s in new_services:
+                    if s.name not in _spa_fe and (s.exposed_ports or []):
+                        _backend = s.name
+                        break
+
+            _http_protos = {"http", "https", "rest", "", "unknown"}
+            _fe_with_http_unres = {
+                u.get("from") for u in (unresolved_edge_findings or [])
+                if isinstance(u, dict)
+                and (u.get("protocol") or "").lower() in _http_protos
+                and u.get("from") in _spa_fe
+            }
+            if _backend:
+                _ekeys = {
+                    (e.service_from, e.service_to,
+                     getattr(e, "protocol", "") or "http")
+                    for e in fixed_edges
+                }
+                for _fe in sorted(x for x in _fe_with_http_unres if x):
+                    if _fe == _backend:
+                        continue
+                    _k = (_fe, _backend, "http")
+                    if _k in _ekeys:
+                        continue
+                    fixed_edges.append(ServiceEdge(
+                        service_from=_fe, service_to=_backend,
+                        protocol="http", frequency_per_sec=1.0,
+                        is_critical=False,
+                    ))
+                    _ekeys.add(_k)
+                    logger.info(
+                        "[code_intelligence] synthesized internal edge "
+                        "%s → %s (http, SPA→API)", _fe, _backend,
+                    )
+
+            # Drop contentless unresolved shells.
+            _before = len(unresolved_edge_findings or [])
+            unresolved_edge_findings = [
+                u for u in (unresolved_edge_findings or [])
+                if isinstance(u, dict) and (
+                    (u.get("raw_value") or "").strip()
+                    or u.get("attempted_hostname")
+                    or u.get("attempted_env_var")
+                )
+            ]
+            _dropped = _before - len(unresolved_edge_findings)
+            if _dropped:
+                logger.info(
+                    "[code_intelligence] dropped %d contentless unresolved "
+                    "edge(s) (no raw_value/host/env)", _dropped,
+                )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] frontend↔backend resolution failed: %r",
+                _exc,
+            )
+
         report_unresolved_edges: list[UnresolvedEdge] = [
             UnresolvedEdge(
                 from_service       = u.get("from"),
@@ -3892,7 +4157,7 @@ if __name__ == "__main__":
         agent = CodeIntelligenceAgent()
 
         state = PipelineState(
-            repo_url="https://github.com/open-telemetry/opentelemetry-demo",
+            repo_url="https://github.com/Huihfzioj/ProjetTest",
             run_id=str(uuid4()),
             user_id="test_user"
         )

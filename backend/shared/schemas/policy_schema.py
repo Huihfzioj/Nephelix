@@ -87,6 +87,10 @@ class PolicyAdoptionReviewRequest(BaseModel):
     org_policy_mode: Optional[str] = Field(None, pattern="^(mandatory|optional)$")
 
 
+class PolicyOrgAdoptRequest(BaseModel):
+    org_policy_mode: Optional[str] = Field(None, pattern="^(mandatory|optional)$")
+
+
 class PolicyAdoptionRequestResponse(BaseModel):
     id: str
     policy_id: str

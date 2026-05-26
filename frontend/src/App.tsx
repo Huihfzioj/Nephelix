@@ -17,6 +17,7 @@ import PipelineStep6 from './pages/pipeline/PipelineStep6';
 import PipelineStep7 from './pages/pipeline/PipelineStep7';
 import PipelineStep8 from './pages/pipeline/PipelineStep8';
 import AuditReportPage from './pages/AuditReportPage';
+import SecurityAnalysisPage from './pages/SecurityAnalysisPage';
 import IaCViewerPage from './pages/IaCViewerPage';
 import CostDashboardPage from './pages/CostDashboardPage';
 import PoolsPage from './pages/PoolsPage';
@@ -54,6 +55,7 @@ function App() {
           <Route path="/pipeline/post-deploy" element={<PipelineStep8 />} />
           <Route path="/pipeline" element={<PipelineMonitorPage />} />
           <Route path="/pipeline/:runId" element={<PipelineStatusPage />} />
+          <Route path="/audit" element={<SecurityAnalysisPage />} />
           <Route path="/audit/:runId" element={<AuditReportPage />} />
           <Route path="/iac/:runId" element={<IaCViewerPage />} />
           <Route path="/costs" element={<CostDashboardPage />} />

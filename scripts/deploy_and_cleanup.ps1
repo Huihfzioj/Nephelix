@@ -148,10 +148,12 @@ switch ($Action.ToLower()) {
                 docker push $imageTag
                 if ($LASTEXITCODE -eq 0) {
                     Write-Host "${GREEN}Image successfully built and pushed!${RESET}"
-                } else {
+                }
+                else {
                     Write-Host "${RED}Docker push failed${RESET}"
                 }
-            } else {
+            }
+            else {
                 Write-Host "${RED}Docker build failed${RESET}"
             }
         }
