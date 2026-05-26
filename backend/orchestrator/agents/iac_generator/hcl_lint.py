@@ -69,19 +69,28 @@ def _fix_string_concat(src: str) -> tuple[str, int]:
 
 
 def _fix_quoted_bools(src: str) -> tuple[str, int]:
-    """Rewrite `<bool_attr> = "true"|"false"` → unquoted literals.
+    """Rewrite `<bool_attr> = "true"|"false"|"ENABLED"|"DISABLED"` → unquoted bool.
 
     Bounded by `_BOOL_ATTRS` so we never touch tag maps or user-defined
-    strings that happen to spell `"true"`.
+    strings that happen to spell `"true"` / `"ENABLED"`. The `ENABLED`
+    /`DISABLED` form is a common bleed-through from AWS API/CLI enums
+    (e.g. `assign_public_ip = "ENABLED"`), which Terraform validates as
+    a string and rejects against the bool-typed attribute.
     """
+    enum_to_bool = {
+        "true": "true", "false": "false",
+        "enabled": "true", "disabled": "false",
+    }
     fixed_count = 0
     out_lines: list[str] = []
     for line in src.splitlines(keepends=True):
-        m = re.match(r'(\s*)([A-Za-z_]\w*)(\s*=\s*)"(true|false)"(\s*)$',
-                     line, flags=re.IGNORECASE)
+        m = re.match(
+            r'(\s*)([A-Za-z_]\w*)(\s*=\s*)"(true|false|enabled|disabled)"(\s*)$',
+            line, flags=re.IGNORECASE,
+        )
         if m and m.group(2) in _BOOL_ATTRS:
             indent, name, eq, val, tail = m.groups()
-            line = f"{indent}{name}{eq}{val.lower()}{tail}"
+            line = f"{indent}{name}{eq}{enum_to_bool[val.lower()]}{tail}"
             fixed_count += 1
         out_lines.append(line)
     return "".join(out_lines), fixed_count
