@@ -333,6 +333,10 @@ class PipelineConfig(BaseModel):
     node_size:            NodeSize = NodeSize.MEDIUM
     high_availability:    bool     = False            # multi-AZ, min 3 replicas, PDB
     use_managed_services: bool     = True             # redis→ElastiCache/Azure Cache, postgres→RDS/Azure SQL etc.
+    # If True, pipeline pauses after architecture_proposer so the user
+    # can review and override the proposed deployment architecture before
+    # IaC synthesis.  Defaults False so automated runs flow through.
+    require_architecture_approval: bool = False
 
 class ArchitectureReport(BaseModel):
     """Output of the code analyzer agent"""
@@ -559,6 +563,85 @@ class ArchitectureReport(BaseModel):
 
         return "\n".join(lines)
 
+class ComputePlatform(str, Enum):
+    """Top-level deployment platform — anchors every other IaC decision."""
+    # Kubernetes managed services
+    EKS = "eks"
+    AKS = "aks"
+    GKE = "gke"
+    # Serverless containers
+    ECS_FARGATE     = "ecs_fargate"
+    AZURE_CONTAINER_APPS = "azure_container_apps"
+    CLOUD_RUN       = "cloud_run"
+    # FaaS
+    LAMBDA          = "lambda"
+    AZURE_FUNCTIONS = "azure_functions"
+    GCP_FUNCTIONS   = "gcp_functions"
+    # PaaS / VM (fallback)
+    APP_SERVICE     = "app_service"
+    VM              = "vm"
+
+
+class DataServiceDecision(BaseModel):
+    """One concrete data dependency the deployment will provision.
+
+    Anchored by `name` — must echo an ExternalService.name from the
+    ArchitectureReport so the IaC agent knows which dependency this
+    decision covers."""
+    name:     str                       # echoes ExternalService.name
+    kind:     str = "managed"           # managed | serverless | self_hosted
+    engine:   str = ""                  # postgres | mysql | redis | mongodb | ...
+    sku:      str = ""                  # db.t3.micro | B_Standard_B1ms | db-f1-micro | ...
+    ha:       bool = False              # multi-AZ / zone-redundant
+    notes:    str = ""
+
+
+class DeploymentArchitecture(BaseModel):
+    """Frozen set of deployment decisions — the IaC generator's contract.
+
+    Produced by the architecture_proposer agent and (optionally) reviewed
+    by the user before IaC synthesis. Pinning these upstream turns the
+    IaC step from inference-heavy authoring into mechanical translation,
+    which is where the recipe-composition path becomes the default.
+    """
+    cloud:              CloudProvider
+    compute_platform:   ComputePlatform
+    networking:         str = "new_vpc"          # new_vpc | existing_vpc | none
+    cidr_block:         str = "10.0.0.0/16"      # when networking == new_vpc
+    multi_az:           bool = False
+    ingress:            str = ""                 # alb | nginx | app_gateway | cloud_lb | api_gateway | none
+    data_services:      list[DataServiceDecision] = Field(default_factory=list)
+    observability:      str = ""                 # cloudwatch | azure_monitor | gcp_ops | none
+    # Optional pointer at a curated recipe in
+    # backend/orchestrator/agents/iac_generator/recipes/. When set, the
+    # IaC generator tries the recipe BEFORE asking the LLM to author HCL.
+    recipe_hint:        str = ""
+    rationale:          str = ""                 # short LLM-authored justification
+
+    def to_prompt_str(self) -> str:
+        """Compact representation for downstream prompts."""
+        lines = [
+            "## Locked Deployment Architecture",
+            f"- Cloud: {getattr(self.cloud, 'value', self.cloud)}",
+            f"- Compute: {getattr(self.compute_platform, 'value', self.compute_platform)}",
+            f"- Networking: {self.networking}" + (f" ({self.cidr_block})" if self.networking == 'new_vpc' else ""),
+            f"- Multi-AZ: {self.multi_az}",
+        ]
+        if self.ingress:
+            lines.append(f"- Ingress: {self.ingress}")
+        if self.observability:
+            lines.append(f"- Observability: {self.observability}")
+        if self.data_services:
+            lines.append("- Data services:")
+            for d in self.data_services:
+                bits = [d.kind, d.engine, d.sku]
+                bits = [b for b in bits if b]
+                lines.append(f"  * {d.name} → {' / '.join(bits)}" + (" (HA)" if d.ha else ""))
+        if self.rationale:
+            lines.append(f"\n_Rationale:_ {self.rationale}")
+        return "\n".join(lines)
+
+
 class TransformationReport(BaseModel):
     """Output of transformation Agent"""
     service_boundaries: list[dict[str, Any]] = Field(default_factory=list)
@@ -575,8 +658,16 @@ class IaCOutput(BaseModel):
     dockerfile: str = ""
     k8s_manifests: dict[str, str] = Field(default_factory=dict)
     helm_chart: dict[str, str] = Field(default_factory=dict)
+    # Terraform delivered as a real multi-file project
+    # {filename: content} — versions.tf, provider.tf, variables.tf,
+    # main.tf, terraform.tfvars.example.  `terraform_script` is kept as
+    # the complete self-contained concatenation for single-file consumers.
+    terraform_files: dict[str, str] = Field(default_factory=dict)
     terraform_script: str = ""
     validation_passed: bool = False
+    # Deepest validation layer the Terraform actually cleared:
+    # "validate" (HCL + schema only) or "plan" (a real terraform plan ran).
+    validation_layer: str = ""
 
 class AuditReport(BaseModel):
     """Output of Security & Compliance Agent"""
@@ -625,6 +716,8 @@ class PipelineState(BaseModel):
     audit_report: Optional[AuditReport] = None
     test_report: Optional[TestReport] = None
     cloud_selection: Optional[CloudSelection] = None
+    proposed_architecture: Optional[DeploymentArchitecture] = None
+    architecture_approved: bool = False
     #-----------GitOps-----------
     git_branch: str = ""
     pr_url: str = ""

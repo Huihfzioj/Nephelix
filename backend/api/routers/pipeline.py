@@ -189,8 +189,8 @@ async def get_run_status(run_id: str):
 @router.get("/terraform/{run_id}")
 async def get_terraform(run_id: str):
     """
-    Return the generated Terraform for a completed run.
-    Reads directly from the workspace.
+    Return the generated Terraform project for a completed run.
+    Reads the multi-file project directly from the workspace.
     """
     from backend.shared.workspace import get_workspace
 
@@ -204,14 +204,25 @@ async def get_terraform(run_id: str):
         )
 
     workspace = get_workspace(run_id)
-    tf_file = workspace / "main.tf"
+    # The IaC generator writes a real Terraform project: versions.tf,
+    # provider.tf, variables.tf, main.tf, terraform.tfvars.example.
+    files: dict[str, str] = {}
+    for path in sorted(workspace.glob("*.tf")):
+        files[path.name] = path.read_text(encoding="utf-8")
+    for path in sorted(workspace.glob("*.tfvars.example")):
+        files[path.name] = path.read_text(encoding="utf-8")
 
-    if not tf_file.exists():
-        raise HTTPException(status_code=404, detail="Terraform file not found")
+    if not files:
+        raise HTTPException(status_code=404, detail="Terraform files not found")
 
     return {
         "run_id": run_id,
-        "terraform": tf_file.read_text(encoding="utf-8"),
+        "files": files,
+        # Back-compat: `terraform` = the full project, every .tf concatenated.
+        "terraform": "\n\n".join(
+            content for name, content in sorted(files.items())
+            if name.endswith(".tf")
+        ),
     }
 
 @router.post("/approval/{run_id}")
