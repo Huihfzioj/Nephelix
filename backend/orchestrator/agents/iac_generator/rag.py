@@ -125,6 +125,71 @@ _KB_DENYLIST: set[str] = {
 }
 
 
+# ── Required deterministic stack per (provider, engine/type) ────────────────
+# For managed databases / caches / queues, similarity search routinely drifts
+# off the canonical resource (e.g. `mongodb` query retrieves
+# `aws_docdb_cluster_instance` and `aws_docdbelastic_cluster` but misses the
+# base `aws_docdb_cluster`).  This map pulls the full canonical set by exact
+# name — no embedding involved.  Keys are lowercased and matched against
+# `ExternalService.subtype` first, then `.name`, then `.type.value`.
+_MANAGED_SERVICE_STACK: dict[tuple[str, str], tuple[str, ...]] = {
+    # ── aws ────────────────────────────────────────────────────────
+    ("aws", "mongodb"):    ("aws_docdb_cluster", "aws_docdb_cluster_instance",
+                            "aws_docdb_subnet_group"),
+    ("aws", "redis"):      ("aws_elasticache_replication_group",
+                            "aws_elasticache_subnet_group"),
+    ("aws", "memcached"):  ("aws_elasticache_cluster",
+                            "aws_elasticache_subnet_group"),
+    ("aws", "postgres"):   ("aws_db_instance", "aws_db_subnet_group",
+                            "aws_db_parameter_group"),
+    ("aws", "postgresql"): ("aws_db_instance", "aws_db_subnet_group",
+                            "aws_db_parameter_group"),
+    ("aws", "mysql"):      ("aws_db_instance", "aws_db_subnet_group",
+                            "aws_db_parameter_group"),
+    ("aws", "mariadb"):    ("aws_db_instance", "aws_db_subnet_group",
+                            "aws_db_parameter_group"),
+    ("aws", "kafka"):      ("aws_msk_cluster", "aws_msk_configuration"),
+    ("aws", "rabbitmq"):   ("aws_mq_broker",),
+    ("aws", "elasticsearch"): ("aws_opensearch_domain",),
+    ("aws", "opensearch"): ("aws_opensearch_domain",),
+    # ── azurerm ────────────────────────────────────────────────────
+    ("azurerm", "mongodb"):    ("azurerm_cosmosdb_account",),
+    ("azurerm", "redis"):      ("azurerm_redis_cache",),
+    ("azurerm", "postgres"):   ("azurerm_postgresql_flexible_server",
+                                "azurerm_postgresql_flexible_server_database"),
+    ("azurerm", "postgresql"): ("azurerm_postgresql_flexible_server",
+                                "azurerm_postgresql_flexible_server_database"),
+    ("azurerm", "mysql"):      ("azurerm_mysql_flexible_server",
+                                "azurerm_mysql_flexible_database"),
+    ("azurerm", "kafka"):      ("azurerm_eventhub_namespace", "azurerm_eventhub"),
+    ("azurerm", "elasticsearch"): ("azurerm_search_service",),
+    # ── google ─────────────────────────────────────────────────────
+    ("google", "redis"):       ("google_redis_instance",),
+    ("google", "postgres"):    ("google_sql_database_instance", "google_sql_database"),
+    ("google", "postgresql"):  ("google_sql_database_instance", "google_sql_database"),
+    ("google", "mysql"):       ("google_sql_database_instance", "google_sql_database"),
+    ("google", "kafka"):       ("google_pubsub_topic", "google_pubsub_subscription"),
+}
+
+
+def _managed_stack(provider: str, ext_svc) -> tuple[str, ...] | None:
+    """Resolve the exact-name resource stack for a managed external service.
+    Tries subtype → name → service-type, same priority as `_managed_synonym`."""
+    candidates = [
+        getattr(ext_svc, "subtype", "") or "",
+        getattr(ext_svc, "name", "") or "",
+        getattr(getattr(ext_svc, "type", None), "value", "") or "",
+    ]
+    for c in candidates:
+        c = c.strip().lower()
+        if not c:
+            continue
+        stack = _MANAGED_SERVICE_STACK.get((provider, c))
+        if stack:
+            return stack
+    return None
+
+
 # ── Required deterministic stack per (provider, compute_platform) ────────────
 # Pulled by EXACT NAME (not similarity) because these are the stable
 # boilerplate resources every deployment on this platform needs, and
@@ -260,12 +325,29 @@ class NaiveRAGRetriever:
         must_keep: list[ResourceResult] = []   # per-service + fixed stack — exempt from cap
         extras:    list[ResourceResult] = []   # similarity hits — capped
 
-        # ── 1. Per external service (the highest-value lookups) ───────────────
-        # Use the provider-aware synonym map so KB entries indexed under the
-        # managed-resource name (e.g. `documentdb`) surface for engine names
-        # the analyzer detects (e.g. `mongodb`). Falls back to the literal
-        # name when no synonym is registered.
+        # ── 1. Per external service ──────────────────────────────────────────
+        # Preferred path: pull the canonical resource set by exact name from
+        # _MANAGED_SERVICE_STACK.  Similarity drifts off the right variant for
+        # many managed services (e.g. retrieves aws_docdb_cluster_instance and
+        # aws_docdbelastic_cluster but misses aws_docdb_cluster).
+        # Fallback path: synonym-augmented similarity search, used when the
+        # engine isn't in the stack map.
         for ext_svc in (architecture.external_services or []):
+            stack = _managed_stack(provider, ext_svc)
+            if stack:
+                for resource_name in stack:
+                    if resource_name in seen:
+                        continue
+                    r = self.retrieve_by_exact_name(resource_name, provider)
+                    if r:
+                        seen.add(r.resource)
+                        must_keep.append(r)
+                    else:
+                        logger.debug(
+                            "[RAG_IaC_Generator] managed stack entry not in KB: %s",
+                            resource_name,
+                        )
+                continue
             synonym = _managed_synonym(provider, ext_svc)
             if synonym:
                 svc_query = f"{synonym} {provider} managed"

@@ -1027,10 +1027,12 @@ async def _amain(
     print("[main] proposed architecture:")
     print(state.proposed_architecture.to_prompt_str())
 
-    # The proposed architecture is persisted by _DebugWriter alongside the
-    # rest of the iac_generator artifacts (debug_output/iac_generator/...).
-    base = _Path(out_dir) / run_id
-    base.mkdir(parents=True, exist_ok=True)
+    # The proposed architecture and final terraform are persisted by
+    # _DebugWriter into debug_output/iac_generator/<...>/.  Only mirror to
+    # a separate `out_dir` when the caller explicitly asked for one.
+    base = (_Path(out_dir) / run_id) if out_dir else None
+    if base is not None:
+        base.mkdir(parents=True, exist_ok=True)
 
     if require_approval and not state.architecture_approved:
         print("\n[main] --require-approval set; auto-approving for CLI run")
@@ -1053,16 +1055,22 @@ async def _amain(
         print(f"[main] iac_generator FAILED: {res.get('error')}")
         return 1
 
-    # 6. write outputs (proposed_architecture.txt was written earlier)
-    tf_dir = base / "terraform"
-    tf_dir.mkdir(parents=True, exist_ok=True)
-    for fname, content in io.terraform_files.items():
-        (tf_dir / fname).write_text(content, encoding="utf-8")
-
-    print(
-        f"\n[main] terraform written → {tf_dir}: "
-        f"{', '.join(sorted(io.terraform_files))}"
-    )
+    # 6. final terraform lives in debug_output/iac_generator/<...>/final_terraform/
+    # (written by _DebugWriter.write_outcome).  Optionally mirror to --out.
+    if base is not None:
+        tf_dir = base / "terraform"
+        tf_dir.mkdir(parents=True, exist_ok=True)
+        for fname, content in io.terraform_files.items():
+            (tf_dir / fname).write_text(content, encoding="utf-8")
+        print(
+            f"\n[main] terraform mirrored → {tf_dir}: "
+            f"{', '.join(sorted(io.terraform_files))}"
+        )
+    else:
+        print(
+            f"\n[main] terraform written to debug_output/iac_generator/...: "
+            f"{', '.join(sorted(io.terraform_files))}"
+        )
     print(
         f"[main] validation_passed={io.validation_passed} "
         f"layer={io.validation_layer} "
@@ -1080,8 +1088,9 @@ if __name__ == "__main__":
         description="repo URL → code_intelligence → architecture_proposer → iac_generator (Terraform)"
     )
     _ap.add_argument("repo_url", help="Git repository URL to analyze")
-    _ap.add_argument("--out", default="./iac_output",
-                     help="output directory (default ./iac_output)")
+    _ap.add_argument("--out", default=None,
+                     help="optional mirror dir for the final terraform "
+                          "(default: only debug_output/iac_generator/...)")
     _ap.add_argument("--run-id", default=f"cli-{int(time.time())}",
                      help="run id (also the output subfolder)")
     _ap.add_argument("--user-id", default="cli")
