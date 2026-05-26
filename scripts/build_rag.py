@@ -126,14 +126,34 @@ def parse_resource_doc(provider: str, resource: str, markdown: str) -> dict:
         clean_content,
         re.DOTALL
     )
+    # Phrases that demote a docs-"Required" arg to Optional at the schema
+    # level. Terraform providers use "at least one of" / "conflicts_with"
+    # / "Required if" to express either-or relationships — the doc tags
+    # each candidate (Required) individually but the schema only requires
+    # ONE of them. Treating all as Required causes the LLM to write
+    # mutually-exclusive args together, which fails validate.
+    AT_LEAST_ONE_OF = (
+        "at least one of",
+        "exactly one of",
+        "one of `",
+        "conflicts with",
+        "required if",
+        "required unless",
+        "required when",
+        "mutually exclusive",
+    )
     if arg_section:
         top_level = arg_section.group(1).split("###")[0]
         for line in top_level.splitlines():
-            req = re.match(r"^\* `(\w+)` - \(Required\)", line.strip())
+            stripped = line.strip()
+            req = re.match(r"^\* `(\w+)` - \(Required\)", stripped)
             if req:
-                required_args.append(req.group(1))
+                if any(p in stripped.lower() for p in AT_LEAST_ONE_OF):
+                    optional_args.append(req.group(1))
+                else:
+                    required_args.append(req.group(1))
                 continue
-            opt = re.match(r"^\* `(\w+)` - \(Optional\)", line.strip())
+            opt = re.match(r"^\* `(\w+)` - \(Optional\)", stripped)
             if opt:
                 optional_args.append(opt.group(1))
 

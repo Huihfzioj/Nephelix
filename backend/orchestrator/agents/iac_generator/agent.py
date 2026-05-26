@@ -1,11 +1,15 @@
 from typing import Any
 import asyncio
+import datetime
+import json
 import re
+from pathlib import Path
 from langchain.messages import HumanMessage, SystemMessage
 from backend.orchestrator.agents.base import BaseAgent
 from backend.shared.schemas.pipeline_state import PipelineState, IaCOutput, PipelineConfig
 from backend.orchestrator.agents.iac_generator.validators import TerraformValidationPipeline
 from backend.orchestrator.agents.iac_generator.composer import try_compose
+from backend.orchestrator.agents.iac_generator.hcl_lint import lint_and_fix
 from backend.orchestrator.agents.groq_key_rotator import GroqKeyRotator
 from backend.shared.workspace import get_workspace
 from backend.shared.config import settings
@@ -27,7 +31,13 @@ Rules:
   variables above — they live in the other files.
 - Reference `var.region` wherever a region / location is required.
 - All resource names must be valid Terraform identifiers (letters, digits, _).
-- Every argument must be a REAL argument of that resource type.
+- Every argument must be a REAL argument of that resource type. If a
+  "Resource Schemas" section is provided below, treat its argument lists
+  as the COMPLETE contract for those resources: anything not listed under
+  Required or Optional does NOT exist — do not write it, do not guess. If
+  you need a behaviour and no listed argument matches, omit it.
+- Every argument listed under **Required** for a resource you use MUST
+  appear in your block, with a real value.
 - Wire dependencies explicitly — a resource that needs a VPC / subnet /
   security group / IAM role MUST reference it; no dangling references.
 - For GLOBALLY-unique names (S3 / GCS bucket names, ECR repos, Azure
@@ -350,18 +360,69 @@ def build_kompose_prompt(
     ]
     return "\n".join(lines)
 
+def _extract_bad_identifiers(validation_error: str) -> tuple[list[str], list[str]]:
+    """Pull invalid argument / attribute names out of a `terraform validate`
+    error blob.  Used to call them out explicitly in the fix prompt so the
+    LLM doesn't repeat the same hallucinated identifier on the next attempt
+    (the most common failure mode of the previous fix loop)."""
+    if not validation_error:
+        return [], []
+    args = re.findall(r'argument named "([^"]+)"', validation_error)
+    attrs = re.findall(r'attribute "([^"]+)"', validation_error)
+    # Deduplicate while preserving order.
+    args = list(dict.fromkeys(args))
+    attrs = list(dict.fromkeys(attrs))
+    return args, attrs
+
+
+def _extract_bad_resource_types(validation_error: str) -> list[str]:
+    """Pull resource types flagged as invalid by `terraform validate`
+    (e.g. `aws_docdb_instance`). Used to drive the close-name suggestion
+    branch of `retrieve_for_error`."""
+    if not validation_error:
+        return []
+    # Pattern: `The provider hashicorp/<x> does not support resource type "aws_foo".`
+    return list(dict.fromkeys(re.findall(
+        r'does not support resource type "([^"]+)"',
+        validation_error,
+    )))
+
+
 def build_fix_prompt(terraform_script: str, validation_layer: str,
-                     validation_error: str, rag_section: str = "") -> str:
+                     validation_error: str, rag_section: str = "",
+                     bad_arguments: list[str] | None = None,
+                     bad_resource_types: list[str] | None = None) -> str:
     parts = [
         f"The main.tf below failed validation at layer '{validation_layer}'.",
         "",
         f"## Validation Errors\n{validation_error}",
     ]
+    if bad_resource_types:
+        parts += [
+            "",
+            "## Invalid resource types — DO NOT USE",
+            "These resource names appear in your main.tf but do not exist in the "
+            "provider. Replace each one with a valid resource from the authoritative "
+            "schema below (close-name matches have been retrieved for you):",
+            "\n".join(f"- `{r}`" for r in bad_resource_types),
+        ]
+    if bad_arguments:
+        parts += [
+            "",
+            "## Invalid arguments / attributes — REMOVE OR RENAME",
+            "These identifiers appear in the errors above. They are misspelled or "
+            "do not exist on the resource. Remove them, or replace them with a "
+            "valid argument from the authoritative schema below:",
+            "\n".join(f"- `{a}`" for a in bad_arguments),
+        ]
     if rag_section:
         parts += [
             "",
-            "## Correct schema for the affected resources (from the knowledge base)",
-            "Use these argument lists as ground truth when fixing the errors.",
+            "## Authoritative schema for the affected resources",
+            "These argument lists are the COMPLETE contract for the resources "
+            "named in the errors above. Any argument not listed under Required "
+            "or Optional does NOT exist on that resource — remove it. Any "
+            "Required argument missing from your block MUST be added.",
             rag_section,
         ]
     parts += [
@@ -398,6 +459,82 @@ async def call_llm(llm: ChatGroq, system_prompt: str, user_prompt: str) -> str:
         text = "\n".join(lines).strip()
     
     return text
+
+class _DebugWriter:
+    """Persist every attempt's main.tf + validation error to
+    `debug_output/iac_generator/<timestamp>_<repo_slug>/`.
+
+    Failures previously vanished — the agent only writes the final
+    project on success. Saving incrementally means a failed run still
+    leaves a forensic trail (every attempt, every error, the RAG
+    section it saw, the proposed architecture it was given).
+    """
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.summary: dict[str, Any] = {"attempts": []}
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+        except Exception as exc:
+            logger.warning("[iac_generator] debug dir create failed: %s", exc)
+
+    @classmethod
+    def for_run(cls, run_id: str, repo_url: str) -> "_DebugWriter":
+        project_root = Path(__file__).resolve().parents[4]
+        slug = re.sub(r"[^\w-]", "_", (repo_url or "").rstrip("/").split("/")[-1]) or "unknown"
+        ts = datetime.datetime.now(datetime.UTC).strftime("%Y%m%d_%H%M%S")
+        out = project_root / "debug_output" / "iac_generator" / f"{ts}_{slug}_{run_id}"
+        return cls(out)
+
+    def _safe_write(self, name: str, content: str) -> None:
+        try:
+            (self.root / name).write_text(content or "", encoding="utf-8")
+        except Exception as exc:
+            logger.warning("[iac_generator] debug write %s failed: %s", name, exc)
+
+    def write_context(self, proposed_arch: Any, rag_section: str,
+                      system_prompt: str, user_prompt: str) -> None:
+        if proposed_arch is not None and hasattr(proposed_arch, "to_prompt_str"):
+            self._safe_write("proposed_architecture.txt", proposed_arch.to_prompt_str())
+        if rag_section:
+            self._safe_write("rag_section.md", rag_section)
+        self._safe_write("system_prompt.txt", system_prompt or "")
+        self._safe_write("user_prompt.txt", user_prompt or "")
+
+    def write_attempt(self, attempt: int, main_tf: str,
+                      validation_layer: str, validation_error: str,
+                      passed: bool) -> None:
+        self._safe_write(f"attempt_{attempt}_main.tf", main_tf or "")
+        if not passed and validation_error:
+            self._safe_write(f"attempt_{attempt}_error.txt",
+                             f"[layer: {validation_layer}]\n{validation_error}")
+        self.summary["attempts"].append({
+            "n":       attempt,
+            "passed":  passed,
+            "layer":   validation_layer,
+            "error":   (validation_error or "")[:500],
+        })
+
+    def write_outcome(self, outcome: str, layer: str = "",
+                      final_files: dict[str, str] | None = None) -> None:
+        self.summary["outcome"] = outcome
+        self.summary["final_layer"] = layer
+        if final_files:
+            tf_dir = self.root / "final_terraform"
+            try:
+                tf_dir.mkdir(parents=True, exist_ok=True)
+                for fname, content in final_files.items():
+                    (tf_dir / fname).write_text(content, encoding="utf-8")
+            except Exception as exc:
+                logger.warning("[iac_generator] debug final write failed: %s", exc)
+        try:
+            (self.root / "summary.json").write_text(
+                json.dumps(self.summary, indent=2), encoding="utf-8",
+            )
+            logger.info("[iac_generator] debug artifacts → %s", self.root)
+        except Exception as exc:
+            logger.warning("[iac_generator] debug summary write failed: %s", exc)
+
 
 class IacGeneratorAgent(BaseAgent):
     name = "iac_generator"
@@ -468,16 +605,28 @@ class IacGeneratorAgent(BaseAgent):
     async def _try_generate(self, state: PipelineState) -> dict[str, Any]:
         """Attempt generation with current Groq key."""
         prov = _norm_provider(state.cloud_selection)   # 'aws' | 'azure' | 'gcp'
+        debug = _DebugWriter.for_run(state.run_id, state.repo_url)
         rag_section = ""
+        # Pass the locked compute platform so RAG can filter out resources
+        # that don't apply (e.g. aws_autoscaling_group on an ECS-Fargate run).
+        proposed_arch_early = getattr(state, "proposed_architecture", None)
+        rag_compute_platform = ""
+        if proposed_arch_early is not None:
+            rag_compute_platform = getattr(
+                proposed_arch_early.compute_platform, "value",
+                str(proposed_arch_early.compute_platform),
+            )
         if self.rag:
             try:
                 context = self.rag.retrieve(
                     architecture=state.architecture_report,
-                    cloud=state.cloud_selection
+                    cloud=state.cloud_selection,
+                    compute_platform=rag_compute_platform,
                 )
                 rag_section = self.rag.format_for_prompt(context)
                 logger.info(
                     f"[iac_generator] RAG : {len(context.resources)} resources, {len(context.modules)} modules"
+                    + (f" (filtered by platform={rag_compute_platform})" if rag_compute_platform else "")
                 )
             except Exception as e:
                 logger.warning(f"[iac_generator] RAG retrieval failed: {e}")
@@ -519,6 +668,8 @@ class IacGeneratorAgent(BaseAgent):
                     except Exception as _exc:
                         logger.warning("[iac_generator] workspace write failed: %s", _exc)
                     _prev = state.iac_output or IaCOutput()
+                    debug.write_outcome(f"recipe_first:{recipe_hint}",
+                                        validation.layer, files)
                     return {
                         "iac_output": IaCOutput(
                             dockerfiles       = _prev.dockerfiles,
@@ -586,6 +737,8 @@ class IacGeneratorAgent(BaseAgent):
                 config=pipeline_config,
                 proposed_architecture=proposed_arch,
             )
+        debug.write_context(proposed_arch, rag_section,
+                            generation_system_prompt, generation_user_prompt)
         main_tf = ""          # the LLM authors ONLY main.tf
         last_error = ""
         last_layer = ""
@@ -611,14 +764,22 @@ class IacGeneratorAgent(BaseAgent):
                 else:
                     # Targeted RAG: pull the correct schema for the resource
                     # types named in the validation error into the fix prompt
-                    # so the LLM corrects against real argument lists.
+                    # so the LLM corrects against real argument lists.  Also
+                    # extract the bad identifiers (resource type / argument
+                    # name) so they can be called out explicitly in the
+                    # prompt — repeating "do not use X" beats hoping the LLM
+                    # rereads the error blob.
                     fix_rag = ""
+                    bad_rtypes = _extract_bad_resource_types(last_error)
+                    bad_args, bad_attrs = _extract_bad_identifiers(last_error)
                     if self.rag and last_error:
                         try:
-                            rtypes = list(dict.fromkeys(re.findall(
-                                r"\b(?:aws|azurerm|google)_[a-z0-9_]+\b",
-                                last_error,
-                            )))
+                            rtypes = list(dict.fromkeys(
+                                re.findall(
+                                    r"\b(?:aws|azurerm|google)_[a-z0-9_]+\b",
+                                    last_error,
+                                )
+                            ))
                             if rtypes:
                                 fix_rag = self.rag.retrieve_for_error(
                                     rtypes, state.cloud_selection)
@@ -631,6 +792,8 @@ class IacGeneratorAgent(BaseAgent):
                         validation_layer=last_layer,
                         validation_error=last_error,
                         rag_section=fix_rag,
+                        bad_arguments=bad_args + bad_attrs,
+                        bad_resource_types=bad_rtypes,
                     )
                     main_tf = await call_llm(
                         llm=llm,
@@ -641,8 +804,22 @@ class IacGeneratorAgent(BaseAgent):
                 last_error = f"LLM call failed: {e}"
                 last_layer = "generation"
                 logger.warning(f"[iac_generator] attempt {attempt} - {last_error}")
+                debug.write_attempt(attempt, "", last_layer, last_error, passed=False)
                 main_tf = ""
                 continue
+
+            # Pre-validate lint pass: rewrite the most common HCL bugs the LLM
+            # emits (JS-style string concatenation, quoted booleans on known-
+            # bool attributes). These produce error text that doesn't name a
+            # resource type, so the targeted-RAG fix prompt can't help — the
+            # LLM ends up reproducing the same bug every attempt unless we
+            # intervene deterministically.
+            main_tf, lint_fixes = lint_and_fix(main_tf)
+            if lint_fixes:
+                logger.info(
+                    "[iac_generator] attempt %d lint pre-pass: %s",
+                    attempt, ", ".join(lint_fixes),
+                )
 
             # Assemble the full project: deterministic scaffolding + main.tf,
             # then validate it as a real multi-file Terraform directory.
@@ -656,7 +833,9 @@ class IacGeneratorAgent(BaseAgent):
                 )
                 last_error = validation.error
                 last_layer = validation.layer
+                debug.write_attempt(attempt, main_tf, last_layer, last_error, passed=False)
                 continue
+            debug.write_attempt(attempt, main_tf, validation.layer, "", passed=True)
 
             logger.info(
                 f"[iac_generator] validation passed on attempt {attempt} "
@@ -674,6 +853,7 @@ class IacGeneratorAgent(BaseAgent):
             # Preserve Dockerfile/K8s/Helm the artifact_generator already
             # produced — this node only owns the Terraform.
             _prev = state.iac_output or IaCOutput()
+            debug.write_outcome("llm_success", validation.layer, files)
             return {
                 "iac_output": IaCOutput(
                     dockerfiles       = _prev.dockerfiles,
@@ -722,6 +902,7 @@ class IacGeneratorAgent(BaseAgent):
                 except Exception as _exc:
                     logger.warning("[iac_generator] workspace write failed: %s", _exc)
                 _prev = state.iac_output or IaCOutput()
+                debug.write_outcome("composition_fallback_success", validation.layer, files)
                 return {
                     "iac_output": IaCOutput(
                         dockerfiles       = _prev.dockerfiles,
@@ -749,6 +930,7 @@ class IacGeneratorAgent(BaseAgent):
             f"[iac_generator] all paths exhausted. "
             f"Last failure [{last_layer}]: {last_error[:120]}"
         )
+        debug.write_outcome("exhausted", last_layer)
         return {
             "iac_output":              None,
             "iac_generation_attempts": self.max_generation_attempts,
@@ -759,3 +941,158 @@ class IacGeneratorAgent(BaseAgent):
                 f"Last failure — [{last_layer}]: {last_error}"
             ),
         }
+
+
+# ── CLI entrypoint ────────────────────────────────────────────────────────────
+# repo URL → code_intelligence → cloud_selector → architecture_proposer
+#         → artifact_generator → iac_generator → writes terraform files to disk
+def _apply(state, updates: dict):
+    """Merge an agent's returned dict onto PipelineState (LangGraph's job)."""
+    fields = set(type(state).model_fields)
+    keep = {k: v for k, v in (updates or {}).items() if k in fields}
+    return state.model_copy(update=keep) if keep else state
+
+
+async def _amain(
+    repo_url: str, out_dir: str, run_id: str, user_id: str,
+    preferred_cloud: str | None = None, require_approval: bool = False,
+) -> int:
+    import logging as _lg
+    from pathlib import Path as _Path
+    from backend.orchestrator.agents.code_intelligence.agent import CodeIntelligenceAgent
+    from backend.orchestrator.agents.cloud_selector.agent import CloudSelectorAgent
+    from backend.orchestrator.agents.architecture_proposer.agent import (
+        ArchitectureProposerAgent,
+    )
+    from backend.orchestrator.agents.artifact_generator.agent import (
+        ArtifactGeneratorAgent,
+    )
+    from backend.shared.schemas.pipeline_state import (
+        PipelineConfig, CloudProvider, CloudSelection,
+    )
+
+    _lg.basicConfig(
+        level=_lg.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+    cfg = PipelineConfig(require_architecture_approval=require_approval)
+    if preferred_cloud:
+        cfg.preferred_cloud = CloudProvider(preferred_cloud.lower())
+
+    state = PipelineState(
+        run_id=run_id, user_id=user_id, repo_url=repo_url, config=cfg,
+    )
+
+    # 1. code_intelligence → ArchitectureReport
+    print(f"[main] analyzing {repo_url} …")
+    res = await CodeIntelligenceAgent().run(state)
+    if res.get("status") == "failed" or res.get("error"):
+        print(f"[main] code_intelligence FAILED: {res.get('error')}")
+        return 1
+    state = _apply(state, res)
+    report = state.architecture_report
+    if report is None:
+        print("[main] code_intelligence produced no architecture_report")
+        return 1
+    print(
+        f"[main] report: arch={getattr(report.architecture_type, 'value', report.architecture_type)} "
+        f"services={len(report.services)} "
+        f"external_services={[e.name for e in (report.external_services or [])]}"
+    )
+
+    # 2. cloud_selector → CloudSelection
+    # Mirror the graph's `should_continue_after_cloud_selector`: when the
+    # user has pinned a cloud, skip the selector (which is currently a stub
+    # that hardcodes Azure) and build the CloudSelection from the flag.
+    if cfg.preferred_cloud is not None:
+        state = _apply(state, {"cloud_selection": CloudSelection(
+            recommended=cfg.preferred_cloud,
+            justification="pinned via --cloud",
+        )})
+    else:
+        res = await CloudSelectorAgent().run(state)
+        state = _apply(state, res)
+    print(f"[main] cloud: {state.cloud_selection.recommended}")
+
+    # 3. architecture_proposer → DeploymentArchitecture
+    res = await ArchitectureProposerAgent().run(state)
+    if res.get("status") == "failed":
+        print(f"[main] architecture_proposer FAILED: {res.get('error')}")
+        return 1
+    state = _apply(state, res)
+    if state.proposed_architecture is None:
+        print("[main] architecture_proposer produced nothing")
+        return 1
+    print("[main] proposed architecture:")
+    print(state.proposed_architecture.to_prompt_str())
+
+    # The proposed architecture is persisted by _DebugWriter alongside the
+    # rest of the iac_generator artifacts (debug_output/iac_generator/...).
+    base = _Path(out_dir) / run_id
+    base.mkdir(parents=True, exist_ok=True)
+
+    if require_approval and not state.architecture_approved:
+        print("\n[main] --require-approval set; auto-approving for CLI run")
+        state = state.model_copy(update={"architecture_approved": True})
+
+    # 4. artifact_generator → Dockerfile + K8s manifests (needed before IaC)
+    print("[main] running artifact_generator …")
+    res = await ArtifactGeneratorAgent().run(state)
+    if res.get("status") == "failed" or res.get("error"):
+        print(f"[main] artifact_generator FAILED: {res.get('error')}")
+        return 1
+    state = _apply(state, res)
+
+    # 5. iac_generator → Terraform
+    print("[main] running iac_generator …")
+    res = await IacGeneratorAgent().run(state)
+    state = _apply(state, res)
+    io = state.iac_output
+    if io is None or not io.terraform_files:
+        print(f"[main] iac_generator FAILED: {res.get('error')}")
+        return 1
+
+    # 6. write outputs (proposed_architecture.txt was written earlier)
+    tf_dir = base / "terraform"
+    tf_dir.mkdir(parents=True, exist_ok=True)
+    for fname, content in io.terraform_files.items():
+        (tf_dir / fname).write_text(content, encoding="utf-8")
+
+    print(
+        f"\n[main] terraform written → {tf_dir}: "
+        f"{', '.join(sorted(io.terraform_files))}"
+    )
+    print(
+        f"[main] validation_passed={io.validation_passed} "
+        f"layer={io.validation_layer} "
+        f"attempts={state.iac_generation_attempts}"
+    )
+    return 0 if io.validation_passed else 2
+
+
+if __name__ == "__main__":
+    import argparse
+    import sys
+    import time
+
+    _ap = argparse.ArgumentParser(
+        description="repo URL → code_intelligence → architecture_proposer → iac_generator (Terraform)"
+    )
+    _ap.add_argument("repo_url", help="Git repository URL to analyze")
+    _ap.add_argument("--out", default="./iac_output",
+                     help="output directory (default ./iac_output)")
+    _ap.add_argument("--run-id", default=f"cli-{int(time.time())}",
+                     help="run id (also the output subfolder)")
+    _ap.add_argument("--user-id", default="cli")
+    _ap.add_argument("--cloud", default=None,
+                     help="preferred cloud (aws | azure | gcp) — skips cloud_selector")
+    _ap.add_argument("--require-approval", action="store_true",
+                     help="surface the proposed architecture for explicit approval (CLI auto-approves)")
+    _args = _ap.parse_args()
+
+    sys.exit(asyncio.run(_amain(
+        _args.repo_url, _args.out, _args.run_id, _args.user_id,
+        preferred_cloud=_args.cloud,
+        require_approval=_args.require_approval,
+    )))
