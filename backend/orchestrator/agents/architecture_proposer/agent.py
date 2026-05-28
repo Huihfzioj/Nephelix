@@ -29,6 +29,9 @@ from langchain_groq import ChatGroq
 
 from backend.orchestrator.agents.base import BaseAgent
 from backend.orchestrator.agents.groq_key_rotator import GroqKeyRotator
+from backend.orchestrator.agents.architecture_proposer.decisions import (
+    apply_decisions,
+)
 from backend.shared.config import settings
 from backend.shared.schemas.pipeline_state import (
     CloudProvider,
@@ -283,6 +286,31 @@ class ArchitectureProposerAgent(BaseAgent):
 
         if proposed is None:
             proposed = _deterministic_fallback(state, cloud)
+
+        # ── Phase 3: layer deterministic decisions on top of the LLM's
+        # choices.  Reads only the Phase-2 schema slots; preserves every
+        # LLM-authored field (compute_platform, networking, data_services,
+        # ingress, observability, recipe_hint, rationale).
+        try:
+            proposed = apply_decisions(proposed, state.architecture_report)
+            _excluded = [n for n, p in proposed.service_platforms.items() if p == "EXCLUDE"]
+            _overrides = {n: p for n, p in proposed.service_platforms.items() if p != "EXCLUDE"}
+            logger.info(
+                "[architecture_proposer] decisions: per_svc=%s excluded=%s "
+                "sticky=%s nat=%s otlp_coll=%s apm=%s relays=%s "
+                "kms=%s multi_az_enforced=%s region=%s",
+                _overrides or "{}", _excluded or [],
+                proposed.needs_sticky_sessions, proposed.needs_nat_gateway,
+                proposed.needs_otlp_collector, proposed.needs_apm_sidecars or [],
+                proposed.needs_flag_relays or [],
+                proposed.enforce_kms_everywhere, proposed.enforce_multi_az,
+                proposed.pinned_region or "-",
+            )
+        except Exception as e:
+            logger.warning(
+                "[architecture_proposer] decision layer failed: %s — "
+                "shipping LLM proposal as-is", e,
+            )
 
         # Auto-approve unless config requires explicit user review.
         require_approval = getattr(state.config, "require_architecture_approval", False)

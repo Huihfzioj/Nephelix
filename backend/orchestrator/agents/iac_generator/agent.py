@@ -222,6 +222,174 @@ def _concat_tf(files: dict[str, str]) -> str:
     )
 
 
+def _phase2_signal_block(report: Any) -> str:
+    """Render every Phase-2 schema slot that needs to surface to the LLM
+    as a dedicated section.  Returns empty string when nothing is set —
+    the prompt stays compact for trivial repos."""
+    if report is None:
+        return ""
+    sections: list[str] = []
+
+    # ── Required cloud resources (Track A) ──────────────────────────
+    cloud_refs = getattr(report, "required_cloud_resources", None) or []
+    if cloud_refs:
+        rows = [
+            "## Required Cloud Resources (detected from SDK call sites)",
+            "Provision a Terraform resource for each entry. IAM actions "
+            "MUST be granted to the listed services via an attached policy.",
+            "",
+            "| kind | name | env var | used by | iam actions |",
+            "|------|------|---------|---------|-------------|",
+        ]
+        for r in cloud_refs:
+            envvar = (r.properties or {}).get("env_var", "")
+            rows.append(
+                f"| {r.kind} | {r.name or '(unnamed)'} | {envvar or '-'} | "
+                f"{', '.join(r.used_by_services) or '-'} | "
+                f"{', '.join(r.iam_actions) or '-'} |"
+            )
+        sections.append("\n".join(rows))
+
+    # ── Domain requirements (Track I) ───────────────────────────────
+    domains = getattr(report, "domain_requirements", None) or []
+    if domains:
+        rows = [
+            "## Custom Domains & TLS",
+            "Provision an ACM cert (AWS) / Key Vault cert (Azure) / "
+            "managed cert (GCP) for each host below.  Wire matching DNS "
+            "records and a listener rule on the ingress.",
+            "",
+            "| host | sources | needs TLS |",
+            "|------|---------|-----------|",
+        ]
+        for d in domains:
+            rows.append(
+                f"| {d.host} | {', '.join(d.sources)} | "
+                f"{'yes' if d.needs_tls else 'no'} |"
+            )
+        sections.append("\n".join(rows))
+
+    # ── Observability backends (Track E) ────────────────────────────
+    obs = getattr(report, "observability_backends", None) or []
+    if obs:
+        rows = ["## Observability Backends",
+                "| backend | needs collector | needs sidecar | referenced by |",
+                "|---------|-----------------|---------------|---------------|"]
+        for b in obs:
+            svcs = sorted({r.service_name for r in (b.references or [])})
+            rows.append(
+                f"| {b.kind} | {'yes' if b.needs_collector else 'no'} | "
+                f"{'yes' if b.needs_sidecar else 'no'} | "
+                f"{', '.join(svcs) or '-'} |"
+            )
+        sections.append("\n".join(rows))
+
+    # ── Auth providers (Track F) ────────────────────────────────────
+    auth = getattr(report, "auth_providers", None) or []
+    if auth:
+        rows = ["## Auth Providers",
+                "Cloud-native providers must be provisioned (`aws_cognito_*` / "
+                "`azurerm_aadb2c_*` / `firebase_*`).  Third-party SaaS only "
+                "needs env-var injection.",
+                "",
+                "| provider | cloud-native | referenced by |",
+                "|----------|--------------|---------------|"]
+        for a in auth:
+            svcs = sorted({r.service_name for r in (a.references or [])})
+            rows.append(
+                f"| {a.provider} | {'yes' if a.is_cloud_native else 'no'} | "
+                f"{', '.join(svcs) or '-'} |"
+            )
+        sections.append("\n".join(rows))
+
+    # ── Feature-flag backends (Track F) ─────────────────────────────
+    flags = getattr(report, "feature_flag_backends", None) or []
+    if flags:
+        rows = ["## Feature-Flag Backends",
+                "Backends marked `needs_relay=yes` require a self-hosted "
+                "proxy/relay deployment.",
+                "",
+                "| provider | needs relay | referenced by |",
+                "|----------|-------------|---------------|"]
+        for f in flags:
+            svcs = sorted({r.service_name for r in (f.references or [])})
+            rows.append(
+                f"| {f.provider} | {'yes' if f.needs_relay else 'no'} | "
+                f"{', '.join(svcs) or '-'} |"
+            )
+        sections.append("\n".join(rows))
+
+    # ── Secrets backend (Track F) ───────────────────────────────────
+    sb = getattr(report, "secrets_backend", None)
+    sb_val = getattr(sb, "value", str(sb)) if sb else ""
+    if sb_val and sb_val != "none":
+        sections.append(
+            f"## Secrets Backend\nApplication code expects secrets from: "
+            f"**{sb_val}**.  Provision the matching secret resource(s) and "
+            f"grant per-service IAM access."
+        )
+
+    # ── Workflows (Track G) ─────────────────────────────────────────
+    workflows = getattr(report, "workflows", None) or []
+    if workflows:
+        rows = ["## Workflows / Orchestrator Artifacts",
+                "Each entry below is a SEPARATE deployable.  Emit the "
+                "matching workflow resource (Step Functions / Logic App / "
+                "Cloud Workflow / Airflow / Prefect / Dagster).",
+                "",
+                "| kind | name | source file |",
+                "|------|------|-------------|"]
+        for w in workflows:
+            rows.append(f"| {w.kind} | {w.name} | {w.file} |")
+        sections.append("\n".join(rows))
+
+    # ── Data-platform integrations (Track H) ────────────────────────
+    data_ints = getattr(report, "data_integrations", None) or []
+    if data_ints:
+        rows = ["## Data Platform Integrations",
+                "External warehouses need env wiring + IAM / network access. "
+                "Entries marked `requires_provisioning=yes` (e.g. dbt) need a "
+                "runtime — schedule it via Airflow / Cloud Run Job / dbt Cloud.",
+                "",
+                "| platform | requires provisioning | referenced by |",
+                "|----------|----------------------|---------------|"]
+        for d in data_ints:
+            svcs = sorted({r.service_name for r in (d.references or [])})
+            rows.append(
+                f"| {d.kind} | "
+                f"{'yes' if d.requires_provisioning else 'no'} | "
+                f"{', '.join(svcs) or '-'} |"
+            )
+        sections.append("\n".join(rows))
+
+    # ── Compliance signals (Track J) ────────────────────────────────
+    comp = getattr(report, "compliance_signals", None)
+    if comp and (comp.pii_detected or comp.hipaa_indicated or comp.region_pins):
+        bits: list[str] = []
+        if comp.pii_detected:
+            bits.append(
+                f"- PII fields detected in source: "
+                f"{', '.join(comp.pii_fields) or 'unspecified'}. "
+                "Enable KMS encryption on every storage resource (S3 / "
+                "RDS / EBS / Blob / Cosmos / Cloud SQL / GCS)."
+            )
+        if comp.hipaa_indicated:
+            bits.append(
+                "- HIPAA indicators present.  Force multi-AZ on stateful "
+                "resources, enable audit logging on every managed service, "
+                "default to private subnets + VPC endpoints."
+            )
+        if comp.region_pins:
+            bits.append(
+                f"- Data-residency region pin(s): "
+                f"{', '.join(comp.region_pins)}.  Pin every regional "
+                "resource to the first listed region."
+            )
+        sections.append("## Compliance\n" + "\n".join(bits))
+
+    return "\n\n".join(sections)
+
+
 def build_generation_prompt(
     architecture_report: Any,
     cloud_selection: Any,
@@ -242,13 +410,50 @@ def build_generation_prompt(
         "",
     ]
     if proposed_architecture is not None and hasattr(proposed_architecture, "to_prompt_str"):
-        lines += [proposed_architecture.to_prompt_str(),
-                  "Treat the locked decisions above as REQUIREMENTS — do not substitute platforms or skip declared data services.",
-                  ""]
+        lines += [
+            proposed_architecture.to_prompt_str(),
+            "",
+            "Treat the locked decisions above as REQUIREMENTS — do not "
+            "substitute platforms or skip declared data services.",
+            "",
+        ]
+
+        # Repeat the per-service platform map here so it sits RIGHT BEFORE
+        # the architecture report (where services with their ports are
+        # listed).  Without this nudge the LLM has been emitting both an
+        # ECS task definition AND the static-site bucket for the same
+        # frontend service.
+        _sp = getattr(proposed_architecture, "service_platforms", None) or {}
+        _overrides = {n: p for n, p in _sp.items() if p and p != "EXCLUDE"}
+        _excluded  = [n for n, p in _sp.items() if p == "EXCLUDE"]
+        if _overrides or _excluded:
+            lines.append(
+                "**Reminder about the Architecture Report below:** services that "
+                "appear in BOTH the 'Per-service compute platforms' list AND the "
+                "Services table must be deployed using their per-service platform "
+                "ONLY.  Treat the Services-table port for those services as the "
+                "INTERNAL service contract, not as a directive to spin up a "
+                "container that exposes it."
+            )
+            if _overrides:
+                lines.append("Services with per-service platform overrides:")
+                for n, p in sorted(_overrides.items()):
+                    lines.append(f"  * `{n}` → deploy ONLY via **{p}**, NO container")
+            if _excluded:
+                lines.append(
+                    "Services excluded from infra entirely (no Terraform): "
+                    + ", ".join(f"`{n}`" for n in sorted(_excluded))
+                )
+            lines.append("")
     lines += [
         "## Architecture Report",
         report_str,
     ]
+    # Phase-2 signals — every populated slot turns into a directly-actionable
+    # section the LLM can render verbatim.  Empty when nothing was detected.
+    phase2 = _phase2_signal_block(architecture_report)
+    if phase2:
+        lines += ["", phase2]
     if rag_section:
         lines += ["", "## Relevant Terraform Examples (from knowledge base)", rag_section]
     lines += [
@@ -618,15 +823,29 @@ class IacGeneratorAgent(BaseAgent):
             )
         if self.rag:
             try:
+                # Phase 3 wiring: pull stacks for every per-service platform
+                # the proposer locked, plus lifecycle stacks for every
+                # CloudResourceRef kind the cloud_sdk_resolver detected.
+                _service_platforms = (
+                    getattr(proposed_arch_early, "service_platforms", {}) or {}
+                )
+                _resource_kinds = sorted({
+                    r.kind for r in
+                    (state.architecture_report.required_cloud_resources or [])
+                })
                 context = self.rag.retrieve(
                     architecture=state.architecture_report,
                     cloud=state.cloud_selection,
                     compute_platform=rag_compute_platform,
+                    service_platforms=_service_platforms,
+                    cloud_resource_kinds=_resource_kinds,
                 )
                 rag_section = self.rag.format_for_prompt(context)
                 logger.info(
                     f"[iac_generator] RAG : {len(context.resources)} resources, {len(context.modules)} modules"
                     + (f" (filtered by platform={rag_compute_platform})" if rag_compute_platform else "")
+                    + (f" (+ {len([p for p in _service_platforms.values() if p and p != 'EXCLUDE'])} per-service platforms)" if _service_platforms else "")
+                    + (f" (+ {len(_resource_kinds)} resource kinds)" if _resource_kinds else "")
                 )
             except Exception as e:
                 logger.warning(f"[iac_generator] RAG retrieval failed: {e}")
