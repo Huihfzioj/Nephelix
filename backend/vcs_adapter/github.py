@@ -22,22 +22,93 @@ except ImportError:                       # pragma: no cover
     certifi = None
 
 
+def _exec_ws_insecure() -> bool:
+    """True when exec-websocket TLS verification is explicitly disabled.
+
+    Opt-in via the `EXEC_WS_INSECURE` env var or .env key — for machines
+    behind an HTTPS-inspecting AV/proxy whose re-signing root the OS does
+    not trust, where verification simply cannot succeed.
+    """
+    raw = os.environ.get("EXEC_WS_INSECURE")
+    if raw is None:
+        try:
+            from backend.shared.config import settings as _s
+            raw = getattr(_s, "EXEC_WS_INSECURE", None)
+        except Exception:               # pragma: no cover
+            raw = None
+    return str(raw or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _ws_sslopt() -> dict:
     """SSL options for the ACI exec websocket.
 
-    websocket-client otherwise falls back to the OS trust store, which on
-    some Windows setups cannot build the chain to Azure's certificate
-    ("CERTIFICATE_VERIFY_FAILED: unable to get local issuer certificate").
-    Build a context that trusts BOTH the OS store and the certifi bundle —
-    the same roots the Azure management SDK already validates against.
+    The ACI exec endpoint can serve an INCOMPLETE certificate chain (it
+    omits an intermediate CA). Windows' native TLS stack fetches the
+    missing intermediate automatically ("AIA chasing"); Python's OpenSSL
+    does not — so even a context loaded with certifi + the OS root store
+    fails with "unable to get local issuer certificate".
+
+    `truststore` delegates verification to the OS-native verifier, which
+    handles AIA — prefer it when installed. Otherwise fall back to an
+    OS-store + certifi context (fine whenever the served chain is
+    complete).
     """
+    _log = logging.getLogger(__name__)
+
+    # Escape hatch: HTTPS-inspecting AV/proxy whose re-signing root is not
+    # in the trust store — verification can't succeed, so allow it off.
+    if _exec_ws_insecure():
+        _log.warning("[github_adapter] exec websocket SSL context: "
+                     "VERIFICATION DISABLED (EXEC_WS_INSECURE) — the "
+                     "connection is encrypted but NOT authenticated; "
+                     "use only on a trusted network")
+        return {"cert_reqs": ssl.CERT_NONE, "check_hostname": False}
+
+    # Preferred: OS-native verification (handles incomplete chains / AIA).
+    try:
+        import truststore
+        ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        _log.info("[github_adapter] exec websocket SSL context: truststore "
+                  "(OS-native verification)")
+        return {"context": ctx}
+    except ImportError:
+        _log.warning("[github_adapter] truststore not installed — falling back "
+                     "to a certifi context (run: pip install truststore)")
+    except Exception as exc:                # pragma: no cover
+        _log.warning("[github_adapter] truststore unavailable (%r) — falling "
+                     "back to a certifi context", exc)
+
+    # Fallback: OS root store + certifi bundle.
     ctx = ssl.create_default_context()
+    src = "OS trust store only"
     if certifi is not None:
         try:
             ctx.load_verify_locations(certifi.where())
+            src = f"OS store + certifi ({certifi.where()})"
         except Exception:                 # pragma: no cover
             pass
+    _log.info("[github_adapter] exec websocket SSL context: %s", src)
     return {"context": ctx}
+
+
+def _apply_fix(content: str, before: str, after: str) -> tuple[str, bool, str]:
+    """Apply one proposed fix to a file's `content` by replacing the `before`
+    snippet with `after`.
+
+    Returns (new_content, applied, skip_reason). A fix whose `before` snippet
+    no longer matches the file is reported, never silently dropped.
+    """
+    before = before or ""
+    after = after or ""
+    if not before.strip():
+        return content, False, "empty 'before' snippet"
+    if before == after:
+        return content, False, "no-op (before == after)"
+    if before not in content:
+        return content, False, "snippet not found in file (source may have drifted)"
+    return content.replace(before, after, 1), True, ""
+
+
 from azure.identity import DefaultAzureCredential
 from azure.mgmt.containerinstance import ContainerInstanceManagementClient
 from azure.mgmt.containerinstance.models import (
@@ -696,93 +767,40 @@ class GitHubAdapter(BaseVCSAdapter):
 
     # ── Chunked sandbox file write ────────────────────────────────────────────
     _SANDBOX_HELPER_INSTALLED = False
-    _SANDBOX_HELPER_PATH = "/tmp/_helex_helper.py"
+    _SANDBOX_HELPER_PATH = "/opt/helex/scripts/_helex_helper.py"
 
     def _install_sandbox_helper(self) -> bool:
-        """Install a multi-op helper script once per sandbox.
+        """Verify the sandbox file-ops helper is available.
 
-        Subcommands:
-          * `python3 /tmp/_helex_helper.py size <path>`           → `||SZ=N||`
-          * `python3 /tmp/_helex_helper.py truncate <path>`        → `||TRUNC=OK||`
-          * `python3 /tmp/_helex_helper.py append <path> <b64>`    → `||APP=N||`
-              (N = total file size after append, -1 on error)
+        The helper is baked into the sandbox image at
+        /opt/helex/scripts/_helex_helper.py (source: sandbox_scripts/
+        _helex_helper.py) — nothing is installed at runtime.
 
-        Why a file-based helper: ACI exec joins argv with spaces and runs the
-        result through `/bin/sh -c`.  Embedding a `python3 -c "..."` expression
-        with quotes inside is brittle — `sh` interprets the inner single quotes
-        and mangles base64 chunks at content-dependent offsets.  By keeping the
-        Python in a file and passing the b64 chunk as a plain argv token (no
-        spaces, no shell-meta chars), we sidestep shell quoting entirely.
+        The old approach wrote the helper at runtime via
+        `python3 -c "open(...).write(b64decode(b'...'))"`. ACI's
+        argv→shell handling mangled the embedded quotes and the
+        standard-base64 `+`/`/` chars, so the file was never created and
+        every sandbox file read/write failed. Baking it into the image is
+        the same fix already used for svc_parse / syft_filter / trivy_scan.
+
+        Subcommands: see sandbox_scripts/_helex_helper.py.
         """
         if self._SANDBOX_HELPER_INSTALLED:
             return True
 
-        helper = (
-            "import os, sys, base64\n"
-            "argv = sys.argv[1:]\n"
-            "op = argv[0] if argv else ''\n"
-            "if op == 'size':\n"
-            "    p = argv[1] if len(argv) > 1 else ''\n"
-            "    try:\n"
-            "        sz = os.path.getsize(p)\n"
-            "    except OSError:\n"
-            "        sz = -2\n"
-            "    print('||SZ=' + str(sz) + '||')\n"
-            "elif op == 'truncate':\n"
-            "    p = argv[1]\n"
-            "    open(p, 'wb').close()\n"
-            "    print('||TRUNC=OK||')\n"
-            "elif op == 'append':\n"
-            "    p = argv[1]\n"
-            "    b = argv[2] if len(argv) > 2 else ''\n"
-            "    print('||ARGV_LEN=' + str(len(argv)) + ',B64_LEN=' + str(len(b)) + '||')\n"
-            "    try:\n"
-            "        data = base64.urlsafe_b64decode(b)\n"
-            "        with open(p, 'ab') as f:\n"
-            "            f.write(data)\n"
-            "        sz = os.path.getsize(p)\n"
-            "        print('||APP=' + str(sz) + '||')\n"
-            "    except Exception as e:\n"
-            "        print('||APP_ERR=' + repr(e)[:200] + '||')\n"
-            "        print('||APP=-1||')\n"
-            # `read <path> <offset> <length>` — small stdout output (1-3 KB)\n"
-            # with markers so PTY can't silently corrupt a long stream.\n"
-            "elif op == 'read':\n"
-            "    p = argv[1]\n"
-            "    offset = int(argv[2]) if len(argv) > 2 else 0\n"
-            "    length = int(argv[3]) if len(argv) > 3 else 1500\n"
-            "    try:\n"
-            "        with open(p, 'rb') as f:\n"
-            "            f.seek(offset)\n"
-            "            data = f.read(length)\n"
-            "        b64 = base64.urlsafe_b64encode(data).decode()\n"
-            "        print('||READ=' + str(len(data)) + ':' + b64 + '||')\n"
-            "    except Exception as e:\n"
-            "        print('||READ_ERR=' + repr(e)[:200] + '||')\n"
-            "else:\n"
-            "    print('||ERR=unknown-op||')\n"
-        )
-        b64 = base64.b64encode(helper.encode()).decode()
-        # The helper itself is ~900 chars b64 — fits in one command.  This
-        # bootstrap is the ONE place we still embed Python in `-c`, and the
-        # content (a fixed string we control) avoids the problematic chars.
-        write_expr = (
-            f"open('{self._SANDBOX_HELPER_PATH}','wb')"
-            f".write(__import__('base64').b64decode(b'{b64}'))"
-        )
-        self.exec(["python3", "-c", write_expr], timeout=15)
-
-        # Smoke-test: size on a known path.
+        # Smoke-test: `size` on a known path proves the baked helper runs.
         r = self.exec(
             ["python3", self._SANDBOX_HELPER_PATH, "size", "/etc/hostname"],
             timeout=15,
         )
-        if re.search(r"\|\|SZ=(\d+)\|\|", self._strip_ansi(r.stdout or "")):
+        if re.search(r"\|\|SZ=(-?\d+)\|\|", self._strip_ansi(r.stdout or "")):
             self._SANDBOX_HELPER_INSTALLED = True
             return True
 
         logger.warning(
-            "[github_adapter] sandbox helper smoke-test failed; stdout prefix: %r",
+            "[github_adapter] sandbox helper smoke-test failed — the helper "
+            "is missing from the image (rebuild Dockerfile.sandbox); "
+            "stdout prefix: %r",
             (r.stdout or "")[:300],
         )
         return False
@@ -1713,6 +1731,159 @@ class GitHubAdapter(BaseVCSAdapter):
         if data.get("encoding") == "base64":
             return b64decode(data["content"]).decode("utf-8", errors="replace")
         return data.get("content")
+
+    async def commit_fixes(
+        self,
+        repo_url: str,
+        fixes: list[dict],
+        branch: str = "nephelix/security-fixes",
+        commit_message: str = "",
+        open_pr: bool = True,
+    ) -> dict:
+        """Apply approved LLM-proposed fixes to the repo and commit them to a
+        branch on GitHub, optionally opening a pull request.
+
+        `fixes` — each item: {"file": <repo-relative path>, "before": <snippet>,
+        "after": <snippet>}. Multiple fixes for the same file are applied in
+        order; a fix whose `before` snippet no longer matches is skipped and
+        reported, never silently dropped.
+
+        All changes land in a SINGLE commit via the Git Data API. Returns
+        {branch, commit_sha, commit_url, pr_url, applied, skipped}.
+        """
+        owner, repo = self.parse_owner_repo(repo_url)
+        api = f"{GITHUB_API_BASE}/repos/{owner}/{repo}"
+        applied: list[str] = []
+        skipped: list[dict] = []
+
+        async with self.get_client() as client:
+            # ── 1. Resolve the default branch + its head commit/tree ──────────
+            r = await client.get(api)
+            r.raise_for_status()
+            base_branch = r.json().get("default_branch", "main")
+
+            r = await client.get(f"{api}/git/ref/heads/{base_branch}")
+            r.raise_for_status()
+            base_sha = r.json()["object"]["sha"]
+
+            r = await client.get(f"{api}/git/commits/{base_sha}")
+            r.raise_for_status()
+            base_tree = r.json()["tree"]["sha"]
+
+            # ── 2. Apply each file's fixes, create a blob per changed file ────
+            by_file: dict[str, list[dict]] = {}
+            for fx in fixes:
+                by_file.setdefault((fx.get("file") or "").strip(), []).append(fx)
+
+            tree_entries: list[dict] = []
+            for path, file_fixes in by_file.items():
+                if not path:
+                    skipped.append({"file": "", "reason": "missing file path"})
+                    continue
+
+                cr = await client.get(f"{api}/contents/{path}",
+                                      params={"ref": base_sha})
+                if cr.status_code == 404:
+                    skipped.append({"file": path, "reason": "file not found in repo"})
+                    continue
+                cr.raise_for_status()
+                content = b64decode(cr.json()["content"]).decode(
+                    "utf-8", errors="replace")
+
+                changed = False
+                for fx in file_fixes:
+                    content, ok, reason = _apply_fix(
+                        content, fx.get("before", ""), fx.get("after", ""))
+                    if ok:
+                        changed = True
+                    else:
+                        skipped.append({"file": path, "reason": reason})
+                if not changed:
+                    continue
+
+                br = await client.post(
+                    f"{api}/git/blobs",
+                    json={"content": content, "encoding": "utf-8"},
+                )
+                br.raise_for_status()
+                tree_entries.append({
+                    "path": path, "mode": "100644", "type": "blob",
+                    "sha": br.json()["sha"],
+                })
+                applied.append(path)
+
+            if not tree_entries:
+                logger.info("[github_adapter] commit_fixes: nothing applied")
+                return {
+                    "branch": branch, "commit_sha": None, "commit_url": None,
+                    "pr_url": None, "applied": [], "skipped": skipped,
+                }
+
+            # ── 3. New tree → commit → branch ref ────────────────────────────
+            tr = await client.post(
+                f"{api}/git/trees",
+                json={"base_tree": base_tree, "tree": tree_entries},
+            )
+            tr.raise_for_status()
+            new_tree = tr.json()["sha"]
+
+            msg = commit_message or (
+                f"Apply {len(applied)} security fix"
+                f"{'es' if len(applied) != 1 else ''} [nephelix]"
+            )
+            cm = await client.post(
+                f"{api}/git/commits",
+                json={"message": msg, "tree": new_tree, "parents": [base_sha]},
+            )
+            cm.raise_for_status()
+            commit = cm.json()
+            commit_sha = commit["sha"]
+
+            # Create the branch, or fast-forward it if it already exists.
+            nr = await client.post(
+                f"{api}/git/refs",
+                json={"ref": f"refs/heads/{branch}", "sha": commit_sha},
+            )
+            if nr.status_code == 422:                       # ref already exists
+                nr = await client.patch(
+                    f"{api}/git/refs/heads/{branch}",
+                    json={"sha": commit_sha, "force": True},
+                )
+            nr.raise_for_status()
+
+            # ── 4. Optionally open a pull request ────────────────────────────
+            pr_url = None
+            if open_pr:
+                pr = await client.post(f"{api}/pulls", json={
+                    "title": "Security fixes (nephelix)",
+                    "head": branch,
+                    "base": base_branch,
+                    "body": "Automated security fixes applied to:\n"
+                            + "\n".join(f"- `{p}`" for p in applied),
+                })
+                if pr.status_code in (200, 201):
+                    pr_url = pr.json().get("html_url")
+                elif pr.status_code == 422:
+                    # A PR for this head already exists — return it.
+                    ex = await client.get(
+                        f"{api}/pulls",
+                        params={"head": f"{owner}:{branch}", "state": "open"},
+                    )
+                    if ex.status_code == 200 and ex.json():
+                        pr_url = ex.json()[0].get("html_url")
+
+        logger.info(
+            "[github_adapter] commit_fixes: %d file(s) committed to %s "
+            "(%d skipped)", len(applied), branch, len(skipped),
+        )
+        return {
+            "branch": branch,
+            "commit_sha": commit_sha,
+            "commit_url": commit.get("html_url"),
+            "pr_url": pr_url,
+            "applied": applied,
+            "skipped": skipped,
+        }
 
     async def find_files(self, repo_url: str, pattern: str) -> list[RepoFile]:
         all_files = await self.list_files(repo_url)

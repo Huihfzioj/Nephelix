@@ -31,16 +31,17 @@ _MAX_FINDINGS = 30                       # cap LLM calls per scan
 _DEFAULT_FIX_TYPES = ("code_change",)    # which fix_type values to propose for
 
 _SYSTEM_PROMPT = """You are an application security engineer.
-Given ONE security finding and the exact offending code snippet, propose the \
-minimal, correct fix.
+You are given ONE security finding and the exact offending code snippet.
 
 Return ONLY a JSON object — no markdown, no prose outside it:
 {
-  "before": "<the vulnerable snippet, copied verbatim from the input>",
-  "after":  "<the corrected snippet>",
+  "after": "<the COMPLETE snippet with the vulnerability fixed: the SAME span
+            of lines as the input snippet, so it can replace it verbatim.
+            Keep every surrounding/context line unchanged — change only what
+            the fix requires.>",
   "reasoning": "<1-2 sentences: why this removes the vulnerability>"
 }
-If you cannot produce a safe fix, return {"before":"","after":"","reasoning":""}."""
+If you cannot produce a safe fix, return {"after": "", "reasoning": ""}."""
 
 
 def _build_user_prompt(finding: dict) -> str:
@@ -61,7 +62,10 @@ def _build_user_prompt(finding: dict) -> str:
 
 
 def _parse_fix(text: str) -> dict | None:
-    """Pull the {before, after, reasoning} JSON object out of an LLM reply."""
+    """Pull the {after, reasoning} JSON object out of an LLM reply.
+
+    `before` is intentionally NOT taken from the model — see propose_fixes.
+    """
     text = (text or "").strip()
     if text.startswith("```"):
         text = re.sub(r"^```[a-zA-Z]*\n?", "", text)
@@ -75,15 +79,12 @@ def _parse_fix(text: str) -> dict | None:
         return None
     if not isinstance(obj, dict):
         return None
-    fix = {
-        "before": str(obj.get("before", "") or ""),
-        "after": str(obj.get("after", "") or ""),
-        "reasoning": str(obj.get("reasoning", "") or ""),
-    }
-    # An empty/placeholder reply is treated as "no proposal".
-    if not fix["after"] and not fix["reasoning"]:
+    after = str(obj.get("after", "") or "")
+    reasoning = str(obj.get("reasoning", "") or "")
+    # No `after` → nothing to commit → treat as "no proposal".
+    if not after:
         return None
-    return fix
+    return {"after": after, "reasoning": reasoning}
 
 
 def _load_keys() -> list[str]:
@@ -162,7 +163,16 @@ async def propose_fixes(
                 text = await asyncio.to_thread(_invoke, _build_user_prompt(finding))
                 fix = _parse_fix(text)
                 if fix:
-                    finding["proposed_fix"] = fix
+                    # `before` MUST be the snippet read verbatim from the file,
+                    # never the model's paraphrase: the commit step does an
+                    # exact find-and-replace of `before`, and an LLM-echoed
+                    # before drifts (whitespace/trimmed lines) → "snippet not
+                    # found", 0 files committed.
+                    finding["proposed_fix"] = {
+                        "before": finding.get("code") or "",
+                        "after": fix["after"],
+                        "reasoning": fix["reasoning"],
+                    }
             except Exception as exc:
                 logger.debug(
                     "[finding_fixer] fix proposal failed for %s: %s",

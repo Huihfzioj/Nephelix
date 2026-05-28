@@ -43,6 +43,54 @@ class WorkloadType(str, Enum):
     MEMORY_BOUND = "memory_bound"  # Caching, session storage, in-memory processing
     BALANCED = "balanced"  # Typical API service, mixed workload
 
+
+class ServiceKind(str, Enum):
+    """How a service should actually be deployed.
+
+    `SERVICE` is today's default — a long-running container that exposes
+    ports.  Every other value tells the architecture_proposer and
+    iac_generator to select a different compute platform (Lambda, K8s
+    CronJob, S3+CloudFront, SageMaker endpoint, …) instead of treating
+    the unit as a container service.  `MOBILE_CLIENT` / `DESKTOP_CLIENT`
+    mark services that should be excluded from infra generation entirely.
+    """
+    SERVICE          = "service"
+    STATIC_SITE      = "static_site"
+    SSR_APP          = "ssr_app"
+    FUNCTION         = "function"
+    CRON_JOB         = "cron_job"
+    BATCH_JOB        = "batch_job"
+    WEBSOCKET        = "websocket"
+    GRPC             = "grpc"
+    ML_INFERENCE     = "ml_inference"
+    WORKER           = "worker"
+    MOBILE_CLIENT    = "mobile_client"
+    DESKTOP_CLIENT   = "desktop_client"
+
+
+class SecretsBackend(str, Enum):
+    """The secrets-management system the application code expects at runtime."""
+    NONE                 = "none"
+    AWS_SECRETS_MANAGER  = "aws_secrets_manager"
+    AWS_SSM              = "aws_ssm"
+    AZURE_KEY_VAULT      = "azure_key_vault"
+    GCP_SECRET_MANAGER   = "gcp_secret_manager"
+    HASHICORP_VAULT      = "vault"
+
+
+class RuntimeSignals(BaseModel):
+    """Cross-cutting hints about how a service actually runs, used by the
+    architecture_proposer to pick instance class, ingress shape, and
+    cost-shaping decisions.  All fields default to False/empty so the
+    absence of a signal is unambiguous."""
+    needs_gpu:              bool      = False
+    gpu_kind:               str       = ""    # "nvidia-t4" / "a100" / ""
+    long_lived_connections: bool      = False
+    sticky_sessions:        bool      = False
+    egress_heavy:           bool      = False
+    spot_eligible:          bool      = False
+    model_files:            list[str] = Field(default_factory=list)
+
 class ServiceWorkloadProfile(BaseModel):
     """Characterization of a service's computational and resource profile"""
     service_name: str
@@ -241,6 +289,22 @@ class ServiceInfo(BaseModel):
     code_analysis:    Optional[CodeAnalysis]    = None  # Phase 2 (SCIP)
     dockerfile_facts: Optional[DockerfileFacts] = None  # Phase 3+ (existing Dockerfile)
 
+    # ── Deployment shape (Phase 0 / Service-Kind work) ───────────────────────
+    # `kind` defaults to SERVICE so today's behaviour (long-running container)
+    # is unchanged until a resolver flips it. Downstream agents key off this
+    # to pick the right compute platform (Lambda, CronJob, S3+CF, …) and to
+    # exclude mobile/desktop clients from infra generation entirely.
+    kind:             ServiceKind   = ServiceKind.SERVICE
+    schedule:         str           = ""  # cron expression (CRON_JOB only)
+    handler:          str           = ""  # "module:func" (FUNCTION only)
+    runtime_signals:  RuntimeSignals = Field(default_factory=RuntimeSignals)
+    # IAM actions inferred from cloud-SDK call sites detected in this
+    # service's source.  Populated by the cloud_sdk_resolver (Phase 2).
+    iam_actions:      list[str]     = Field(default_factory=list)
+    # Resolved image repo path on the target registry (ECR/ACR/GAR/…).
+    # Populated by the registry planner (Phase 2 / Track L).
+    container_registry_repo: str    = ""
+
 class StorageSpec(BaseModel):
     """Persistent storage requirements for a service"""
     service_name: str
@@ -333,6 +397,153 @@ class PipelineConfig(BaseModel):
     node_size:            NodeSize = NodeSize.MEDIUM
     high_availability:    bool     = False            # multi-AZ, min 3 replicas, PDB
     use_managed_services: bool     = True             # redis→ElastiCache/Azure Cache, postgres→RDS/Azure SQL etc.
+    # If True, pipeline pauses after architecture_proposer so the user
+    # can review and override the proposed deployment architecture before
+    # IaC synthesis.  Defaults False so automated runs flow through.
+    require_architecture_approval: bool = False
+
+# ── Phase 0 — typed slots for the "what else is deployable" work ─────────────
+# These models carry signals the code_intelligence agent will start populating
+# in Phase 2 (resolvers).  They are defined here so the schema is stable
+# before any resolver writes to them; consumers (architecture_proposer,
+# iac_generator) can read them right away, and absence of a signal is
+# unambiguous (empty list / NONE enum / False).
+
+class CodeReference(BaseModel):
+    """A pointer to where in the source a signal was detected.  Used to give
+    operators a reviewable audit trail for every inferred resource."""
+    service_name: str
+    file:         str
+    line:         int = 0
+    snippet:      str = ""
+
+
+class CloudResourceRef(BaseModel):
+    """A specific cloud resource the application references by name.
+
+    Distinct from `ExternalService` (which is a category-level dependency
+    like 'a postgres database').  This represents an *individual* resource
+    such as a specific S3 bucket, SQS queue, or KMS key the app expects
+    to exist — and from which the iac_generator must emit a matching
+    Terraform resource plus the IAM grants implied by the call sites.
+    """
+    kind:             str                       # see _ALLOWED_RESOURCE_KINDS
+    name:             str                       # logical name as the app uses it
+    references:       list[CodeReference] = Field(default_factory=list)
+    used_by_services: list[str]           = Field(default_factory=list)
+    iam_actions:      list[str]           = Field(default_factory=list)
+    properties:       dict[str, str]      = Field(default_factory=dict)
+
+
+# Closed vocabulary for CloudResourceRef.kind.  Kept as a constant rather
+# than a Literal so the cloud_sdk_resolver can extend it incrementally
+# without breaking older serialised pipeline states.
+_ALLOWED_RESOURCE_KINDS = frozenset({
+    # ── AWS ──
+    "s3_bucket", "sqs_queue", "sns_topic", "eventbridge_rule",
+    "eventbridge_bus", "dynamodb_table", "ses_domain", "ses_identity",
+    "secrets_manager_secret", "ssm_parameter", "kms_key",
+    "ecr_repository",
+    # ── Azure ──
+    "blob_container", "servicebus_queue", "servicebus_topic",
+    "eventgrid_topic", "key_vault_secret", "cosmos_container",
+    "acr_repository",
+    # ── GCP ──
+    "gcs_bucket", "pubsub_topic", "pubsub_subscription", "spanner_db",
+    "secret_manager_secret", "firestore_collection", "gar_repository",
+})
+
+
+class DomainRequirement(BaseModel):
+    """A custom domain the application is configured to live on or call.
+
+    Populated by the domain_resolver (Phase 2 / Track I) from CORS configs,
+    OAuth redirect URIs, webhook target URLs, etc.  Drives ACM /
+    KeyVault-cert + Route53 / DNS-zone + listener cert provisioning.
+    """
+    host:       str                                # api.example.com
+    sources:    list[str] = Field(default_factory=list)
+    needs_tls:  bool      = True
+
+
+class ObservabilityBackend(BaseModel):
+    """A telemetry / monitoring / error-tracking system the app talks to.
+
+    `needs_collector` signals that the app emits OTLP and the cluster
+    doesn't already have a collector — architecture_proposer should add
+    one as a synthetic service.  `needs_sidecar` signals an APM agent
+    (Datadog/New Relic) that requires a sidecar or daemonset injection.
+    """
+    kind:             str                          # otlp|prometheus|datadog|newrelic|sentry
+    references:       list[CodeReference] = Field(default_factory=list)
+    needs_collector:  bool = False
+    needs_sidecar:    bool = False
+
+
+class FeatureFlagBackend(BaseModel):
+    """Feature-flag / experimentation SDK detected in the source."""
+    provider:     str                              # launchdarkly|flagsmith|unleash|optimizely|configcat
+    references:   list[CodeReference] = Field(default_factory=list)
+    needs_relay:  bool = False                     # self-hosted relay/proxy needed
+
+
+class AuthProvider(BaseModel):
+    """An identity / authentication provider the application uses at runtime.
+
+    `is_cloud_native` distinguishes managed services the platform can
+    provision (Cognito, Azure AD B2C, Firebase Auth) from third-party
+    SaaS (Auth0, Okta, Clerk, Supabase Auth) which require credential
+    wiring but not infra emission.
+    """
+    provider:        str                              # cognito|auth0|okta|firebase|azure_ad|keycloak|clerk|supabase|workos
+    references:      list[CodeReference] = Field(default_factory=list)
+    is_cloud_native: bool = False
+
+
+class WorkflowDefinition(BaseModel):
+    """An orchestrator workflow file present in the repo (Step Functions,
+    Logic Apps, Cloud Workflows, Airflow DAG, Prefect flow, Dagster job).
+    These are first-class deployable artifacts, not container services."""
+    kind:    str                                   # step_functions|logic_app|cloud_workflow|airflow_dag|prefect_flow|dagster_job
+    name:    str
+    file:    str
+    states:  int = 0                               # complexity hint (number of states / tasks)
+
+
+class DataPlatformIntegration(BaseModel):
+    """Reference to an analytics / data-warehouse / lakehouse platform.
+
+    `requires_provisioning` is True for things this pipeline can stand
+    up itself (a dbt project in the repo, an Athena database to create);
+    False for pre-existing externally-managed warehouses the app just
+    queries.  Drives whether we emit IaC for it or just inject creds.
+    """
+    kind:                  str                     # bigquery|snowflake|redshift|databricks|dbt
+    references:            list[CodeReference] = Field(default_factory=list)
+    requires_provisioning: bool = False
+
+
+class ComplianceSignals(BaseModel):
+    """Signals that bend the deployment posture (encryption, audit logs,
+    region pinning, multi-AZ) regardless of the user's HA flag."""
+    pii_detected:     bool      = False
+    pii_fields:       list[str] = Field(default_factory=list)
+    hipaa_indicated:  bool      = False
+    region_pins:      list[str] = Field(default_factory=list)
+
+
+class ContainerImagePlan(BaseModel):
+    """Where the image for a service should live on the target registry.
+
+    Populated by the registry planner (Phase 2 / Track L) once the cloud
+    provider is known.  iac_generator emits the matching registry/repo
+    resources and wires pull-permissions / IRSA / Workload Identity.
+    """
+    service_name:        str
+    registry:            str                       # ecr|acr|gar|ghcr|dockerhub
+    repo_path:           str
+    needs_iam_for_pull:  bool = True
+
 
 class ArchitectureReport(BaseModel):
     """Output of the code analyzer agent"""
@@ -444,6 +655,23 @@ class ArchitectureReport(BaseModel):
     #   "kompose"       → use kompose_manifests with hardening overlay
     #   "synthesise"    → no manifests; generate from architecture_report
     manifest_source: str = "synthesise"
+
+    # ── Phase 0 — extended signal slots ─────────────────────────────────────
+    # Populated by the Phase 2 resolvers (cloud SDK grep, frontend shape,
+    # workload kind, observability, integrations, workflows, data platform,
+    # domain, compliance, registry).  All defaults are safe-empty so the
+    # absence of a signal is unambiguous and existing pipelines that don't
+    # yet populate these keep working unchanged.
+    required_cloud_resources: list[CloudResourceRef]      = Field(default_factory=list)
+    domain_requirements:      list[DomainRequirement]     = Field(default_factory=list)
+    secrets_backend:          SecretsBackend              = SecretsBackend.NONE
+    observability_backends:   list[ObservabilityBackend]  = Field(default_factory=list)
+    feature_flag_backends:    list[FeatureFlagBackend]    = Field(default_factory=list)
+    auth_providers:           list[AuthProvider]          = Field(default_factory=list)
+    workflows:                list[WorkflowDefinition]    = Field(default_factory=list)
+    data_integrations:        list[DataPlatformIntegration] = Field(default_factory=list)
+    compliance_signals:       ComplianceSignals           = Field(default_factory=ComplianceSignals)
+    container_image_plans:    list[ContainerImagePlan]    = Field(default_factory=list)
 
     def to_prompt_str(self) -> str:
         """Compact markdown representation for LLM prompts.
@@ -559,6 +787,200 @@ class ArchitectureReport(BaseModel):
 
         return "\n".join(lines)
 
+class ComputePlatform(str, Enum):
+    """Top-level deployment platform — anchors every other IaC decision."""
+    # Kubernetes managed services
+    EKS = "eks"
+    AKS = "aks"
+    GKE = "gke"
+    # Serverless containers
+    ECS_FARGATE     = "ecs_fargate"
+    AZURE_CONTAINER_APPS = "azure_container_apps"
+    CLOUD_RUN       = "cloud_run"
+    # FaaS
+    LAMBDA          = "lambda"
+    AZURE_FUNCTIONS = "azure_functions"
+    GCP_FUNCTIONS   = "gcp_functions"
+    # PaaS / VM (fallback)
+    APP_SERVICE     = "app_service"
+    VM              = "vm"
+
+
+class DataServiceDecision(BaseModel):
+    """One concrete data dependency the deployment will provision.
+
+    Anchored by `name` — must echo an ExternalService.name from the
+    ArchitectureReport so the IaC agent knows which dependency this
+    decision covers."""
+    name:     str                       # echoes ExternalService.name
+    kind:     str = "managed"           # managed | serverless | self_hosted
+    engine:   str = ""                  # postgres | mysql | redis | mongodb | ...
+    sku:      str = ""                  # db.t3.micro | B_Standard_B1ms | db-f1-micro | ...
+    ha:       bool = False              # multi-AZ / zone-redundant
+    notes:    str = ""
+
+
+class DeploymentArchitecture(BaseModel):
+    """Frozen set of deployment decisions — the IaC generator's contract.
+
+    Produced by the architecture_proposer agent and (optionally) reviewed
+    by the user before IaC synthesis. Pinning these upstream turns the
+    IaC step from inference-heavy authoring into mechanical translation,
+    which is where the recipe-composition path becomes the default.
+    """
+    cloud:              CloudProvider
+    # The DEFAULT compute platform for any service whose ServiceKind doesn't
+    # mandate a different shape (i.e. plain ServiceKind.SERVICE).  Per-kind
+    # overrides land in `service_platforms` below.
+    compute_platform:   ComputePlatform
+    networking:         str = "new_vpc"          # new_vpc | existing_vpc | none
+    cidr_block:         str = "10.0.0.0/16"      # when networking == new_vpc
+    multi_az:           bool = False
+    ingress:            str = ""                 # alb | nginx | app_gateway | cloud_lb | api_gateway | none
+    data_services:      list[DataServiceDecision] = Field(default_factory=list)
+    observability:      str = ""                 # cloudwatch | azure_monitor | gcp_ops | none
+    # Optional pointer at a curated recipe in
+    # backend/orchestrator/agents/iac_generator/recipes/. When set, the
+    # IaC generator tries the recipe BEFORE asking the LLM to author HCL.
+    recipe_hint:        str = ""
+    rationale:          str = ""                 # short LLM-authored justification
+
+    # ── Phase 3 decisions derived from Phase-2 signals ──────────────────────
+    # `service_platforms` is keyed by ServiceInfo.name; values are platform
+    # slugs such as "s3_cloudfront", "lambda", "lambda_cron",
+    # "azure_container_app_job", "sagemaker_endpoint".  Services absent from
+    # this dict deploy with `compute_platform`.  Services with the special
+    # value "EXCLUDE" (mobile/desktop clients) are skipped entirely by the
+    # iac_generator.
+    service_platforms:       dict[str, str] = Field(default_factory=dict)
+    # Networking-shape decisions driven by runtime signals.
+    needs_nat_gateway:       bool = False
+    needs_sticky_sessions:   bool = False
+    # Observability infra to materialise alongside the user's services.
+    needs_otlp_collector:    bool = False
+    needs_apm_sidecars:      list[str] = Field(default_factory=list)   # ["datadog","newrelic"]
+    needs_flag_relays:       list[str] = Field(default_factory=list)   # ["unleash","flagsmith"]
+    # Compliance-driven overrides — these tighten the baseline regardless of
+    # the user's HA / cost preferences.
+    enforce_kms_everywhere:  bool = False
+    enforce_multi_az:        bool = False
+    pinned_region:           str = ""
+
+    def to_prompt_str(self) -> str:
+        """Compact representation for downstream prompts."""
+        multi_az = self.multi_az or self.enforce_multi_az
+        lines = [
+            "## Locked Deployment Architecture",
+            f"- Cloud: {getattr(self.cloud, 'value', self.cloud)}",
+            f"- Default compute (for plain service-kind units): "
+            f"{getattr(self.compute_platform, 'value', self.compute_platform)}",
+            f"- Networking: {self.networking}"
+            + (f" ({self.cidr_block})" if self.networking == 'new_vpc' else ""),
+            f"- Multi-AZ: {multi_az}"
+            + (" (enforced by compliance)" if self.enforce_multi_az and not self.multi_az else ""),
+        ]
+        # Each `needs_*` flag becomes its own MUST-emit line.  Bullet points
+        # alone get treated as suggestions by the LLM — explicit imperatives
+        # are what actually land in the generated Terraform.
+        if self.needs_nat_gateway:
+            lines.append(
+                "- **MUST emit a NAT gateway** (`aws_nat_gateway` + `aws_eip` "
+                "on AWS, `azurerm_nat_gateway` on Azure, `google_compute_router_nat` "
+                "on GCP) — at least one private-subnet service needs outbound internet "
+                "access for external dependencies / managed-service control planes."
+            )
+        if self.pinned_region:
+            lines.append(
+                f"- **MUST pin region** to `{self.pinned_region}` on every "
+                "regional resource (data-residency requirement)."
+            )
+        if self.enforce_kms_everywhere:
+            lines.append(
+                "- **MUST enable KMS / customer-managed encryption** on every "
+                "storage resource (S3 / RDS / EBS / Blob / Cosmos / GCS / "
+                "Cloud SQL).  PII / HIPAA signal present."
+            )
+        if self.ingress:
+            ingress_line = f"- Ingress: {self.ingress}"
+            if self.needs_sticky_sessions:
+                ingress_line += (
+                    " — **MUST configure session stickiness** "
+                    "(ALB target-group `stickiness { type='lb_cookie' }`, "
+                    "App Gateway cookie-based affinity, or Cloud LB session "
+                    "affinity) because at least one service holds long-lived "
+                    "WebSocket / SSE / gRPC-streaming connections."
+                )
+            lines.append(ingress_line)
+        if self.observability:
+            lines.append(f"- Observability: {self.observability}")
+        if self.needs_otlp_collector:
+            lines.append(
+                "- **MUST deploy an OTLP collector** (e.g. "
+                "`otel/opentelemetry-collector-contrib`) as a synthetic service "
+                "alongside the application services — at least one service is "
+                "configured to send OTLP traces/metrics but no collector "
+                "endpoint is provided externally."
+            )
+        if self.needs_apm_sidecars:
+            lines.append(
+                "- **MUST attach APM sidecars** ("
+                + ", ".join(self.needs_apm_sidecars)
+                + ") to every service that references those agents — Datadog/"
+                "New Relic require an in-pod / per-task agent process to "
+                "collect traces."
+            )
+        if self.needs_flag_relays:
+            lines.append(
+                "- **MUST deploy feature-flag relay(s)** ("
+                + ", ".join(self.needs_flag_relays)
+                + ") — these SDKs are configured for self-hosted relays rather "
+                "than the SaaS edge."
+            )
+        if self.service_platforms:
+            non_excluded = [
+                (n, p) for n, p in sorted(self.service_platforms.items())
+                if p != "EXCLUDE"
+            ]
+            excluded = [n for n, p in sorted(self.service_platforms.items())
+                        if p == "EXCLUDE"]
+            lines.append("- Per-service compute platforms:")
+            for svc_name, platform in non_excluded:
+                lines.append(f"  * {svc_name} → {platform}")
+            for svc_name in excluded:
+                lines.append(
+                    f"  * {svc_name} → EXCLUDED from infra (mobile/desktop client)"
+                )
+            # Make exclusivity LOUD — the LLM has previously kept emitting
+            # ECS/EKS/AKS/GKE task definitions for services that should be
+            # deployed exclusively via S3+CloudFront / Lambda / SageMaker.
+            if non_excluded:
+                lines.append("")
+                lines.append(
+                    "**CRITICAL EXCLUSIVITY RULE:** Each service listed under "
+                    "'Per-service compute platforms' MUST be deployed using "
+                    "ONLY the indicated platform.  Do NOT also emit container "
+                    "resources (ECS task definition, ECS service, EKS/AKS/GKE "
+                    "Deployment, Cloud Run service, Container App) for that "
+                    "service — even if the architecture report lists it with "
+                    "an exposed port.  The default compute platform is the "
+                    "fallback for services NOT in this list."
+                )
+            if excluded:
+                lines.append(
+                    "**EXCLUDED services emit NO Terraform resources at all** "
+                    "(mobile/desktop clients have no cloud footprint)."
+                )
+        if self.data_services:
+            lines.append("- Data services:")
+            for d in self.data_services:
+                bits = [d.kind, d.engine, d.sku]
+                bits = [b for b in bits if b]
+                lines.append(f"  * {d.name} → {' / '.join(bits)}" + (" (HA)" if d.ha else ""))
+        if self.rationale:
+            lines.append(f"\n_Rationale:_ {self.rationale}")
+        return "\n".join(lines)
+
+
 class TransformationReport(BaseModel):
     """Output of transformation Agent"""
     service_boundaries: list[dict[str, Any]] = Field(default_factory=list)
@@ -575,8 +997,16 @@ class IaCOutput(BaseModel):
     dockerfile: str = ""
     k8s_manifests: dict[str, str] = Field(default_factory=dict)
     helm_chart: dict[str, str] = Field(default_factory=dict)
+    # Terraform delivered as a real multi-file project
+    # {filename: content} — versions.tf, provider.tf, variables.tf,
+    # main.tf, terraform.tfvars.example.  `terraform_script` is kept as
+    # the complete self-contained concatenation for single-file consumers.
+    terraform_files: dict[str, str] = Field(default_factory=dict)
     terraform_script: str = ""
     validation_passed: bool = False
+    # Deepest validation layer the Terraform actually cleared:
+    # "validate" (HCL + schema only) or "plan" (a real terraform plan ran).
+    validation_layer: str = ""
 
 class AuditReport(BaseModel):
     """Output of Security & Compliance Agent"""
@@ -625,6 +1055,8 @@ class PipelineState(BaseModel):
     audit_report: Optional[AuditReport] = None
     test_report: Optional[TestReport] = None
     cloud_selection: Optional[CloudSelection] = None
+    proposed_architecture: Optional[DeploymentArchitecture] = None
+    architecture_approved: bool = False
     #-----------GitOps-----------
     git_branch: str = ""
     pr_url: str = ""

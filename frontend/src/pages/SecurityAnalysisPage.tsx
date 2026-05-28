@@ -17,7 +17,7 @@ import {
   type FindingAction,
 } from '@/components/shared/SecurityFindings';
 import { apiClient } from '@/api/client';
-import type { SecurityScanSummary } from '@/api/client';
+import type { SecurityScanSummary, FixToCommit } from '@/api/client';
 
 type ScanState = 'idle' | 'pending' | 'running' | 'completed' | 'failed';
 
@@ -73,6 +73,18 @@ const SecurityAnalysisPage: React.FC = () => {
   const scanning = state === 'pending' || state === 'running';
   const fixable = useMemo(() => findings.filter((f) => f.fixable), [findings]);
   const unfixable = useMemo(() => findings.filter((f) => !f.fixable), [findings]);
+
+  // Approved findings that carry a real proposed code change → ready to commit.
+  const approvedFixes = useMemo<FixToCommit[]>(
+    () => fixable
+      .filter((f) => actions[f.__key] === 'approved' && f.proposed_fix)
+      .map((f) => ({
+        file: f.file,
+        before: f.proposed_fix!.before,
+        after: f.proposed_fix!.after,
+      })),
+    [fixable, actions],
+  );
 
   return (
     <div className="max-w-5xl mx-auto space-y-6">
@@ -180,10 +192,10 @@ const SecurityAnalysisPage: React.FC = () => {
             onDecline={(key) => setActions((prev) => ({ ...prev, [key]: 'declined' }))}
           />
 
-          {/* UI only for now — wiring to a commit endpoint comes later.
-              count = approved findings that carry a real proposed code fix. */}
+          {/* Commits the approved proposed fixes to a branch + opens a PR. */}
           <CommitToGitHubCard
-            count={fixable.filter((f) => actions[f.__key] === 'approved').length}
+            fixes={approvedFixes}
+            onCommit={(fx) => apiClient.commitSecurityFixes(repoUrl, fx)}
           />
         </>
       )}

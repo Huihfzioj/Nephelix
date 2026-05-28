@@ -47,6 +47,30 @@ class ScanStatusResponse(BaseModel):
     error: str | None
 
 
+class FixToCommit(BaseModel):
+    """One approved LLM-proposed fix — the `before` snippet is replaced with
+    `after` in `file`. These come from a finding's `proposed_fix`."""
+    file: str
+    before: str
+    after: str
+
+
+class CommitFixesRequest(BaseModel):
+    repo_url: str
+    fixes: list[FixToCommit]
+    branch: str = "nephelix/security-fixes"
+    open_pr: bool = True
+
+
+class CommitFixesResponse(BaseModel):
+    branch: str
+    commit_sha: str | None
+    commit_url: str | None
+    pr_url: str | None
+    applied: list[str]                  # files that were changed + committed
+    skipped: list[dict]                 # [{file, reason}, ...]
+
+
 # ── Background scan runner ────────────────────────────────────────────────────
 
 async def _run_scan(scan_id: str, repo_url: str, policy_profile: str) -> None:
@@ -159,3 +183,37 @@ async def get_scan_status(scan_id: str):
         findings=scan.get("findings", []),
         error=scan.get("error"),
     )
+
+
+@router.post("/commit", response_model=CommitFixesResponse)
+async def commit_fixes(request: CommitFixesRequest):
+    """Apply the approved LLM-proposed fixes and commit them to GitHub.
+
+    Each fix replaces its `before` snippet with `after` in the named file.
+    All changes land in a single commit on `branch`, and (by default) a pull
+    request is opened. Fixes whose `before` snippet no longer matches the
+    current file are reported in `skipped` rather than silently dropped.
+    """
+    repo_url = (request.repo_url or "").strip()
+    if not repo_url:
+        raise HTTPException(status_code=422, detail="repo_url is required")
+    if not request.fixes:
+        raise HTTPException(status_code=422, detail="no fixes provided")
+
+    # Imported lazily — keeps API startup light (see _run_scan above).
+    from backend.vcs_adapter.github import GitHubAdapter
+    from backend.shared.config import settings
+
+    vcs = GitHubAdapter(settings.GITHUB_TOKEN)
+    try:
+        result = await vcs.commit_fixes(
+            repo_url=repo_url,
+            fixes=[f.model_dump() for f in request.fixes],
+            branch=request.branch or "nephelix/security-fixes",
+            open_pr=request.open_pr,
+        )
+    except Exception as exc:
+        logger.error("[security-scan] commit failed: %s", exc, exc_info=True)
+        raise HTTPException(status_code=502, detail=f"Commit to GitHub failed: {exc}")
+
+    return CommitFixesResponse(**result)

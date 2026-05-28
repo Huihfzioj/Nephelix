@@ -415,6 +415,38 @@ def _dockerfile_semantic_checks(text: str) -> list[str]:
                 "PATH in a RUN line, so this fails with 'command not "
                 "found'. Use `npm run build` (or the matching script).")
             break
+
+    # 6. no runnable CMD / ENTRYPOINT → the container has nothing to run
+    #    and exits immediately.  Catches an empty `CMD []` or a missing CMD.
+    has_entrypoint = any(ln.upper().startswith("ENTRYPOINT") for ln in lines)
+    runnable_cmd = any(
+        ln.upper().startswith("CMD")
+        and ln[3:].strip()                                  # something after CMD
+        and not re.fullmatch(r"\[\s*\]", ln[3:].strip())    # …and not "[]"
+        for ln in lines
+    )
+    if not has_entrypoint and not runnable_cmd:
+        issues.append(
+            "No runnable CMD/ENTRYPOINT (it is missing or an empty "
+            '`CMD []`) — the container has nothing to run and exits '
+            'immediately. Add the start command, e.g. '
+            'CMD ["node", "server.js"].')
+
+    # 7. a RUN line whose command is itself a Dockerfile instruction
+    #    (e.g. `RUN USER node`) — `USER`/`COPY`/… are not shell commands,
+    #    so the build fails with "<instr>: command not found".
+    _DF_INSTR = {"USER", "COPY", "WORKDIR", "EXPOSE", "ENV", "FROM", "CMD",
+                 "ENTRYPOINT", "ADD", "ARG", "LABEL", "VOLUME", "HEALTHCHECK",
+                 "MAINTAINER", "STOPSIGNAL", "SHELL"}
+    for ln in lines:
+        m = re.match(r"RUN\s+([A-Z]+)\b", ln)
+        if m and m.group(1) in _DF_INSTR:
+            issues.append(
+                f"`{ln[:50]}…` — `{m.group(1)}` is a Dockerfile instruction, "
+                "not a shell command; `RUN` runs a shell, so the build fails "
+                f"with '{m.group(1).lower()}: command not found'. Drop the "
+                f"`RUN` — put `{m.group(1)}` on its own line as an instruction.")
+            break
     return issues
 
 
@@ -817,13 +849,24 @@ class ArtifactGeneratorAgent(BaseAgent):
         det = _synth_dockerfile_for(svc, report)
         if not self._llm_enabled:
             return det
-        # A pure client SPA has exactly one correct shape (Node build →
-        # nginx-unprivileged:8080).  The deterministic synth nails it;
-        # the LLM repeatedly breaks it (standard nginx + USER, curl
-        # HEALTHCHECK, port mismatch).  So SPAs skip the LLM entirely.
-        if _service_kind(svc) == "spa":
+        # A pure client SPA and a plain Node/TS backend each have exactly
+        # ONE correct Dockerfile shape (SPA: Node build → nginx-unprivileged
+        # :8080; Node backend: npm ci --omit=dev → USER node → node start).
+        # The deterministic synth nails both, while the LLM keeps inventing
+        # new ways to break them (standard nginx + USER, curl HEALTHCHECK,
+        # `react-scripts build`, `CMD []`, `RUN USER node`…). Skip the LLM
+        # for those; keep it for the genuinely varied cases (other
+        # languages, unusual builds).
+        kind = _service_kind(svc)
+        lang = (getattr(svc, "language", "") or report.primary_language or "").lower()
+        if kind == "spa":
             logger.info("[artifact_generator] %s is a pure SPA — using the "
                         "deterministic Dockerfile (LLM skipped)",
+                        getattr(svc, "name", "?"))
+            return det
+        if kind == "server" and lang in ("javascript", "typescript"):
+            logger.info("[artifact_generator] %s is a Node/TS backend — using "
+                        "the deterministic Dockerfile (LLM skipped)",
                         getattr(svc, "name", "?"))
             return det
         text = ""

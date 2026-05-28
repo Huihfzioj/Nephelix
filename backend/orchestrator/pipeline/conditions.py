@@ -54,3 +54,16 @@ def should_continue_after_iac_security(state: PipelineState) -> str:
 
 def route_after_approval(state: PipelineState) -> str:
     return "approved" if state.pr_approved else "rejected"
+
+
+def route_after_architecture_proposer(state: PipelineState) -> str:
+    """If the user must approve the proposed architecture, pause; else proceed."""
+    if state.proposed_architecture is None:
+        return "continue"  # fallback already ran; don't block on missing artifact
+    if state.architecture_approved:
+        return "continue"
+    return "await_approval"
+
+
+def route_after_architecture_approval(state: PipelineState) -> str:
+    return "approved" if state.architecture_approved else "rejected"
