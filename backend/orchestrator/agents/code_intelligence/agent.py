@@ -50,6 +50,77 @@ ANALYSIS_PREFETCH_TOOLS = {
 
 DETERMINISTIC_PREFETCH_TOOLS = STRUCTURAL_PREFETCH_TOOLS | ANALYSIS_PREFETCH_TOOLS
 
+
+async def _find_existing_files(
+    vcs: Any,
+    repo_url: str,
+    filenames: list[str],
+) -> set[str]:
+    """Return the repo-relative paths of every file under the repo whose
+    basename matches one of `filenames`.
+
+    Uses one `find` invocation inside the sandbox when a clone succeeded
+    (single fast container exec, no per-candidate API hits).  Falls back
+    to the GitHub Contents API for repos too large to clone — that path
+    is slower but never wedges the pipeline.  Empty input returns an
+    empty set without any I/O.
+    """
+    if not filenames:
+        return set()
+
+    # ── Sandbox path: one `find` covers all candidates ──────────────
+    if getattr(vcs, "clone_succeeded", False):
+        try:
+            name_clauses: list[str] = []
+            for fn in filenames:
+                if name_clauses:
+                    name_clauses.append("-o")
+                name_clauses.extend(["-name", fn])
+            cmd = ["find", "/repo", "-type", "f", "("] + name_clauses + [")"]
+            loop = asyncio.get_event_loop()
+            res = await loop.run_in_executor(
+                None, lambda: vcs.exec(cmd, timeout=30),
+            )
+            if getattr(res, "exit_code", 1) == 0:
+                paths: set[str] = set()
+                for line in (res.stdout or "").splitlines():
+                    s = line.strip()
+                    if not s:
+                        continue
+                    # find prints `/repo/<relpath>`; strip the prefix.
+                    if s.startswith("/repo/"):
+                        s = s[len("/repo/"):]
+                    elif s.startswith("/repo"):
+                        s = s[len("/repo"):]
+                    if s:
+                        paths.add(s.lstrip("/"))
+                return paths
+            logger.warning(
+                "[code_intelligence] sandbox find exited %s: %s",
+                getattr(res, "exit_code", "?"),
+                (getattr(res, "stderr", "") or "")[:200],
+            )
+        except Exception as exc:
+            logger.warning(
+                "[code_intelligence] sandbox find failed: %r — falling back to Contents API",
+                exc,
+            )
+
+    # ── API fallback: walk the tree once per filename ───────────────
+    found: set[str] = set()
+    for fn in filenames:
+        try:
+            entries = await vcs.find_files(repo_url, fn)
+            for e in entries:
+                p = getattr(e, "path", "").lstrip("/")
+                if p:
+                    found.add(p)
+        except Exception as exc:
+            logger.debug(
+                "[code_intelligence] find_files(%s) failed: %r", fn, exc,
+            )
+    return found
+
 class CodeIntelligenceAgent(BaseAgent):
     name = "code_intelligence"
     description = "Analyzes the repository and infers architecture type, stack, and entry points."
@@ -693,8 +764,17 @@ class CodeIntelligenceAgent(BaseAgent):
                                     deps[_pkg] = ""
                     elif mf_file == "package.json":
                         _pkg_data = json.loads(manifest)
-                        for _k, _v in _pkg_data.get("dependencies", {}).items():
-                            deps[str(_k)] = str(_v)
+                        # Build tools commonly live in devDependencies
+                        # (`vite`, `@vitejs/plugin-react`, `@sveltejs/kit`,
+                        # `react-scripts`, `gatsby-cli`, …) — the frontend
+                        # shape resolver keys off these to decide STATIC_SITE
+                        # vs SSR_APP, so we union both sections into deps.
+                        # Runtime-only consumers can still distinguish by
+                        # consulting the original package.json if needed.
+                        for _section in ("dependencies", "devDependencies",
+                                         "peerDependencies"):
+                            for _k, _v in (_pkg_data.get(_section) or {}).items():
+                                deps[str(_k)] = str(_v)
                     elif mf_file == "go.mod":
                         _in_require = False
                         for _ln in manifest.splitlines():
@@ -1199,6 +1279,277 @@ class CodeIntelligenceAgent(BaseAgent):
                     logger.warning("[code_intelligence] storage extract failed: %r", exc)
                     storage_facts = {"rules_ok": False, "services": {}}
 
+                # ── Phase 2A–2J: ALL detection passes run in parallel ──────
+                # Every resolver in Phase 2 is independent: 9 megapattern
+                # greps in the sandbox + 2 per-service file-prefetch batches.
+                # Running them via `asyncio.gather` collapses ~10x sequential
+                # 30-s-bounded calls into one wave.  Each task carries its
+                # own try/except so a single resolver's failure leaves the
+                # other results intact; missing data degrades a section,
+                # never the whole pipeline.
+                from backend.orchestrator.agents.code_intelligence.cloud_sdk_resolver import (
+                    build_grep_megapattern as _cloud_sdk_mp,
+                )
+                from backend.orchestrator.agents.code_intelligence.workload_kind_resolver import (
+                    build_grep_megapattern as _wk_mp,
+                    CONFIG_FILES_BY_SERVICE as _WK_CONFIG_FILES,
+                )
+                from backend.orchestrator.agents.code_intelligence.runtime_signals_resolver import (
+                    build_grep_megapattern as _rs_mp,
+                )
+                from backend.orchestrator.agents.code_intelligence.observability_resolver import (
+                    build_grep_megapattern as _obs_mp,
+                )
+                from backend.orchestrator.agents.code_intelligence.integrations_resolver import (
+                    build_grep_megapattern as _int_mp,
+                )
+                from backend.orchestrator.agents.code_intelligence.workflow_resolver import (
+                    build_grep_megapattern as _wf_mp,
+                )
+                from backend.orchestrator.agents.code_intelligence.data_platform_resolver import (
+                    build_grep_megapattern as _dp_mp,
+                )
+                from backend.orchestrator.agents.code_intelligence.domain_resolver import (
+                    build_grep_megapattern as _dom_mp,
+                )
+                from backend.orchestrator.agents.code_intelligence.compliance_resolver import (
+                    build_grep_megapattern as _comp_mp,
+                )
+                from backend.orchestrator.agents.code_intelligence.frontend_shape_resolver import (
+                    CONFIG_FILES_BY_FRAMEWORK,
+                )
+
+                async def _one_grep(label: str, mp_fn) -> tuple[str, list[str]]:
+                    """Wrap one megapattern grep so a failure becomes an
+                    empty result + a warning log, not a gather-killing
+                    exception."""
+                    try:
+                        pattern = mp_fn()
+                        lines = await loop.run_in_executor(
+                            None, vcs.grep_repo, pattern,
+                        )
+                        logger.info(
+                            "[code_intelligence] %s_grep: %d candidate lines",
+                            label, len(lines),
+                        )
+                        return label, lines
+                    except Exception as exc:
+                        logger.warning(
+                            "[code_intelligence] %s grep failed: %r",
+                            label, exc,
+                        )
+                        return label, []
+
+                # Per-service config-file fetches for frontend / workload
+                # disambiguation.  Each batch is itself parallel (one
+                # `read_file` per service+filename pair); the wrapping
+                # coroutine just collates the results into a dict.
+
+                _fe_dep_to_label = {
+                    "next":          "next",
+                    "nuxt":          "nuxt",
+                    "@nuxt/kit":     "nuxt",
+                    "astro":         "astro",
+                    "@sveltejs/kit": "svelte",
+                }
+
+                async def _gather_frontend_configs() -> dict[str, tuple[str, str]]:
+                    """One sandbox `find` over the union of every framework's
+                    config filenames, then a targeted `read_file` only for
+                    the file that actually exists under each service's path.
+
+                    Old behaviour issued ~N×4 Contents API calls (most
+                    returning 404) per repo; this issues 1 `find` + at most
+                    N reads.
+                    """
+                    out: dict[str, tuple[str, str]] = {}
+                    try:
+                        _fe_candidates: list[tuple[str, str, str]] = []
+                        for _name, _data in (parsed_service_data or {}).items():
+                            if not isinstance(_data, dict):
+                                continue
+                            if (_data.get("language") or "").lower() not in {"javascript", "typescript"}:
+                                continue
+                            _lowered_deps = {k.lower() for k in (_data.get("dependencies") or {})}
+                            _label = next(
+                                (lbl for dep, lbl in _fe_dep_to_label.items()
+                                 if dep in _lowered_deps),
+                                "",
+                            )
+                            if _label:
+                                _fe_candidates.append(
+                                    (_name, _data.get("path") or _name, _label)
+                                )
+
+                        if not _fe_candidates:
+                            logger.info(
+                                "[code_intelligence] frontend_configs: 0 service(s) checked",
+                            )
+                            return out
+
+                        # Union the per-framework filename sets so one find
+                        # covers all framework-disambiguation candidates.
+                        _all_fe_filenames: set[str] = set()
+                        for _, _, _fw in _fe_candidates:
+                            _all_fe_filenames.update(
+                                CONFIG_FILES_BY_FRAMEWORK.get(_fw, ())
+                            )
+                        existing = await _find_existing_files(
+                            vcs, repo_url, sorted(_all_fe_filenames),
+                        )
+
+                        async def _read_first(name: str, svc_path: str, framework: str):
+                            svc_prefix = (svc_path.rstrip("/") + "/") if svc_path and svc_path != "." else ""
+                            for fname in CONFIG_FILES_BY_FRAMEWORK[framework]:
+                                candidate = svc_prefix + fname
+                                if candidate in existing:
+                                    try:
+                                        txt = await asyncio.wait_for(
+                                            vcs.read_file(repo_url, candidate), timeout=10,
+                                        )
+                                        if txt:
+                                            return name, framework, txt
+                                    except Exception:
+                                        continue
+                            # Root-level fallback when svc_prefix is empty
+                            # (monolith) or the file lives at the repo root.
+                            if svc_prefix:
+                                for fname in CONFIG_FILES_BY_FRAMEWORK[framework]:
+                                    if fname in existing:
+                                        try:
+                                            txt = await asyncio.wait_for(
+                                                vcs.read_file(repo_url, fname), timeout=10,
+                                            )
+                                            if txt:
+                                                return name, framework, txt
+                                        except Exception:
+                                            continue
+                            return name, framework, ""
+
+                        _fe_results = await asyncio.gather(
+                            *[_read_first(*c) for c in _fe_candidates],
+                            return_exceptions=True,
+                        )
+                        for _r in _fe_results:
+                            if isinstance(_r, tuple):
+                                _n, _fw, _txt = _r
+                                out[_n] = (_fw, _txt)
+                        logger.info(
+                            "[code_intelligence] frontend_configs: "
+                            "%d service(s) checked, %d config file(s) read",
+                            len(_fe_candidates),
+                            sum(1 for v in out.values() if v[1]),
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "[code_intelligence] frontend config prefetch failed: %r", exc,
+                        )
+                    return out
+
+                async def _gather_workload_configs() -> dict[str, dict[str, str]]:
+                    """Same pattern as frontend_configs but for workload-kind
+                    files (`serverless.yml`, `template.yaml`, `host.json`,
+                    `function.json`, …).  One sandbox `find` + at most
+                    N×K targeted reads where K is the count of files that
+                    actually exist per service."""
+                    out: dict[str, dict[str, str]] = {}
+                    try:
+                        _wk_candidates = [
+                            (_n, (_d.get("path") if isinstance(_d, dict) else "") or _n)
+                            for _n, _d in (parsed_service_data or {}).items()
+                        ]
+                        if not _wk_candidates:
+                            logger.info(
+                                "[code_intelligence] workload_configs: 0 service(s) have FaaS config",
+                            )
+                            return out
+
+                        existing = await _find_existing_files(
+                            vcs, repo_url, list(_WK_CONFIG_FILES),
+                        )
+
+                        async def _read_for_svc(name: str, svc_path: str):
+                            found: dict[str, str] = {}
+                            svc_prefix = (svc_path.rstrip("/") + "/") if svc_path and svc_path != "." else ""
+                            for fname in _WK_CONFIG_FILES:
+                                # Look for the file directly under the service
+                                # first; fall back to repo root for monorepos
+                                # that keep one shared serverless.yml at top.
+                                paths = [svc_prefix + fname] if svc_prefix else []
+                                paths.append(fname)
+                                for full in paths:
+                                    if full in existing:
+                                        try:
+                                            txt = await asyncio.wait_for(
+                                                vcs.read_file(repo_url, full), timeout=10,
+                                            )
+                                            if txt:
+                                                found[fname] = txt
+                                                break
+                                        except Exception:
+                                            continue
+                            return name, found
+
+                        _wk_results = await asyncio.gather(
+                            *[_read_for_svc(n, p) for n, p in _wk_candidates],
+                            return_exceptions=True,
+                        )
+                        for _r in _wk_results:
+                            if isinstance(_r, tuple):
+                                _n, _files = _r
+                                if _files:
+                                    out[_n] = _files
+                        logger.info(
+                            "[code_intelligence] workload_configs: "
+                            "%d service(s) have FaaS config (%d existing config file(s) overall)",
+                            len(out), len(existing),
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "[code_intelligence] workload_kind prefetch failed: %r", exc,
+                        )
+                    return out
+
+                _phase2_t0 = asyncio.get_event_loop().time()
+                _grep_results, frontend_configs, workload_configs = (
+                    None, {}, {},
+                )
+                try:
+                    _grep_results, frontend_configs, workload_configs = await asyncio.gather(
+                        asyncio.gather(
+                            _one_grep("cloud_sdk",       _cloud_sdk_mp),
+                            _one_grep("workload_kind",   _wk_mp),
+                            _one_grep("runtime_signals", _rs_mp),
+                            _one_grep("observability",   _obs_mp),
+                            _one_grep("integrations",    _int_mp),
+                            _one_grep("workflow",        _wf_mp),
+                            _one_grep("data_platform",   _dp_mp),
+                            _one_grep("domain",          _dom_mp),
+                            _one_grep("compliance",      _comp_mp),
+                        ),
+                        _gather_frontend_configs(),
+                        _gather_workload_configs(),
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "[code_intelligence] phase-2 parallel gather failed: %r", exc,
+                    )
+                logger.info(
+                    "[code_intelligence] phase-2 parallel detection: %.2fs",
+                    asyncio.get_event_loop().time() - _phase2_t0,
+                )
+
+                _gmap = dict(_grep_results) if _grep_results else {}
+                cloud_sdk_grep_lines       = _gmap.get("cloud_sdk",       [])
+                workload_grep_lines        = _gmap.get("workload_kind",   [])
+                runtime_signals_grep_lines = _gmap.get("runtime_signals", [])
+                observability_grep_lines   = _gmap.get("observability",   [])
+                integrations_grep_lines    = _gmap.get("integrations",    [])
+                workflow_grep_lines        = _gmap.get("workflow",        [])
+                data_platform_grep_lines   = _gmap.get("data_platform",   [])
+                domain_grep_lines          = _gmap.get("domain",          [])
+                compliance_grep_lines      = _gmap.get("compliance",      [])
+
             kompose_manifests: dict[str, str] = {}
             kompose_unresolved: list[str] = []
             kubernetes_manifests: dict[str, str] = {}
@@ -1237,6 +1588,17 @@ class CodeIntelligenceAgent(BaseAgent):
             edge_facts=edge_facts,
             route_facts=route_facts,
             storage_facts=storage_facts,
+            cloud_sdk_grep_lines=cloud_sdk_grep_lines,
+            frontend_configs=frontend_configs,
+            workload_grep_lines=workload_grep_lines,
+            workload_configs=workload_configs,
+            runtime_signals_grep_lines=runtime_signals_grep_lines,
+            observability_grep_lines=observability_grep_lines,
+            integrations_grep_lines=integrations_grep_lines,
+            workflow_grep_lines=workflow_grep_lines,
+            data_platform_grep_lines=data_platform_grep_lines,
+            domain_grep_lines=domain_grep_lines,
+            compliance_grep_lines=compliance_grep_lines,
         )
         updates: dict[str, Any] = {"manifest_source": manifest_source}
         if kompose_manifests:
@@ -1272,33 +1634,77 @@ class CodeIntelligenceAgent(BaseAgent):
         messaging: list,
         ext_svcs: list,
     ) -> ArchitectureType:
-        """Evidence-based architecture classification (no LLM).
+        """Evidence-based architecture classification.
 
-        Decides ONLY from facts already extracted; emits SERVERLESS /
-        STATIC only with positive evidence (never a guess).  "Event-
-        driven" is intentionally NOT a value here — it's conveyed by a
-        populated `messaging_topology`, a fact, not a label.
+        Reads `ServiceKind` (populated by Phase-2 resolvers) AND structural
+        signals (port presence, build_output_dir, framework names).  The
+        enum's vocabulary is intentionally small (MONOLITH /
+        MICROSERVICES / SERVERLESS / STATIC / UNKNOWN) — finer topology
+        lives in `messaging_topology` and `services_edges`.
+
+        Buckets used here:
+          * static     — STATIC_SITE, SSR_APP  (deploy as assets, no container)
+          * serverless — FUNCTION, CRON_JOB, BATCH_JOB
+          * server     — SERVICE, WORKER, WEBSOCKET, GRPC, ML_INFERENCE
+          * excluded   — MOBILE_CLIENT, DESKTOP_CLIENT  (no infra at all)
+
+        A two-service repo with one SPA frontend + one Express backend is
+        treated as MONOLITH, NOT microservices — the backend is monolithic,
+        the SPA is a *deployment-shape* concern that the per-service
+        platform handles.  Microservices requires either ≥3 deployable
+        backends OR ≥2 backends with at least one inter-backend edge.
         """
-        n = len(services or [])
-        if n == 0:
+        # Lazy-import to keep module-load cheap and tolerate older snapshots.
+        try:
+            from backend.shared.schemas.pipeline_state import ServiceKind
+            _SK = ServiceKind
+            _STATIC_KINDS     = {_SK.STATIC_SITE, _SK.SSR_APP}
+            _SERVERLESS_KINDS = {_SK.FUNCTION, _SK.CRON_JOB, _SK.BATCH_JOB}
+            _SERVER_KINDS     = {_SK.SERVICE, _SK.WORKER, _SK.WEBSOCKET,
+                                 _SK.GRPC, _SK.ML_INFERENCE}
+            _EXCLUDED_KINDS   = {_SK.MOBILE_CLIENT, _SK.DESKTOP_CLIENT}
+        except Exception:
+            _STATIC_KINDS = _SERVERLESS_KINDS = _SERVER_KINDS = _EXCLUDED_KINDS = set()
+
+        if not services:
             return ArchitectureType.UNKNOWN
 
-        if n == 1:
-            s = services[0]
-            fw = (getattr(s, "framework", "") or "").lower()
-            ports = getattr(s, "exposed_ports", None) or []
-            bod = (getattr(s, "build_output_dir", "") or "").strip()
+        # Drop excluded services from the topology entirely — a mobile app
+        # in the repo shouldn't influence the backend architecture label.
+        deployable = [s for s in services
+                      if getattr(s, "kind", None) not in _EXCLUDED_KINDS]
+        if not deployable:
+            return ArchitectureType.UNKNOWN
 
-            # Serverless: only with a concrete framework/marker signal.
+        static_count     = sum(1 for s in deployable
+                               if getattr(s, "kind", None) in _STATIC_KINDS)
+        serverless_count = sum(1 for s in deployable
+                               if getattr(s, "kind", None) in _SERVERLESS_KINDS)
+        server_count     = sum(1 for s in deployable
+                               if getattr(s, "kind", None) in _SERVER_KINDS)
+        backend_count    = serverless_count + server_count
+
+        # ── Pure-shape buckets first ──────────────────────────────────
+        # Only static frontends present → STATIC.
+        if static_count > 0 and backend_count == 0:
+            return ArchitectureType.STATIC
+
+        # Only FaaS-shaped services present → SERVERLESS.
+        if serverless_count > 0 and server_count == 0 and static_count == 0:
+            return ArchitectureType.SERVERLESS
+
+        # ── Single-unit fallback (legacy heuristics for unset kinds) ──
+        if len(deployable) == 1:
+            s = deployable[0]
+            fw    = (getattr(s, "framework", "") or "").lower()
+            ports = getattr(s, "exposed_ports", None) or []
+            bod   = (getattr(s, "build_output_dir", "") or "").strip()
             if any(k in fw for k in (
                 "serverless", "lambda", "aws-sam", " sam", "chalice",
                 "azure-functions", "cloud-functions", "cloud functions",
                 "faas", "vercel", "netlify-functions",
             )):
                 return ArchitectureType.SERVERLESS
-
-            # Static: a built frontend/SSG with an output dir and no
-            # server port (it ships assets, nothing to run).
             web_static_fw = any(k in fw for k in (
                 "react", "vue", "angular", "svelte", "next", "nuxt",
                 "gatsby", "astro", "vite", "jekyll", "hugo", "eleventy",
@@ -1306,16 +1712,28 @@ class CodeIntelligenceAgent(BaseAgent):
             ))
             if bod and web_static_fw and not ports:
                 return ArchitectureType.STATIC
-
-            # A single deployable unit IS a monolith (the old code
-            # wrongly returned UNKNOWN here).
             return ArchitectureType.MONOLITH
 
-        # ≥2 independently deployable services.  The enum's vocabulary
-        # has no "2-tier"/"distributed-monolith"; microservices is the
-        # least-wrong, and the messaging_topology/edges carry the finer
-        # event-driven-vs-request topology as facts.
-        return ArchitectureType.MICROSERVICES
+        # ── Multi-unit ────────────────────────────────────────────────
+        # SPA + 1 backend (the classic two-tier shape) is NOT microservices.
+        # The backend is monolithic; the SPA is a deployment-shape concern
+        # that `service_platforms[front-end] = s3_cloudfront` already covers.
+        if static_count >= 1 and backend_count <= 1:
+            return ArchitectureType.MONOLITH
+
+        # Microservices: ≥3 backends OR ≥2 backends connected by an edge
+        # (we don't filter edges by participant kind here — any A→B
+        # between non-excluded services counts as inter-backend topology
+        # for the label).
+        if backend_count >= 3:
+            return ArchitectureType.MICROSERVICES
+        if backend_count >= 2 and (edges or messaging):
+            return ArchitectureType.MICROSERVICES
+
+        # ≥2 deployable but no inter-service signal → still monolithic in
+        # spirit (e.g. two CLI tools + no edges, or 1 SPA + 0 backend +
+        # 1 cron-only service which already returned SERVERLESS above).
+        return ArchitectureType.MONOLITH
 
     def _extract_tool_json_artifacts(
         self,
@@ -1989,11 +2407,22 @@ class CodeIntelligenceAgent(BaseAgent):
         edge_facts: "dict[str, Any] | None" = None,
         route_facts: "dict[str, Any] | None" = None,
         storage_facts: "dict[str, Any] | None" = None,
+        cloud_sdk_grep_lines: "list[str] | None" = None,
+        frontend_configs: "dict[str, tuple[str, str]] | None" = None,
+        workload_grep_lines: "list[str] | None" = None,
+        workload_configs: "dict[str, dict[str, str]] | None" = None,
+        runtime_signals_grep_lines: "list[str] | None" = None,
+        observability_grep_lines: "list[str] | None" = None,
+        integrations_grep_lines: "list[str] | None" = None,
+        workflow_grep_lines: "list[str] | None" = None,
+        data_platform_grep_lines: "list[str] | None" = None,
+        domain_grep_lines: "list[str] | None" = None,
+        compliance_grep_lines: "list[str] | None" = None,
     ) -> ArchitectureReport:
         """Build ArchitectureReport deterministically from pre-computed inputs."""
         from backend.shared.schemas.pipeline_state import (
             ServiceInfo, ServiceEdge, ExternalService, ExternalServiceType,
-            ServiceWorkloadProfile, WorkloadType,
+            ServiceWorkloadProfile, WorkloadType, ServiceKind,
             StorageSpec, ConfigSpec, IngressRoute, NodeAffinitySpec, SecuritySpec,
             RouteInfo,
         )
@@ -4079,8 +4508,324 @@ class CodeIntelligenceAgent(BaseAgent):
             len(_cls["secret"]), len(_cls["config"]), len(_cls["review"]),
         )
 
-        # Evidence-based classification — now that services, edges,
-        # messaging, and external services are all resolved.
+        # NOTE: architecture-type classification is deferred until AFTER
+        # every Phase-2 resolver has had a chance to mutate `service.kind`.
+        # The earlier call here was reading every service as ServiceKind.SERVICE
+        # because Phase 2B/2C run below this point — which caused a SPA +
+        # 1-backend repo to always classify as MICROSERVICES.  The real
+        # `_classify_architecture(...)` call now sits right above the
+        # `assembled report` log line, downstream of every kind-setter.
+        arch_type: ArchitectureType = ArchitectureType.UNKNOWN
+
+        # ── Phase 2B: frontend shape (STATIC_SITE vs SSR_APP) ────────────────
+        # Run BEFORE the cloud-SDK block so downstream logs reflect the
+        # final ServiceKind.  Mutates new_services in place: sets `kind`
+        # to STATIC_SITE / SSR_APP and updates `build_output_dir` to the
+        # canonical per-framework artifact directory.  Services that
+        # aren't recognised frontends are left at ServiceKind.SERVICE.
+        try:
+            from backend.orchestrator.agents.code_intelligence.frontend_shape_resolver import (
+                resolve as _resolve_frontend,
+            )
+            _fe_cfgs = frontend_configs or {}
+            for _svc in new_services:
+                _fw, _cfg_txt = _fe_cfgs.get(_svc.name, ("", ""))
+                _kwargs: dict[str, str] = {}
+                if _fw == "next":   _kwargs["next_config_text"]   = _cfg_txt
+                if _fw == "nuxt":   _kwargs["nuxt_config_text"]   = _cfg_txt
+                if _fw == "astro":  _kwargs["astro_config_text"]  = _cfg_txt
+                if _fw == "svelte": _kwargs["svelte_config_text"] = _cfg_txt
+                _shape = _resolve_frontend(_svc, **_kwargs)
+                if _shape.kind is None:
+                    continue
+                _svc.kind = _shape.kind
+                if _shape.build_output_dir:
+                    _svc.build_output_dir = _shape.build_output_dir
+                logger.info(
+                    "[code_intelligence] frontend_shape: %s → kind=%s out=%s (%s)",
+                    _svc.name, _shape.kind.value, _shape.build_output_dir,
+                    "; ".join(_shape.reasons),
+                )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] frontend_shape_resolver failed: %r", _exc,
+            )
+
+        # ── Phase 2C: workload kind (cron / FaaS / worker) ───────────────────
+        # Runs AFTER 2B so STATIC_SITE / SSR_APP services keep their kind;
+        # only services still at the default ServiceKind.SERVICE can be
+        # reclassified to CRON_JOB / FUNCTION / WORKER / BATCH_JOB.
+        try:
+            from backend.orchestrator.agents.code_intelligence.workload_kind_resolver import (
+                scan_grep_lines as _wk_scan_lines,
+                hits_for_service   as _wk_filter,
+                resolve            as _resolve_workload,
+            )
+            _cron_hits_all, _handler_hits_all = _wk_scan_lines(workload_grep_lines or [])
+            _wk_cfgs = workload_configs or {}
+            for _svc in new_services:
+                if _svc.kind != ServiceKind.SERVICE:
+                    continue  # frontend shape already locked this in
+                _crons, _handlers = _wk_filter(_cron_hits_all, _handler_hits_all, _svc)
+                _files = _wk_cfgs.get(_svc.name) or {}
+                _shape = _resolve_workload(
+                    _svc,
+                    cron_hits=_crons,
+                    handler_hits=_handlers,
+                    serverless_yml=_files.get("serverless.yml") or _files.get("serverless.yaml") or "",
+                    sam_template=_files.get("template.yaml") or _files.get("template.yml") or "",
+                    host_json=_files.get("host.json") or "",
+                )
+                if _shape.kind is None:
+                    continue
+                _svc.kind = _shape.kind
+                if _shape.schedule:
+                    _svc.schedule = _shape.schedule
+                if _shape.handler:
+                    _svc.handler = _shape.handler
+                logger.info(
+                    "[code_intelligence] workload_kind: %s → kind=%s schedule=%r handler=%r (%s)",
+                    _svc.name, _shape.kind.value,
+                    _shape.schedule, _shape.handler,
+                    "; ".join(_shape.reasons),
+                )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] workload_kind_resolver failed: %r", _exc,
+            )
+
+        # ── Phase 2D: runtime signals (GPU / WS / SSE / gRPC / spot) ─────────
+        # Runs AFTER 2B + 2C so ServiceKind is final — spot_eligible is
+        # derived from kind.  Mutates each service's runtime_signals.
+        try:
+            from backend.orchestrator.agents.code_intelligence.runtime_signals_resolver import (
+                scan_grep_lines as _rs_scan_lines,
+                hits_for_service   as _rs_filter,
+                resolve            as _resolve_runtime,
+            )
+            _rs_all = _rs_scan_lines(runtime_signals_grep_lines or [])
+            for _svc in new_services:
+                _svc_hits = _rs_filter(_rs_all, _svc)
+                _svc.runtime_signals = _resolve_runtime(_svc, _svc_hits)
+                if (_svc.runtime_signals.needs_gpu
+                        or _svc.runtime_signals.long_lived_connections
+                        or _svc.runtime_signals.spot_eligible
+                        or _svc.runtime_signals.model_files):
+                    logger.info(
+                        "[code_intelligence] runtime_signals: %s "
+                        "gpu=%s long_lived=%s sticky=%s spot=%s models=%s",
+                        _svc.name,
+                        _svc.runtime_signals.needs_gpu,
+                        _svc.runtime_signals.long_lived_connections,
+                        _svc.runtime_signals.sticky_sessions,
+                        _svc.runtime_signals.spot_eligible,
+                        _svc.runtime_signals.model_files,
+                    )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] runtime_signals_resolver failed: %r", _exc,
+            )
+
+        # ── Phase 2J: compliance signals (PII / HIPAA / region) ──────────────
+        # Single-object output; defaults to all-negative when nothing detected.
+        compliance_signals_out = None
+        try:
+            from backend.orchestrator.agents.code_intelligence.compliance_resolver import (
+                scan_grep_lines as _comp_scan_lines,
+                resolve         as _resolve_compliance,
+            )
+            _comp_hits = _comp_scan_lines(compliance_grep_lines or [])
+            if _comp_hits:
+                compliance_signals_out = _resolve_compliance(_comp_hits)
+                if (compliance_signals_out.pii_detected
+                        or compliance_signals_out.hipaa_indicated
+                        or compliance_signals_out.region_pins):
+                    logger.info(
+                        "[code_intelligence] compliance: pii=%s hipaa=%s regions=%s",
+                        compliance_signals_out.pii_fields,
+                        compliance_signals_out.hipaa_indicated,
+                        compliance_signals_out.region_pins,
+                    )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] compliance_resolver failed: %r", _exc,
+            )
+
+        # ── Phase 2I: domain requirements ────────────────────────────────────
+        # Aggregate every CORS / OAuth / webhook / public-URL hostname into
+        # DomainRequirement entries; the proposer uses them to emit ACM /
+        # Key Vault / GCP certs, DNS records, and CORS configuration.
+        domain_requirements_out: list = []
+        try:
+            from backend.orchestrator.agents.code_intelligence.domain_resolver import (
+                scan_grep_lines as _dom_scan_lines,
+                resolve         as _resolve_domains,
+            )
+            _dom_hits = _dom_scan_lines(domain_grep_lines or [])
+            if _dom_hits:
+                domain_requirements_out = _resolve_domains(_dom_hits)
+                logger.info(
+                    "[code_intelligence] domains: %s",
+                    ", ".join(
+                        f"{d.host}({'+'.join(d.sources)}"
+                        f"{',tls' if d.needs_tls else ''})"
+                        for d in domain_requirements_out
+                    ),
+                )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] domain_resolver failed: %r", _exc,
+            )
+
+        # ── Phase 2H: data platform integrations ─────────────────────────────
+        # Aggregate hits into DataPlatformIntegration entries.  Independent
+        # of other Phase-2 outputs.
+        data_integrations_out: list = []
+        try:
+            from backend.orchestrator.agents.code_intelligence.data_platform_resolver import (
+                scan_grep_lines      as _dp_scan_lines,
+                resolve              as _resolve_data,
+                make_file_to_service as _dp_make_f2s,
+            )
+            _dp_hits = _dp_scan_lines(data_platform_grep_lines or [])
+            if _dp_hits:
+                data_integrations_out = _resolve_data(
+                    _dp_hits, _dp_make_f2s(new_services),
+                )
+                logger.info(
+                    "[code_intelligence] data_platforms: %s",
+                    ", ".join(
+                        f"{d.kind}(refs={len(d.references)}"
+                        f"{',provision' if d.requires_provisioning else ''})"
+                        for d in data_integrations_out
+                    ),
+                )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] data_platform_resolver failed: %r", _exc,
+            )
+
+        # ── Phase 2G: workflow / orchestrator artifacts ──────────────────────
+        # Aggregate hits into WorkflowDefinition entries.  No dependence on
+        # any other Phase-2 output; can run anywhere in this section.
+        workflows_out: list = []
+        try:
+            from backend.orchestrator.agents.code_intelligence.workflow_resolver import (
+                scan_grep_lines as _wf_scan_lines,
+                resolve         as _resolve_workflows,
+            )
+            _wf_hits = _wf_scan_lines(workflow_grep_lines or [])
+            if _wf_hits:
+                workflows_out = _resolve_workflows(_wf_hits)
+                logger.info(
+                    "[code_intelligence] workflows: %s",
+                    ", ".join(f"{w.kind}={w.name}" for w in workflows_out),
+                )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] workflow_resolver failed: %r", _exc,
+            )
+
+        # ── Phase 2E: observability backends ─────────────────────────────────
+        # Aggregate detected SDKs into ObservabilityBackend entries; the
+        # `needs_collector` / `needs_sidecar` flags drive proposer-side
+        # decisions (synthetic OTLP collector deployment, DD/NR sidecar
+        # injection).  Failure leaves the report's slot empty — proposer
+        # falls back to "no observability declared."
+        observability_backends_out: list = []
+        try:
+            from backend.orchestrator.agents.code_intelligence.observability_resolver import (
+                scan_grep_lines     as _obs_scan_lines,
+                resolve             as _resolve_obs,
+                make_file_to_service as _obs_make_f2s,
+            )
+            _obs_hits = _obs_scan_lines(observability_grep_lines or [])
+            if _obs_hits:
+                observability_backends_out = _resolve_obs(
+                    _obs_hits, _obs_make_f2s(new_services),
+                )
+                _summary = ", ".join(
+                    f"{b.kind}(refs={len(b.references)}"
+                    f"{',collector' if b.needs_collector else ''}"
+                    f"{',sidecar'   if b.needs_sidecar   else ''})"
+                    for b in observability_backends_out
+                )
+                logger.info(
+                    "[code_intelligence] observability: %s", _summary,
+                )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] observability_resolver failed: %r", _exc,
+            )
+
+        # ── Phase 2A: cloud SDK call sites → required_cloud_resources ────────
+        # Aggregate ScanHits from the sandbox grep into CloudResourceRef
+        # entries and union each service's IAM actions.  Pure-function call;
+        # any failure leaves the new schema slots at their defaults so the
+        # rest of the report still renders.
+        required_cloud_resources_out = []
+        try:
+            from backend.orchestrator.agents.code_intelligence.cloud_sdk_resolver import (
+                scan_grep_lines, resolve, make_file_to_service,
+            )
+            grep_lines = cloud_sdk_grep_lines or []
+            if grep_lines:
+                _hits = scan_grep_lines(grep_lines)
+                _resolved = resolve(_hits, make_file_to_service(new_services))
+                required_cloud_resources_out = _resolved.resources
+                for _svc in new_services:
+                    _iam = _resolved.iam_by_service.get(_svc.name) or []
+                    if _iam:
+                        _svc.iam_actions = sorted(set(_svc.iam_actions) | set(_iam))
+                logger.info(
+                    "[code_intelligence] cloud_sdk_resolver: %d resource(s), iam by svc=%s",
+                    len(required_cloud_resources_out),
+                    {s: len(a) for s, a in _resolved.iam_by_service.items()},
+                )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] cloud_sdk_resolver failed: %r", _exc,
+            )
+
+        # ── Phase 2F: auth providers + feature flags + secrets backend ──────
+        # Runs AFTER 2A so required_cloud_resources_out is available for
+        # derive_secrets_backend (which counts Secrets Manager / SSM /
+        # Key Vault / Secret Manager / Vault references).
+        auth_providers_out: list = []
+        feature_flag_backends_out: list = []
+        secrets_backend_out = None  # leave default if anything fails
+        try:
+            from backend.orchestrator.agents.code_intelligence.integrations_resolver import (
+                scan_grep_lines      as _int_scan_lines,
+                resolve_auth         as _resolve_auth,
+                resolve_feature_flags as _resolve_flags,
+                derive_secrets_backend as _derive_secrets,
+                make_file_to_service as _int_make_f2s,
+            )
+            _int_hits = _int_scan_lines(integrations_grep_lines or [])
+            _int_f2s = _int_make_f2s(new_services)
+            if _int_hits:
+                auth_providers_out         = _resolve_auth(_int_hits, _int_f2s)
+                feature_flag_backends_out  = _resolve_flags(_int_hits, _int_f2s)
+            secrets_backend_out = _derive_secrets(
+                required_cloud_resources_out, _int_hits,
+            )
+            if auth_providers_out or feature_flag_backends_out or secrets_backend_out:
+                logger.info(
+                    "[code_intelligence] integrations: auth=%s flags=%s secrets=%s",
+                    [a.provider for a in auth_providers_out],
+                    [f.provider for f in feature_flag_backends_out],
+                    secrets_backend_out.value if secrets_backend_out else "none",
+                )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] integrations_resolver failed: %r", _exc,
+            )
+
+        # Evidence-based classification — every Phase-2 resolver has now
+        # had a chance to set `service.kind`, so the classifier sees the
+        # final shape of the topology (STATIC_SITE / SSR_APP / FUNCTION /
+        # CRON_JOB / WORKER / MOBILE_CLIENT / DESKTOP_CLIENT / SERVICE).
         arch_type = self._classify_architecture(
             new_services, fixed_edges, report_messaging_topology, ext_svcs,
         )
@@ -4151,6 +4896,15 @@ class CodeIntelligenceAgent(BaseAgent):
             hpa_target_memory_percent = 70,
             hpa_min_replicas          = 1,
             hpa_max_replicas          = 10,
+            required_cloud_resources  = required_cloud_resources_out,
+            observability_backends    = observability_backends_out,
+            auth_providers            = auth_providers_out,
+            feature_flag_backends     = feature_flag_backends_out,
+            workflows                 = workflows_out,
+            data_integrations         = data_integrations_out,
+            domain_requirements       = domain_requirements_out,
+            **({"secrets_backend": secrets_backend_out} if secrets_backend_out is not None else {}),
+            **({"compliance_signals": compliance_signals_out} if compliance_signals_out is not None else {}),
         )
 if __name__ == "__main__":
     async def main():
