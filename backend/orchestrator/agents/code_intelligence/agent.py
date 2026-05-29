@@ -962,8 +962,53 @@ class CodeIntelligenceAgent(BaseAgent):
                     if _cmd and _cmd not in deploy_cmds:
                         deploy_cmds.append(_cmd)
 
+        # Pre-bind the GitHub Contents API fallback so we can call it
+        # from either path (sandbox absent OR sandbox-detector returned
+        # nothing).  Previously this was reachable only when the sandbox
+        # was DOWN — meaning a silent in-sandbox exec failure (very real
+        # given ACI's b64-stripping transport quirks) left ci_cd_platform
+        # empty with no second chance.
+        async def _api_fallback() -> None:
+            sem = asyncio.Semaphore(3)
+
+            async def _try_read(path: str, plat: str) -> None:
+                async with sem:
+                    try:
+                        content = await asyncio.wait_for(
+                            vcs.read_file(repo_url, path), timeout=10
+                        )
+                        if content:
+                            _parse_content(content, plat, path)
+                    except Exception:
+                        pass
+
+            tasks = []
+            for _cand_path, _cand_plat in _CICD_CANDIDATES:
+                tasks.append(_try_read(_cand_path, _cand_plat))
+            try:
+                wf_files = await asyncio.wait_for(
+                    vcs.list_files(repo_url, ".github/workflows"), timeout=10
+                )
+                for _f in (wf_files or [])[:3]:
+                    tasks.append(_try_read(_f.path, "github_actions"))
+            except Exception:
+                pass
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        sandbox_yielded_paths = False
+
         if getattr(vcs, "clone_succeeded", False):
             loop = asyncio.get_running_loop()
+
+            # Transport-safe wrap: hex alphabet ([0-9a-f]) only — no `+`,
+            # `/`, `_`, `-`, or `=` for ACI's URL-decoder to mangle.  The
+            # previous std-b64 wrap was hitting the SAME failure the trivy
+            # pipeline did: any `+` in the encoded script becomes a space
+            # in transit, b64decode raises, Python exits 1, stdout empty,
+            # and the outer `try/except: pass` swallows it without trace.
+            def _bake_python(script_body: str) -> str:
+                h = script_body.encode().hex()
+                return f"exec(bytes.fromhex('{h}').decode())"
 
             # List .github/workflows/ to discover filenames, then batch-read them
             _list_script = "\n".join([
@@ -979,10 +1024,10 @@ class CodeIntelligenceAgent(BaseAgent):
                 "    if os.path.exists('/repo/'+c): paths.append(c)",
                 "print(json.dumps(paths))",
             ])
-            _lb64 = base64.b64encode(_list_script.encode()).decode()
             _lres = await loop.run_in_executor(
-                None, lambda: vcs.exec(["python3", "-c",
-                    f"exec(__import__('base64').b64decode(b'{_lb64}').decode())"], timeout=20)
+                None, lambda: vcs.exec(
+                    ["python3", "-c", _bake_python(_list_script)], timeout=20,
+                )
             )
             _ansi_re = re.compile(r'\x1b(?:\[[0-9;?]*[A-Za-z]|[^\[])')
             def _clean(raw: str) -> str:
@@ -994,10 +1039,14 @@ class CodeIntelligenceAgent(BaseAgent):
                 _js  = _raw.find("[")
                 if _js != -1:
                     cicd_paths = json.loads(_raw[_js:])
-            except Exception:
-                pass
+            except Exception as _exc:
+                logger.warning(
+                    "[code_intelligence] cicd path-list decode failed: %r "
+                    "(stdout_len=%d)", _exc, len(_lres.stdout or ""),
+                )
 
             if cicd_paths:
+                sandbox_yielded_paths = True
                 # Batch-read all discovered CI/CD files
                 _read_script = "\n".join([
                     "import json",
@@ -1009,10 +1058,10 @@ class CodeIntelligenceAgent(BaseAgent):
                     "    except: pass",
                     "print(json.dumps(result))",
                 ])
-                _rb64 = base64.b64encode(_read_script.encode()).decode()
                 _rres = await loop.run_in_executor(
-                    None, lambda: vcs.exec(["python3", "-c",
-                        f"exec(__import__('base64').b64decode(b'{_rb64}').decode())"], timeout=30)
+                    None, lambda: vcs.exec(
+                        ["python3", "-c", _bake_python(_read_script)], timeout=30,
+                    )
                 )
                 contents: dict[str, str] = {}
                 try:
@@ -1035,36 +1084,14 @@ class CodeIntelligenceAgent(BaseAgent):
                                 break
                     _parse_content(_content, _plat, _path)
 
-        else:
-            # Fallback: GitHub Contents API
-            sem = asyncio.Semaphore(3)
-
-            async def _try_read(path: str, plat: str) -> None:
-                async with sem:
-                    try:
-                        content = await asyncio.wait_for(
-                            vcs.read_file(repo_url, path), timeout=10
-                        )
-                        if content:
-                            _parse_content(content, plat, path)
-                    except Exception:
-                        pass
-
-            tasks = []
-            # Try known CI/CD candidates
-            for _cand_path, _cand_plat in _CICD_CANDIDATES:
-                tasks.append(_try_read(_cand_path, _cand_plat))
-            # Also try to list GitHub workflows directory
-            try:
-                wf_files = await asyncio.wait_for(
-                    vcs.list_files(repo_url, ".github/workflows"), timeout=10
-                )
-                for _f in (wf_files or [])[:3]:
-                    tasks.append(_try_read(_f.path, "github_actions"))
-            except Exception:
-                pass
-
-            await asyncio.gather(*tasks, return_exceptions=True)
+        # Progressive fallback: if the sandbox path either wasn't available
+        # OR returned nothing (silent transport failure), fall through to
+        # the GitHub Contents API.  This used to be an `else` branch that
+        # only fired when the sandbox was DOWN — repos like
+        # jaffle_shop_duckdb where the sandbox came up but the detector
+        # silently failed ended up with ci_cd_platform="" and no log.
+        if not sandbox_yielded_paths:
+            await _api_fallback()
 
         logger.info(
             "[code_intelligence] cicd_prefetch: platform=%r config=%r target=%r images=%d cmds=%d",
@@ -1550,6 +1577,78 @@ class CodeIntelligenceAgent(BaseAgent):
                 domain_grep_lines          = _gmap.get("domain",          [])
                 compliance_grep_lines      = _gmap.get("compliance",      [])
 
+            # ── Direct file-presence probes for known data-platform artifacts ───
+            # MUST run inside the sandbox lifetime — the previous placement
+            # of this block was past the `async with vcs.sandbox(...)` exit,
+            # so by probe time the resource group had been destroyed and
+            # `vcs.clone_succeeded` had flipped to False (we saw exactly this
+            # in the logs: "sandbox cleanup completed" followed by
+            # "clone_succeeded=False" in the probe entry log).
+            data_platform_file_presence: dict[str, bool] = {}
+            logger.info(
+                "[code_intelligence] data_platform file-presence probe: "
+                "entering (clone_succeeded=%s)",
+                getattr(vcs, "clone_succeeded", False),
+            )
+            if getattr(vcs, "clone_succeeded", False):
+                try:
+                    _probe_loop = asyncio.get_running_loop()
+                    _probe_paths = [
+                        "dbt_project.yml", "dbt_project.yaml", "profiles.yml",
+                        "Snowfile",
+                        "databricks.yml", "databricks.yaml",
+                    ]
+                    # Earlier attempts:
+                    #   * Per-path `ls /repo/<file>` — busybox ls emits the
+                    #     path to stdout when found, errors to stderr
+                    #     otherwise; the adapter hardcodes exit_code=0 so
+                    #     "file missing" and "WS dropped stdout" looked
+                    #     identical.
+                    #   * `python3 -c "exec(bytes.fromhex('...').decode())"`
+                    #     building an os.path.exists map — same hex transport
+                    #     as the working ci_cd detector, but this specific
+                    #     invocation returned stdout_len=0 every time.  The
+                    #     transport is content/state-dependent flaky enough
+                    #     that chasing the specific failure mode isn't worth
+                    #     the round-trips.
+                    # A single `ls /repo` listing is the most robust read:
+                    # one syscall, output is just filenames, nothing for
+                    # the PTY to mangle, no shell features.  BusyBox ls
+                    # defaults to one-column output for terminals — each
+                    # filename gets its own line.
+                    _ls_res = await _probe_loop.run_in_executor(
+                        None,
+                        lambda: vcs.exec(["ls", "/repo"], timeout=15),
+                    )
+                    _ls_raw = _ls_res.stdout or ""
+                    _ansi_re = re.compile(r'\x1b(?:\[[0-9;?]*[A-Za-z]|[^\[])')
+                    _ls_cleaned = re.sub(
+                        r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '',
+                        _ansi_re.sub('', _ls_raw),
+                    )
+                    # Split on any whitespace — busybox ls may emit
+                    # multi-column output when the listing is short enough
+                    # to fit on one screen.
+                    _entries = {
+                        token.strip()
+                        for token in re.split(r"\s+", _ls_cleaned)
+                        if token.strip()
+                    }
+                    for _p in _probe_paths:
+                        data_platform_file_presence[_p] = _p in _entries
+                    logger.info(
+                        "[code_intelligence] data_platform file-presence probe: "
+                        "%s (entries=%d stdout_len=%d)",
+                        data_platform_file_presence,
+                        len(_entries),
+                        len(_ls_raw),
+                    )
+                except Exception as _exc:
+                    logger.warning(
+                        "[code_intelligence] data_platform file-presence probe "
+                        "failed: %r", _exc,
+                    )
+
             kompose_manifests: dict[str, str] = {}
             kompose_unresolved: list[str] = []
             kubernetes_manifests: dict[str, str] = {}
@@ -1599,6 +1698,7 @@ class CodeIntelligenceAgent(BaseAgent):
             data_platform_grep_lines=data_platform_grep_lines,
             domain_grep_lines=domain_grep_lines,
             compliance_grep_lines=compliance_grep_lines,
+            data_platform_file_presence=data_platform_file_presence,
         )
         updates: dict[str, Any] = {"manifest_source": manifest_source}
         if kompose_manifests:
@@ -2418,6 +2518,7 @@ class CodeIntelligenceAgent(BaseAgent):
         data_platform_grep_lines: "list[str] | None" = None,
         domain_grep_lines: "list[str] | None" = None,
         compliance_grep_lines: "list[str] | None" = None,
+        data_platform_file_presence: "dict[str, bool] | None" = None,
     ) -> ArchitectureReport:
         """Build ArchitectureReport deterministically from pre-computed inputs."""
         from backend.shared.schemas.pipeline_state import (
@@ -3845,22 +3946,61 @@ class CodeIntelligenceAgent(BaseAgent):
         _LANG_CPU = {"Go", "Rust", "C++", "Java", "Kotlin", "C#"}
 
         workload_profiles: list[ServiceWorkloadProfile] = []
+        # Kinds that are NOT long-running request servers — the QPS / replica
+        # heuristic below makes no sense for them.  A dbt batch_job has zero
+        # steady-state QPS (it's invoked, runs once, exits); a CRON_JOB / FaaS
+        # has whatever frequency the schedule dictates, but always scales to
+        # zero between invocations.  For these, replicas=1 and the qps_in
+        # graph signal stays untouched (it's already 0 for these kinds since
+        # they have no inbound edges) but we explicitly stamp it to 0 to
+        # short-circuit the `max(_qps, 5.0)` baseline that exists to avoid
+        # divide-by-zero on services with no detected traffic.
+        _NON_SERVICE_KINDS = {
+            ServiceKind.BATCH_JOB, ServiceKind.CRON_JOB,
+            ServiceKind.FUNCTION,  ServiceKind.WORKER,
+        }
         for svc in new_services:
             _nl   = svc.name.lower()
             _lang = svc.language or ""
+            _kind = getattr(svc, "kind", ServiceKind.SERVICE)
             if   any(_w in _nl for _w in _MEM_KW):  _wtype = WorkloadType.MEMORY_BOUND
             elif any(_w in _nl for _w in _IO_KW):   _wtype = WorkloadType.IO_BOUND
             elif any(_w in _nl for _w in _CPU_KW):  _wtype = WorkloadType.CPU_BOUND
             elif _lang in _LANG_CPU:                 _wtype = WorkloadType.CPU_BOUND
             elif _lang in _LANG_IO:                  _wtype = WorkloadType.IO_BOUND
             else:                                    _wtype = WorkloadType.BALANCED
+            # batch_job / cron_job / function / worker are CPU-bound by
+            # default — they exist to *do work*, not to fan-out network I/O.
+            if _kind in _NON_SERVICE_KINDS and _wtype == WorkloadType.BALANCED:
+                _wtype = WorkloadType.CPU_BOUND
 
             _ind        = _in_deg.get(svc.name, 0)
             _outd       = _out_deg.get(svc.name, 0)
             _crit       = _crit_in.get(svc.name, 0)
             _qps        = _qps_in.get(svc.name, 0.0)
             _crit_score = round(_crit / max(_ind, 1), 2)
-            _replicas   = 3 if _qps >= 50 else 2 if _qps >= 15 else 1
+
+            if _kind in _NON_SERVICE_KINDS:
+                # Triggered workloads: no QPS, single replica (cron/batch run
+                # one task at a time; FaaS scales horizontally per invocation,
+                # not via replica count).  CPU/mem follow the workload-type
+                # picks below — batch transforms generally need more memory
+                # than the API-server default.
+                _qps_out = 0.0
+                _replicas = 1
+                _bottleneck = False
+                _hot_path = False
+                _notes = (
+                    f"non-service workload (kind={_kind.value}) — "
+                    "scales to zero between invocations, no steady-state QPS"
+                )
+            else:
+                _qps_out = max(_qps, 5.0)
+                _replicas = 3 if _qps >= 50 else 2 if _qps >= 15 else 1
+                _bottleneck = _ind >= 5
+                _hot_path = _crit_score >= 0.5
+                _notes = ""
+
             if   _wtype == WorkloadType.MEMORY_BOUND:
                 _cpu, _mem = "0.25", "512Mi"
             elif _wtype == WorkloadType.CPU_BOUND or _lang in ("Java", "Kotlin", "C#"):
@@ -3871,12 +4011,12 @@ class CodeIntelligenceAgent(BaseAgent):
                 _cpu, _mem = "0.5", "512Mi"
             workload_profiles.append(ServiceWorkloadProfile(
                 service_name=svc.name, workload_type=_wtype,
-                estimated_qps=max(_qps, 5.0),
+                estimated_qps=_qps_out,
                 in_degree=_ind, out_degree=_outd,
                 criticality_score=_crit_score,
-                is_bottleneck=_ind >= 5, is_hot_path=_crit_score >= 0.5,
+                is_bottleneck=_bottleneck, is_hot_path=_hot_path,
                 recommended_replicas=_replicas, recommended_cpu=_cpu,
-                recommended_memory=_mem, notes="",
+                recommended_memory=_mem, notes=_notes,
             ))
 
         # ── 12. Storage specs from external services ───────────────────────────
@@ -4705,6 +4845,320 @@ class CodeIntelligenceAgent(BaseAgent):
                 "[code_intelligence] data_platform_resolver failed: %r", _exc,
             )
 
+        # ── Phase 2H fallback A: file-presence detection ─────────────────────
+        # Consumes `data_platform_file_presence` (pre-computed in _execute,
+        # where vcs is in scope).  The megapattern grep is capped at 200
+        # results in grep_repo() to keep ws_collect bounded — on dbt repos
+        # the SQL/macro tree easily exceeds that cap before grep reaches
+        # the root-level YAML, so `dbt_project.yml` vanishes behind the
+        # noise.  The pre-probe direct `ls` bypasses that cap.
+        try:
+            from backend.shared.schemas.pipeline_state import DataPlatformIntegration
+            _existing_kinds_pre = {d.kind for d in data_integrations_out}
+            _FILE_PRESENCE: dict[str, tuple[str, bool]] = {
+                # path (under /repo) → (kind, requires_provisioning)
+                "dbt_project.yml":           ("dbt",        True),
+                "dbt_project.yaml":          ("dbt",        True),
+                "profiles.yml":              ("dbt",        True),
+                # Snowflake CLI projects ship a Snowfile.
+                "Snowfile":                  ("snowflake",  False),
+                # Databricks asset bundles.
+                "databricks.yml":            ("databricks", False),
+                "databricks.yaml":           ("databricks", False),
+            }
+            _presence_map = data_platform_file_presence or {}
+            for _rel, (_kind, _provision) in _FILE_PRESENCE.items():
+                if _kind in _existing_kinds_pre:
+                    continue
+                if not _presence_map.get(_rel):
+                    continue
+                data_integrations_out.append(
+                    DataPlatformIntegration(
+                        kind=_kind,
+                        references=[],
+                        requires_provisioning=_provision,
+                    )
+                )
+                _existing_kinds_pre.add(_kind)
+                logger.info(
+                    "[code_intelligence] data_platform[file-presence]: "
+                    "%s (matched /repo/%s, provision=%s)",
+                    _kind, _rel, _provision,
+                )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] data_platform file-presence check "
+                "failed: %r", _exc,
+            )
+
+        # ── Phase 2H fallback B: dep-based data-platform detection ───────────
+        # The grep-based resolver above misses projects where the source has
+        # no plain `import dbt.` lines (e.g. jaffle_shop_duckdb: the entire
+        # project is SQL + jinja, no Python source files for grep to hit).
+        # The package set is the strongest signal here — if a project depends
+        # on dbt-core / snowflake-connector-python / google-cloud-bigquery /
+        # etc., the integration is real even when the resolver returned [].
+        #
+        # `requires_provisioning=True` for dbt because we can stand up the
+        # runtime ourselves (a containerised `dbt build` job).  Warehouses
+        # (BQ/Snowflake/Redshift/Databricks) stay `False` — those are
+        # pre-existing externally-managed; we just need creds, not IaC.
+        try:
+            from backend.shared.schemas.pipeline_state import DataPlatformIntegration
+            _existing_kinds = {d.kind for d in data_integrations_out}
+            _DEP_TO_PLATFORM = {
+                # dep substring → (data_platform kind, requires_provisioning)
+                "dbt-core":                       ("dbt",        True),
+                "dbt-duckdb":                     ("dbt",        True),
+                "dbt-bigquery":                   ("dbt",        True),
+                "dbt-snowflake":                  ("dbt",        True),
+                "dbt-redshift":                   ("dbt",        True),
+                "dbt-databricks":                 ("dbt",        True),
+                "dbt-postgres":                   ("dbt",        True),
+                "dbt-spark":                      ("dbt",        True),
+                "google-cloud-bigquery":          ("bigquery",   False),
+                "snowflake-connector-python":     ("snowflake",  False),
+                "snowflake-sqlalchemy":           ("snowflake",  False),
+                "redshift_connector":             ("redshift",   False),
+                "redshift-connector":             ("redshift",   False),
+                "databricks-sdk":                 ("databricks", False),
+                "databricks-sql-connector":       ("databricks", False),
+            }
+            # Flatten ecosystem-keyed deps (`dependencies["python"] = {...}`)
+            # OR a flat `{name: ver}` shape — `_assemble_report` builds both
+            # depending on whether SBOM packages were available.
+            _all_dep_names: set[str] = set()
+            for _eco_or_name, _val in (dependencies or {}).items():
+                if isinstance(_val, dict):
+                    _all_dep_names.update(_val.keys())
+                else:
+                    _all_dep_names.add(_eco_or_name)
+            _all_dep_names = {n.lower() for n in _all_dep_names}
+            for _dep, (_plat_kind, _provision) in _DEP_TO_PLATFORM.items():
+                if _plat_kind in _existing_kinds:
+                    continue
+                if any(_dep in _n for _n in _all_dep_names):
+                    data_integrations_out.append(
+                        DataPlatformIntegration(
+                            kind=_plat_kind,
+                            references=[],
+                            requires_provisioning=_provision,
+                        )
+                    )
+                    _existing_kinds.add(_plat_kind)
+                    logger.info(
+                        "[code_intelligence] data_platform[dep-fallback]: "
+                        "%s (matched dep %r, provision=%s)",
+                        _plat_kind, _dep, _provision,
+                    )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] data_platform dep-fallback failed: %r",
+                _exc,
+            )
+
+        # ── Phase 2H side-effect: dbt projects are batch jobs ────────────────
+        # The workload_kind_resolver upstream only flips kind when it sees
+        # @cron / handler patterns; a dbt project has neither (it's a CLI
+        # invocation triggered by a schedule outside the repo).  If we
+        # detected dbt requires_provisioning and there is exactly one
+        # service still at the default kind=SERVICE, reclassify it as
+        # BATCH_JOB so per-service compute platform routing picks
+        # aws_batch / cloud_run_jobs / container_app_jobs instead of a
+        # long-running Fargate task that idles burning money.
+        try:
+            _has_dbt_provision = any(
+                d.kind == "dbt" and d.requires_provisioning
+                for d in data_integrations_out
+            )
+            if _has_dbt_provision:
+                _candidates = [s for s in new_services
+                               if s.kind == ServiceKind.SERVICE]
+                if len(_candidates) == 1:
+                    _candidates[0].kind = ServiceKind.BATCH_JOB
+                    logger.info(
+                        "[code_intelligence] batch_job reclassify: %s → "
+                        "BATCH_JOB (dbt project — one-shot transform, not "
+                        "a long-running service)",
+                        _candidates[0].name,
+                    )
+                    # Defaults for dbt batch invocation.  Without these the
+                    # iac_generator would emit a Container App Job / Batch
+                    # JobDefinition with no command and no trigger, and the
+                    # operator would have to fill them in manually.
+                    #
+                    # `dbt build --profiles-dir /etc/dbt` works for any dbt
+                    # project that ships a profiles.yml mounted at the
+                    # canonical location (the storage spec for /etc/dbt
+                    # secret is emitted in Phase 4).  `0 2 * * *` (daily
+                    # 02:00 UTC) is a sensible analytics default — outside
+                    # peak load, batched once a day matches how most teams
+                    # actually run dbt.  Both are flagged on the wizard so
+                    # the operator can override before Terraform synthesis.
+                    _dbt_svc = _candidates[0]
+                    if not _dbt_svc.start_command:
+                        _dbt_svc.start_command = (
+                            "dbt build --profiles-dir /etc/dbt"
+                        )
+                        logger.info(
+                            "[code_intelligence] dbt defaults: start_command=%r",
+                            _dbt_svc.start_command,
+                        )
+                    if not _dbt_svc.schedule:
+                        _dbt_svc.schedule = "0 2 * * *"
+                        logger.info(
+                            "[code_intelligence] dbt defaults: schedule=%r "
+                            "(daily 02:00 UTC — overridable on wizard review)",
+                            _dbt_svc.schedule,
+                        )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] dbt batch_job reclassify failed: %r",
+                _exc,
+            )
+
+        # ── Phase 2H side-effect: re-stamp workload profiles for any service
+        # that just had its kind flipped.  workload_profiles is built EARLIER
+        # in _assemble_report (before Phase-2 data_platform detection runs),
+        # so any profile we generated for a service that's now BATCH_JOB /
+        # CRON_JOB / FUNCTION / WORKER still carries the long-running-server
+        # defaults (QPS=5.0, balanced).  Rebuild those entries with the
+        # correct triggered-workload shape.
+        try:
+            _NON_SERVICE_KINDS_POST = {
+                ServiceKind.BATCH_JOB, ServiceKind.CRON_JOB,
+                ServiceKind.FUNCTION,  ServiceKind.WORKER,
+            }
+            _svc_by_name = {s.name: s for s in new_services}
+            for _i, _prof in enumerate(workload_profiles):
+                _svc = _svc_by_name.get(_prof.service_name)
+                if _svc is None:
+                    continue
+                if getattr(_svc, "kind", ServiceKind.SERVICE) not in _NON_SERVICE_KINDS_POST:
+                    continue
+                # Force CPU_BOUND for non-service kinds — they exist to do
+                # work, not fan out network I/O, regardless of language.
+                #
+                # Prior version promoted only `BALANCED → CPU_BOUND` and
+                # respected upstream IO/CPU/MEM picks.  That broke when
+                # the language detector started returning "Python" for
+                # jaffle_shop_duckdb: the upstream profiler then set
+                # _wtype=IO_BOUND from `Python in _LANG_IO`, the re-stamp
+                # left it alone, and CPU/mem fell back to 0.25/256Mi —
+                # nowhere near enough for a real dbt transform.  Earlier
+                # "correct" CPU_BOUND output happened only because
+                # language was blank, hitting the BALANCED fallthrough.
+                # Name keywords like "worker" / "processor" still bias
+                # the broader profiler upstream, but for *this* kind the
+                # workload shape is unambiguous: batch transforms / cron
+                # tasks / FaaS handlers / queue workers are CPU work.
+                _new_wt = WorkloadType.CPU_BOUND
+                # MEMORY_BOUND from a name keyword survives (e.g. a
+                # service literally named "*-cache-worker").
+                if _prof.workload_type == WorkloadType.MEMORY_BOUND:
+                    _new_wt = WorkloadType.MEMORY_BOUND
+                    _cpu, _mem = "0.25", "512Mi"
+                else:
+                    _cpu, _mem = "0.5", "512Mi"
+                workload_profiles[_i] = _prof.model_copy(update={
+                    "workload_type":       _new_wt,
+                    "estimated_qps":       0.0,
+                    "recommended_replicas": 1,
+                    "is_bottleneck":       False,
+                    "is_hot_path":         False,
+                    "recommended_cpu":     _cpu,
+                    "recommended_memory":  _mem,
+                    "notes": (
+                        f"non-service workload (kind={_svc.kind.value}) — "
+                        "scales to zero between invocations, no steady-state QPS"
+                    ),
+                })
+                logger.info(
+                    "[code_intelligence] workload_profile re-stamped for %s: "
+                    "kind=%s qps=0.0 cpu=%s mem=%s",
+                    _svc.name, _svc.kind.value, _cpu, _mem,
+                )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] workload re-stamp failed: %r", _exc,
+            )
+
+        # ── Phase 2H side-effect: dbt → frameworks["python"] ─────────────────
+        # The per-service framework detection only picks up classic web
+        # frameworks (Django/FastAPI/Flask/...).  When the project is a
+        # dbt monorepo the `frameworks` dict ends up empty and Step 3 of
+        # the wizard has nothing to show; surface "dbt" there so the
+        # framework chips on the architecture page aren't empty.
+        try:
+            if any(d.kind == "dbt" for d in data_integrations_out):
+                _existing = frameworks.get("python", "")
+                _fw_list = [f.strip() for f in _existing.split(",") if f.strip()]
+                if "dbt" not in _fw_list:
+                    _fw_list.append("dbt")
+                    frameworks["python"] = ", ".join(sorted(_fw_list))
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] dbt framework tag failed: %r", _exc,
+            )
+
+        # ── Phase 2H side-effect: scrub HTTP-service fields for batch kinds ──
+        # exposed_ports / health_port / health_endpoint / ingress_routes /
+        # api_gateway_* / hpa_* are all meaningful only for long-running
+        # request servers.  When the only service was reclassified to
+        # BATCH_JOB / CRON_JOB / FUNCTION / WORKER, leaving these populated
+        # propagates a fabricated port + health probe into the generated IaC.
+        # On jaffle_shop_duckdb specifically the report carried
+        # exposed_ports=[8080] / health_port=8080 even though the dbt
+        # project never binds anything — the iac_generator would otherwise
+        # emit an ingress + ALB listener pointing at a port that responds
+        # to nothing.
+        try:
+            _NON_SERVICE_KINDS_SCRUB = {
+                ServiceKind.BATCH_JOB, ServiceKind.CRON_JOB,
+                ServiceKind.FUNCTION,  ServiceKind.WORKER,
+            }
+            for _svc in new_services:
+                if getattr(_svc, "kind", ServiceKind.SERVICE) in _NON_SERVICE_KINDS_SCRUB:
+                    if _svc.exposed_ports or _svc.health_port or _svc.health_endpoint:
+                        logger.info(
+                            "[code_intelligence] scrubbing HTTP fields on %s "
+                            "(kind=%s): ports=%s health_port=%d health_endpoint=%r",
+                            _svc.name, _svc.kind.value,
+                            _svc.exposed_ports, _svc.health_port,
+                            _svc.health_endpoint,
+                        )
+                    _svc.exposed_ports = []
+                    _svc.health_port = 0
+                    _svc.health_endpoint = ""
+            # Top-level scrub: only if EVERY service is a non-service kind
+            # (a polyglot monorepo with one batch_job + one long-running
+            # API should keep the API's port/health on the top-level
+            # summary).
+            if new_services and all(
+                getattr(s, "kind", ServiceKind.SERVICE) in _NON_SERVICE_KINDS_SCRUB
+                for s in new_services
+            ):
+                if exposed_ports or health_port or health_endpoint or ingress_routes:
+                    logger.info(
+                        "[code_intelligence] scrubbing top-level HTTP fields "
+                        "(all services are non-service kinds): "
+                        "exposed_ports=%s health_port=%d health_endpoint=%r "
+                        "ingress_routes=%d",
+                        exposed_ports, health_port, health_endpoint,
+                        len(ingress_routes),
+                    )
+                exposed_ports = []
+                health_port = 0
+                health_endpoint = ""
+                ingress_routes = []
+                api_gateway_enabled = False
+                api_gateway_type = ""
+                enable_hpa = False
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] HTTP-field scrub failed: %r", _exc,
+            )
+
         # ── Phase 2G: workflow / orchestrator artifacts ──────────────────────
         # Aggregate hits into WorkflowDefinition entries.  No dependence on
         # any other Phase-2 output; can run anywhere in this section.
@@ -4830,6 +5284,55 @@ class CodeIntelligenceAgent(BaseAgent):
             new_services, fixed_edges, report_messaging_topology, ext_svcs,
         )
 
+        # ── Phase 2L: container registry planner ─────────────────────────────
+        # Emit one ContainerImagePlan per service that actually produces a
+        # container image — i.e. NOT STATIC_SITE (CDN-hosted SPA), NOT
+        # MOBILE_CLIENT (app store distribution), NOT DESKTOP_CLIENT
+        # (installer / auto-update channel).
+        #
+        # The registry string follows the schema's enum ("ecr" / "acr" /
+        # "gar" / "ghcr" / "dockerhub").  `container_registry` is currently
+        # hardcoded to a `nephelixacr.azurecr.io` ACR instance below — every
+        # plan therefore lands on `acr`.  When cloud_selector starts driving
+        # this dynamically the registry string here should switch with it.
+        container_image_plans_out: list = []
+        try:
+            from backend.shared.schemas.pipeline_state import ContainerImagePlan
+            _NON_IMAGE_KINDS = {
+                ServiceKind.STATIC_SITE,
+                ServiceKind.MOBILE_CLIENT,
+                ServiceKind.DESKTOP_CLIENT,
+            }
+            for _svc in new_services:
+                if getattr(_svc, "kind", ServiceKind.SERVICE) in _NON_IMAGE_KINDS:
+                    continue
+                # Repo path is the service name in lower-kebab — same
+                # convention iac_generator uses when it constructs
+                # azurerm_container_registry / aws_ecr_repository blocks.
+                _repo = re.sub(r"[^a-z0-9-]+", "-",
+                               _svc.name.lower()).strip("-") or "app"
+                container_image_plans_out.append(ContainerImagePlan(
+                    service_name=_svc.name,
+                    registry="acr",
+                    repo_path=_repo,
+                    needs_iam_for_pull=True,
+                ))
+                # Cross-wire onto the service itself so per-service Helm /
+                # K8s manifest generators don't need a second lookup.
+                if hasattr(_svc, "container_registry_repo"):
+                    _svc.container_registry_repo = _repo
+            if container_image_plans_out:
+                logger.info(
+                    "[code_intelligence] container_image_plans: %d plan(s) "
+                    "(registry=acr): %s",
+                    len(container_image_plans_out),
+                    ", ".join(p.repo_path for p in container_image_plans_out),
+                )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] registry planner failed: %r", _exc,
+            )
+
         logger.info(
             "[code_intelligence] assembled report: services=%d languages=%s arch=%s ci=%s",
             len(new_services), languages, arch_type, ci_cd_platform,
@@ -4903,6 +5406,7 @@ class CodeIntelligenceAgent(BaseAgent):
             workflows                 = workflows_out,
             data_integrations         = data_integrations_out,
             domain_requirements       = domain_requirements_out,
+            container_image_plans     = container_image_plans_out,
             **({"secrets_backend": secrets_backend_out} if secrets_backend_out is not None else {}),
             **({"compliance_signals": compliance_signals_out} if compliance_signals_out is not None else {}),
         )
@@ -4911,7 +5415,7 @@ if __name__ == "__main__":
         agent = CodeIntelligenceAgent()
 
         state = PipelineState(
-            repo_url="https://github.com/Huihfzioj/ProjetTest",
+            repo_url="https://github.com/dbt-labs/jaffle_shop_duckdb",
             run_id=str(uuid4()),
             user_id="test_user"
         )
