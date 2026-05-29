@@ -39,7 +39,11 @@ class SourceSecurityScanAgent(BaseAgent):
             raise ValueError("vcs_adapter is required")
 
         enable_deep = (state.config.policy_profile or "standard") == "strict"
-        findings = []
+        findings: list[dict] = []
+        # Soft scanner failures surface here.  See AuditReport.scanner_warnings
+        # for the rationale — we don't want "trivy DB couldn't download"
+        # to look identical to "repo is clean" on the dashboard.
+        scanner_warnings: list[str] = []
 
         # ── Verify sandbox ────────────────────────────────────────────────────
         result = vcs_adapter.exec(["ls", "/repo"], timeout=10)
@@ -48,8 +52,13 @@ class SourceSecurityScanAgent(BaseAgent):
 
         # ── TIER 1: Always runs ───────────────────────────────────────────────
         logger.info("[scan] tier 1: trivy + semgrep")
-        findings.extend(await self._run_trivy(vcs_adapter))
-        findings.extend(await self._run_semgrep(vcs_adapter))
+        _trivy_findings, _trivy_warnings = await self._run_trivy(vcs_adapter)
+        findings.extend(_trivy_findings)
+        scanner_warnings.extend(_trivy_warnings)
+
+        _semgrep_findings, _semgrep_warnings = await self._run_semgrep(vcs_adapter)
+        findings.extend(_semgrep_findings)
+        scanner_warnings.extend(_semgrep_warnings)
 
         # ── TIER 2: Deep scan (Joern) ─────────────────────────────────────────
         if enable_deep:
@@ -60,6 +69,7 @@ class SourceSecurityScanAgent(BaseAgent):
         # source scan and the security_compliance agent agree on what
         # "fixable" means and on the compliance gate.
         report = build_audit_report(findings)
+        report.scanner_warnings = scanner_warnings
 
         # Enrich fixable code-change findings with a Groq-proposed fix
         # (before/after/reasoning) for the frontend to display. Enrichment
@@ -68,10 +78,11 @@ class SourceSecurityScanAgent(BaseAgent):
 
         logger.info(
             "[scan] done: %d critical, %d high, %d fixable, %d unfixable, "
-            "%d total (compliance_passed=%s)",
+            "%d total (compliance_passed=%s, scanner_warnings=%d)",
             report.critical_count, report.high_count,
             len(report.fixable_findings), len(report.unfixable_findings),
             len(report.findings), report.compliance_passed,
+            len(scanner_warnings),
         )
 
         return {"source_security_report": report}
@@ -175,27 +186,79 @@ class SourceSecurityScanAgent(BaseAgent):
 
     # ── Trivy ─────────────────────────────────────────────────────────────────
 
-    async def _run_trivy(self, vcs_adapter) -> list[dict]:
-        # Generous host timeout: on a fresh sandbox trivy must download its
-        # vulnerability DB before the scan (the script retries once for that).
+    async def _run_trivy(self, vcs_adapter) -> tuple[list[dict], list[str]]:
+        """Run trivy in the sandbox.  Returns (findings, scanner_warnings).
+
+        The vuln + java DBs are baked into the sandbox image so we no
+        longer rely on a runtime download.  Any non-fatal scanner trouble
+        (DB missing, no output, malformed JSON) is surfaced via the
+        second tuple element and the agent's caller folds it into the
+        AuditReport so dashboards can render an "incomplete scan" banner
+        instead of misleading "0 findings."
+        """
+        warnings: list[str] = []
+        # Same transport as svc_parse / semgrep / scip_index: invoke the
+        # baked script with a single URL-safe-b64 argv token and decode
+        # the inline ||GZ:|| gzip+b64 frame from stdout.  This is the
+        # proven shape — `python3 /opt/helex/scripts/trivy_scan.py
+        # <urlsafe-b64>` is exactly 3 whitespace-clean tokens, so ACI's
+        # exec tokeniser doesn't shred it, and the b64 alphabet token
+        # avoids the `+` ACI strips in transit.  Payload size is kept
+        # under the WS reliability threshold by capping finding count
+        # and message length inside trivy_scan.py.
         doc = await self._run_baked_script(
             vcs_adapter,
             script="trivy_scan.py",
             cfg={"severity": "HIGH,CRITICAL"},
-            timeout=480,
+            timeout=240,
             label="trivy",
         )
         if not doc:
-            return []
+            msg = "trivy: no payload returned from sandbox (script killed or transport broke)"
+            logger.error("[trivy] %s", msg)
+            warnings.append(msg)
+            return [], warnings
+
         if doc.get("fatal_error"):
-            logger.warning("[trivy] sandbox script crashed:\n%s",
-                           str(doc["fatal_error"])[:1500])
-            return []
+            tb_tail = str(doc["fatal_error"])[:1500]
+            logger.error("[trivy] sandbox script crashed:\n%s", tb_tail)
+            warnings.append(
+                "trivy: sandbox script crashed — findings list is empty. "
+                "Check API logs for the full traceback."
+            )
+            return [], warnings
+
         if doc.get("error"):
-            logger.warning("[trivy] %s", doc["error"])
+            err = str(doc["error"])[:500]
+            # Promoted from WARNING → ERROR: this is a real failure, not
+            # an "fyi" log.  Without it Step 2 silently shows 0 findings.
+            logger.error("[trivy] scanner error: %s", err)
+            warnings.append(f"trivy: {err}")
+
+        diag = doc.get("diagnostics") or {}
+        if diag:
+            logger.info(
+                "[trivy] diagnostics: exit=%s duration_s=%s targets=%s "
+                "severity=%s returned=%s truncated=%s",
+                diag.get("exit"), diag.get("duration_s"),
+                diag.get("target_count"),
+                diag.get("severity_breakdown"),
+                diag.get("findings_returned"),
+                diag.get("findings_truncated"),
+            )
+            if diag.get("findings_truncated"):
+                warnings.append(
+                    f"trivy: {diag['findings_truncated']} lower-severity "
+                    "finding(s) omitted to keep the sandbox transport payload "
+                    "under its size limit (critical/high are always kept)."
+                )
+            if diag.get("stderr_tail"):
+                logger.info("[trivy] stderr tail: %s",
+                            str(diag["stderr_tail"])[:500])
+
         findings = doc.get("findings") or []
         logger.info("[trivy] %d findings", len(findings))
-        return findings
+        return findings, warnings
 
     # ── Semgrep ───────────────────────────────────────────────────────────────
     # Broad, multi-language security coverage. semgrep only applies the rules
@@ -206,7 +269,13 @@ class SourceSecurityScanAgent(BaseAgent):
     #   p/owasp-top-ten   — OWASP Top 10
     #   p/cwe-top-25      — CWE Top 25 most dangerous weaknesses
 
-    async def _run_semgrep(self, vcs_adapter) -> list[dict]:
+    async def _run_semgrep(self, vcs_adapter) -> tuple[list[dict], list[str]]:
+        """Run semgrep in the sandbox.  Returns (findings, scanner_warnings).
+
+        Same shape as `_run_trivy` — soft failures (rule-load errors,
+        zero scanned files, errored exit) become warnings the caller
+        surfaces on the AuditReport for dashboards to render."""
+        warnings: list[str] = []
         doc = await self._run_baked_script(
             vcs_adapter,
             script="semgrep_scan.py",
@@ -223,13 +292,19 @@ class SourceSecurityScanAgent(BaseAgent):
             label="semgrep",
         )
         if not doc:
-            return []
+            msg = "semgrep: no payload returned from sandbox"
+            logger.error("[semgrep] %s", msg)
+            warnings.append(msg)
+            return [], warnings
         if doc.get("fatal_error"):
-            logger.warning("[semgrep] sandbox script crashed:\n%s",
-                           str(doc["fatal_error"])[:1500])
-            return []
+            tb_tail = str(doc["fatal_error"])[:1500]
+            logger.error("[semgrep] sandbox script crashed:\n%s", tb_tail)
+            warnings.append("semgrep: sandbox script crashed — findings list is empty.")
+            return [], warnings
         if doc.get("error"):
-            logger.warning("[semgrep] %s", doc["error"])
+            err = str(doc["error"])[:500]
+            logger.error("[semgrep] scanner error: %s", err)
+            warnings.append(f"semgrep: {err}")
 
         # Diagnostics — distinguish "genuinely 0 findings" from "semgrep
         # scanned nothing / failed to load its rulesets".
@@ -250,24 +325,31 @@ class SourceSecurityScanAgent(BaseAgent):
                     "detected language (benign)", diag["parse_errors"],
                 )
             # rule_errors = rulesets that failed to load — those rules
-            # genuinely did not run.
+            # genuinely did not run.  This is a SCAN-INCOMPLETE signal.
             if diag.get("rule_errors"):
-                logger.warning(
+                err_list = diag["rule_errors"]
+                logger.error(
                     "[semgrep] ruleset load errors (those rules did not run): %s",
-                    diag["rule_errors"],
+                    err_list,
+                )
+                warnings.append(
+                    f"semgrep: {len(err_list)} ruleset(s) failed to load — "
+                    "rules in those packs did NOT run for this scan."
                 )
             if diag.get("scanned_files") == 0:
-                logger.warning(
-                    "[semgrep] scanned 0 files — semgrep saw no source to "
-                    "analyze (check the /repo clone and target path)",
+                msg = (
+                    "semgrep scanned 0 files — no source code was analysed. "
+                    "Either the clone is empty or every file was unsupported."
                 )
+                logger.error("[semgrep] %s", msg)
+                warnings.append(f"semgrep: {msg}")
             stderr_tail = (diag.get("stderr_tail") or "").strip()
             if stderr_tail and not (doc.get("findings")):
                 logger.info("[semgrep] stderr tail: %s", stderr_tail[-400:])
 
         findings = doc.get("findings") or []
         logger.info("[semgrep] %d findings", len(findings))
-        return findings
+        return findings, warnings
 
     # ── Joern ─────────────────────────────────────────────────────────────────
 

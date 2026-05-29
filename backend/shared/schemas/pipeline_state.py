@@ -1018,6 +1018,14 @@ class AuditReport(BaseModel):
     unfixable_findings:  list[dict]      = Field(default_factory=list)
     common_findings:     list[dict] = Field(default_factory=list)
     exhausted:           bool            = False
+    # Per-scanner soft failures collected while building this report.
+    # Populated when a scanner ran but didn't complete cleanly — e.g.
+    # trivy's vuln DB download timed out, semgrep failed to load a
+    # ruleset, sandbox script crashed.  The findings list is still
+    # surfaced as-is; consumers should render a banner like "Trivy didn't
+    # complete cleanly — findings shown may be incomplete" when this list
+    # is non-empty, so the user doesn't read "0 findings" as "clean repo."
+    scanner_warnings: list[str] = Field(default_factory=list)
 
 class TestReport(BaseModel):
     """Output of QA & Test Generation Agent"""

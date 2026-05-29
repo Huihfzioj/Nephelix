@@ -1,22 +1,120 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useMemo } from 'react';
 import { mockDeployment } from '@/data/mockData';
-import { useNavigate } from 'react-router-dom';
-import { Check, Loader2, Clock, Server, Globe, Database, ExternalLink } from 'lucide-react';
+import { useNavigate, useParams } from 'react-router-dom';
+import { AlertCircle, Check, Loader2, Clock, Server, Globe, Database, ExternalLink } from 'lucide-react';
+import { usePipelineRun } from '@/hooks/usePipelineRun';
+
+/** Mirror of mockDeployment.steps[i].status. */
+type StepStatus = 'completed' | 'running' | 'failed' | 'pending';
+
+/**
+ * Coarse mapping from backend `stage` (LangGraph node name) to the
+ * wizard's deployment timeline.  The mock timeline is preserved; each
+ * mock step gets a derived status based on which backend stage is
+ * currently in flight or has been passed.
+ */
+const STAGE_ORDER: string[] = [
+  'human_approval',
+  'iac_generator',          // already done by this step, but kept as anchor
+  'observability',
+  'finops',
+  'done',
+];
+
+function deriveStepStatus(stepIndex: number, currentStage: string, runStatus: string): StepStatus {
+  if (runStatus === 'failed') {
+    return stepIndex === 0 ? 'failed' : 'pending';
+  }
+  if (runStatus === 'completed') return 'completed';
+  const currentIdx = STAGE_ORDER.indexOf(currentStage);
+  // Best-effort interleave the (mock) timeline indices onto the
+  // backend's stage sequence — each mock step ~= one backend stage.
+  const mockStageForIndex = STAGE_ORDER[Math.min(stepIndex, STAGE_ORDER.length - 1)];
+  const mockIdx = STAGE_ORDER.indexOf(mockStageForIndex);
+  if (currentIdx < 0) return stepIndex === 0 ? 'running' : 'pending';
+  if (mockIdx < currentIdx) return 'completed';
+  if (mockIdx === currentIdx) return 'running';
+  return 'pending';
+}
 
 const PipelineStep7: React.FC = () => {
   const navigate = useNavigate();
-  const deploy = mockDeployment;
-  const infra = deploy.deployedInfrastructure;
+  const { runId } = useParams<{ runId: string }>();
+  const { data: runData, loading: runLoading, error: runError } = usePipelineRun(runId);
 
   useEffect(() => { window.scrollTo(0, 0); }, []);
+
+  // Derive every (mock) timeline step's status from the live run.
+  const deploy = useMemo(() => {
+    const stage = runData?.stage ?? 'queued';
+    const status = runData?.status ?? 'pending';
+    const steps = mockDeployment.steps.map((s, i) => ({
+      ...s,
+      status: deriveStepStatus(i, stage, status),
+    }));
+    return {
+      ...mockDeployment,
+      status: status === 'completed' ? 'completed' : 'in_progress',
+      steps,
+    };
+  }, [runData]);
+  const infra = deploy.deployedInfrastructure;
+
+  if (!runId) {
+    return (
+      <div className="max-w-2xl mx-auto py-20 text-center space-y-4">
+        <AlertCircle className="w-10 h-10 text-orange-500 mx-auto" />
+        <h1 className="text-xl font-semibold">No pipeline run selected</h1>
+        <button
+          onClick={() => navigate('/pipeline/start')}
+          className="nephele-gradient-cta text-white px-6 py-2.5 rounded-full font-semibold"
+        >
+          Go to Step 1
+        </button>
+      </div>
+    );
+  }
+
+  if (runError) {
+    return (
+      <div className="max-w-2xl mx-auto py-20 text-center space-y-4">
+        <AlertCircle className="w-10 h-10 text-red-500 mx-auto" />
+        <p className="text-sm text-muted-foreground">{runError}</p>
+      </div>
+    );
+  }
+
+  if (runLoading && !runData) {
+    return (
+      <div className="max-w-2xl mx-auto py-20 text-center space-y-4">
+        <Loader2 className="w-10 h-10 text-accent mx-auto animate-spin" />
+        <p className="text-sm text-muted-foreground">Loading pipeline run…</p>
+      </div>
+    );
+  }
 
   return (
     <div className="max-w-4xl mx-auto space-y-6">
       <div>
         <h1 className="text-2xl font-bold text-foreground">Infrastructure Deployment</h1>
         <p className="text-sm text-muted-foreground mt-1">
-          {deploy.status === 'completed' ? 'Deployment successful!' : 'Deploying infrastructure...'}
+          {deploy.status === 'completed'
+            ? 'Deployment successful!'
+            : `Deploying infrastructure — pipeline stage: `}
+          {deploy.status !== 'completed' && (
+            <span className="font-mono">{runData?.stage || 'queued'}</span>
+          )}
         </p>
+        {runData?.error && (
+          <p className="text-sm text-red-600 mt-2 flex items-center gap-1">
+            <AlertCircle className="w-4 h-4" /> {runData.error}
+          </p>
+        )}
+      </div>
+
+      <div className="rounded-lg border border-orange-200 bg-orange-50 px-4 py-2 text-xs text-orange-700">
+        <strong>Note:</strong> The detailed per-step timeline (durations, individual resource counts) is awaiting backend
+        support — the steps below derive their status from the live pipeline stage (<span className="font-mono">{runData?.stage}</span>).
       </div>
 
       <div className="nephele-card">

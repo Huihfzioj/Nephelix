@@ -24,6 +24,12 @@ class PipelineRequest(BaseModel):
     repo_url: str
     cloud_provider: str = "aws"
     policy_profile: str = "standard"
+    # Whether the pipeline should pause after architecture_proposer so the
+    # wizard's Step 3 can render the proposed architecture and let the user
+    # validate / reject before any IaC is synthesised.  Defaults True
+    # because that is the wizard's intended flow; automated / CLI-driven
+    # runs that want to skip the gate can pass False.
+    require_architecture_approval: bool = True
 
 
 class PipelineRunResponse(BaseModel):
@@ -34,10 +40,35 @@ class PipelineRunResponse(BaseModel):
 
 class RunStatusResponse(BaseModel):
     run_id: str
-    status: str  # pending | running | completed | failed | blocked | awaiting_approval
-    stage: str  # which agent is currently running
-    architecture: dict | None
+    # The repo the run is analysing — exposed so the wizard's per-step views
+    # (security scan, IaC viewer, …) don't have to keep the URL in their own
+    # state and can resume after a hard refresh purely from the run_id in the URL.
+    repo_url: str | None = None
+    # status vocabulary:
+    #   pending / running / completed / failed / blocked
+    #   awaiting_architecture_approval — paused after architecture_proposer
+    #   awaiting_approval               — paused at human_approval gate (post-IaC)
+    status: str
+    stage: str  # which agent is currently running / last completed
+    architecture: dict | None              # legacy summary (kept for back-compat)
+    # Full serialised `ArchitectureReport` — services, edges, dependencies,
+    # external services, route table, the works.  Step 3 of the wizard
+    # renders this verbatim instead of the small summary above.
+    architecture_report: dict | None = None
     security_summary: dict | None
+    # Source-code security scan findings (from the source_security_scan node).
+    # Captured progressively as the pipeline streams so the wizard's Step 2
+    # can render them as soon as source_security_scan finishes — without
+    # waiting for the whole pipeline to complete and without firing a
+    # separate /security-scan/run.  Schema mirrors AuditReport.
+    source_audit_report: dict | None = None
+    # IaC audit findings (from the iac_security_scan / security_compliance node).
+    # Drives Step 5 of the wizard.
+    iac_audit_report: dict | None = None
+    # The architecture_proposer's frozen DeploymentArchitecture.  Lets
+    # Step 3 of the wizard render the locked decisions for user review
+    # at the architecture-approval pause.
+    proposed_architecture: dict | None = None
     error: str | None
 
 
@@ -63,33 +94,242 @@ async def run_pipeline(run_id: str, repo_url: str, config: PipelineConfig):
             config=config,
         )
 
-        # Build and invoke the compiled pipeline graph
-        graph = build_pipeline()
+        # Build and invoke the compiled pipeline graph.  We use the ASYNC
+        # iterator (`astream`) because every node in the graph is an
+        # `async def` — `setup_sandbox` does `await vcs.sandbox(...).__aenter__()`,
+        # the BaseAgent.run is async, every gate is async, etc.  Calling
+        # `graph.stream(...)` (sync) on an async node raises:
+        #   No synchronous function provided to "setup_sandbox".  Either
+        #   initialize with a synchronous function or invoke via the async
+        #   API (ainvoke, astream, etc.)
+        # Switching to astream both fixes that and removes the
+        # `asyncio.to_thread` wrapper — we're already inside an async
+        # background task so the event loop drives the graph directly.
+        graph_obj = build_pipeline()
+        # The CompiledGraph (build_pipeline returns a StateGraph; some
+        # langgraph versions require an explicit `.compile()` to expose
+        # streaming).  We accept either.
+        graph = graph_obj.compile() if hasattr(graph_obj, "compile") else graph_obj
 
-        # Invoke the graph and track progress
-        def invoke_graph():
-            for event in graph.stream(state):
-                # event is typically {node_name: {state_updates}}
-                for node, node_output in event.items():
-                    _runs[run_id]["stage"] = node
-                    logger.info(f"[pipeline] run {run_id} — completed node: {node}")
-                    
-                    # Check if we've reached the approval gate
-                    if node == "human_approval":
-                        # Pause here and wait for approval
-                        _runs[run_id]["status"] = "awaiting_approval"
-                        logger.info(f"[pipeline] run {run_id} — PAUSED at human approval gate")
-                        return state  # Early return to pause
-            
-            return state
+        def _audit_to_dict(ar):
+            if ar is None:
+                return None
+            return {
+                "fixable_findings":   list(ar.fixable_findings),
+                "unfixable_findings": list(ar.unfixable_findings),
+                "critical_count":     ar.critical_count,
+                "high_count":         ar.high_count,
+                "compliance_passed":  ar.compliance_passed,
+                # Soft scanner failures.  Step 2 of the wizard renders these
+                # as a banner so a "0 findings" result with an underlying
+                # scanner failure doesn't read as "clean repo."
+                "scanner_warnings":   list(getattr(ar, "scanner_warnings", []) or []),
+            }
 
-        # Run in thread pool since graph.stream is sync
-        final_state = await asyncio.to_thread(invoke_graph)
+        final_state = state
+        # Accumulator — track the live PipelineState across all node events.
+        # LangGraph's astream yields per-node DELTAS (dicts), NOT full
+        # state snapshots, so we have to merge them ourselves.  Without
+        # this, a pause at the architecture-approval gate would save
+        # the ORIGINAL input state (with architecture_report=None,
+        # proposed_architecture=None, …), and the resumed tail pipeline
+        # would crash on `Agent artifact_generator requires
+        # architecture_report in state but it is None`.
+        accumulated_state = state
+        # Fields that exist on PipelineState — used to filter out
+        # incidental keys (e.g. langgraph's own bookkeeping) before we
+        # merge a node's update into the accumulator.
+        _state_fields = set(PipelineState.model_fields.keys())
+        paused_at_gate = False
 
-        # Check if we're at approval gate (paused)
-        if _runs[run_id]["status"] == "awaiting_approval":
-            logger.info(f"[pipeline] run {run_id} — paused at approval gate, waiting for user decision")
-            # Pipeline pauses here. Client will call /approval/{run_id} endpoint
+        async for event in graph.astream(state):
+            # event is {node_name: state_updates}.  In some langgraph
+            # versions there's also a `__end__` sentinel — skip it.
+            for node, node_output in event.items():
+                if node == "__end__":
+                    continue
+
+                _runs[run_id]["stage"] = node
+                # Log enough info that "I don't see source_security_scan in
+                # the logs" can be diagnosed at a glance: node name, the
+                # type of node_output, and the top-level keys it carries.
+                if isinstance(node_output, dict):
+                    _keys = sorted(node_output.keys())
+                    logger.info(
+                        "[pipeline] run %s — node %s emitted dict with keys=%s",
+                        run_id, node, _keys,
+                    )
+                else:
+                    logger.info(
+                        "[pipeline] run %s — node %s emitted %s",
+                        run_id, node, type(node_output).__name__,
+                    )
+
+                def _get(key: str):
+                    if isinstance(node_output, dict):
+                        return node_output.get(key)
+                    return getattr(node_output, key, None)
+
+                # ── Merge this node's update into the accumulator so the
+                # paused-state snapshot we save (and the post-loop
+                # final_state) reflects ALL agent outputs up to this point.
+                try:
+                    if isinstance(node_output, dict):
+                        _patch = {k: v for k, v in node_output.items() if k in _state_fields}
+                        if _patch:
+                            accumulated_state = accumulated_state.model_copy(update=_patch)
+                    elif isinstance(node_output, PipelineState):
+                        accumulated_state = node_output
+                except Exception as _merge_exc:
+                    logger.warning(
+                        "[pipeline] run %s — could not merge state update from %s: %r",
+                        run_id, node, _merge_exc,
+                    )
+
+                # Surface agent-side errors (BaseAgent.run returns
+                # {"error": ..., "status": "failed"} when _execute raises).
+                _err = _get("error")
+                if _err:
+                    logger.error(
+                        "[pipeline] run %s — node %s reported error: %s",
+                        run_id, node, _err,
+                    )
+
+                if node == "source_security_scan":
+                    ar = _get("source_security_report")
+                    if ar:
+                        logger.info(
+                            "[pipeline] run %s — source scan complete: "
+                            "critical=%d high=%d fixable=%d unfixable=%d",
+                            run_id,
+                            ar.critical_count, ar.high_count,
+                            len(ar.fixable_findings), len(ar.unfixable_findings),
+                        )
+                        _runs[run_id]["source_audit_report"] = _audit_to_dict(ar)
+                        _runs[run_id]["security_summary"] = {
+                            "compliance_passed": ar.compliance_passed,
+                            "fixable":           len(ar.fixable_findings),
+                            "unfixable":         len(ar.unfixable_findings),
+                            "critical":          ar.critical_count,
+                            "high":              ar.high_count,
+                        }
+                    else:
+                        logger.warning(
+                            "[pipeline] run %s — source_security_scan node ran "
+                            "but emitted no source_security_report (node_output keys=%s)",
+                            run_id,
+                            sorted(node_output.keys()) if isinstance(node_output, dict)
+                            else dir(node_output),
+                        )
+                elif node == "code_intelligence":
+                    ar = _get("architecture_report")
+                    if ar:
+                        # Legacy summary for back-compat (older clients
+                        # only consume this field).
+                        _runs[run_id]["architecture"] = {
+                            "primary_language":  ar.primary_language,
+                            "frameworks":        ar.frameworks,
+                            "architecture_type": ar.architecture_type.value
+                                if hasattr(ar.architecture_type, "value")
+                                else str(ar.architecture_type),
+                            "exposed_ports":     list(ar.exposed_ports),
+                            "has_dockerfile":    ar.has_dockerfile,
+                        }
+                        # Full serialised report — services, edges,
+                        # dependencies, external services, the works.
+                        # Step 3 of the wizard renders these instead of
+                        # the placeholder topology.
+                        try:
+                            _runs[run_id]["architecture_report"] = (
+                                ar.model_dump(mode="json")
+                                if hasattr(ar, "model_dump")
+                                else dict(ar)
+                            )
+                        except Exception as _exc:
+                            logger.warning(
+                                "[pipeline] could not serialize architecture_report: %r",
+                                _exc,
+                            )
+                elif node == "architecture_proposer":
+                    # Snapshot the proposer's frozen DeploymentArchitecture
+                    # so Step 3 of the wizard can render it for user review.
+                    pa = _get("proposed_architecture")
+                    if pa:
+                        try:
+                            _runs[run_id]["proposed_architecture"] = (
+                                pa.model_dump(mode="json")
+                                if hasattr(pa, "model_dump")
+                                else dict(pa)
+                            )
+                        except Exception as _exc:
+                            logger.warning(
+                                "[pipeline] could not serialize proposed_architecture: %r",
+                                _exc,
+                            )
+                elif node in {"iac_security_scan", "security_compliance"}:
+                    ar = _get("audit_report")
+                    if ar:
+                        _runs[run_id]["iac_audit_report"] = _audit_to_dict(ar)
+
+                # Architecture-approval gate — pipeline pauses here after
+                # architecture_proposer when `require_architecture_approval`
+                # is True.  Step 3 of the wizard shows the proposed
+                # architecture and lets the user accept / reject via POST
+                # /pipeline/architecture-approval/{run_id}, which resumes
+                # the "tail" pipeline (artifact_generator → iac_generator
+                # → … → finops) from the saved state.
+                if node == "architecture_approval":
+                    _runs[run_id]["status"] = "awaiting_architecture_approval"
+                    # Save the FULL accumulated state — architecture_report
+                    # from code_intelligence, proposed_architecture from
+                    # architecture_proposer, source_security_report,
+                    # cloud_selection, every prior agent's output.  The
+                    # tail pipeline can't run without these.
+                    _runs[run_id]["paused_state"] = accumulated_state
+                    logger.info(
+                        "[pipeline] run %s — PAUSED at architecture approval gate "
+                        "(accumulated state has: architecture_report=%s, "
+                        "proposed_architecture=%s, cloud_selection=%s)",
+                        run_id,
+                        bool(accumulated_state.architecture_report),
+                        bool(accumulated_state.proposed_architecture),
+                        bool(accumulated_state.cloud_selection),
+                    )
+                    paused_at_gate = True
+                    break
+
+                # Pause-at-gate signal.  The PipelineState mutator pattern
+                # would let us merge state updates here but we don't need to
+                # — the graph itself yields no more events after the gate,
+                # the user resumes via POST /approval which (in a future
+                # iteration) will re-enter the graph from this point.
+                if node == "human_approval":
+                    _runs[run_id]["status"] = "awaiting_approval"
+                    logger.info(
+                        "[pipeline] run %s — PAUSED at human approval gate", run_id,
+                    )
+                    paused_at_gate = True
+                    break
+
+                # Keep `final_state` pointing at the accumulator so the
+                # post-loop "extract results" block sees the merged state
+                # rather than the original input.
+                final_state = accumulated_state
+
+            if paused_at_gate:
+                break
+
+        # Check if we're at an approval gate (paused).  Both the architecture
+        # gate (early — Step 3 of the wizard) and the final human approval
+        # gate (Step 6 of the wizard) suspend here without falling through
+        # to the post-pipeline "extract results" / cleanup blocks.
+        if _runs[run_id]["status"] in (
+            "awaiting_approval", "awaiting_architecture_approval",
+        ):
+            logger.info(
+                "[pipeline] run %s — paused at %s, waiting for user decision",
+                run_id, _runs[run_id]["status"],
+            )
             return
 
         # Extract results from final state
@@ -129,9 +369,11 @@ async def run_pipeline(run_id: str, repo_url: str, config: PipelineConfig):
         _runs[run_id]["error"] = str(e)
 
     finally:
-        # Only cleanup if pipeline is NOT paused at approval gate
-        # (preserve workspace for user to review Terraform)
-        if _runs[run_id]["status"] != "awaiting_approval":
+        # Don't reap the workspace while the pipeline is paused at EITHER
+        # of the two gates — the user is still actively reviewing.
+        if _runs[run_id]["status"] not in (
+            "awaiting_approval", "awaiting_architecture_approval",
+        ):
             cleanup_workspace(run_id)
 
 
@@ -147,8 +389,19 @@ async def start_pipeline(
     Returns immediately with a run_id — poll /status/{run_id} for progress.
     """
     run_id = str(uuid4())
+    # Map the wizard's cloud_provider string ("aws" / "azure" / "gcp") onto
+    # the CloudProvider enum so the cloud_selector agent picks it up via
+    # PipelineConfig.preferred_cloud.  Unknown values fall through to None,
+    # which lets the selector apply its default.
+    from backend.shared.schemas.pipeline_state import CloudProvider
+    try:
+        preferred_cloud = CloudProvider(request.cloud_provider.lower())
+    except (ValueError, AttributeError):
+        preferred_cloud = None
     config = PipelineConfig(
         policy_profile=request.policy_profile,
+        require_architecture_approval=request.require_architecture_approval,
+        preferred_cloud=preferred_cloud,
     )
 
     _runs[run_id] = {
@@ -178,10 +431,15 @@ async def get_run_status(run_id: str):
     run = _runs[run_id]
     return RunStatusResponse(
         run_id=run_id,
+        repo_url=run.get("repo_url"),
         status=run["status"],
         stage=run["stage"],
         architecture=run.get("architecture"),
+        architecture_report=run.get("architecture_report"),
         security_summary=run.get("security_summary"),
+        source_audit_report=run.get("source_audit_report"),
+        iac_audit_report=run.get("iac_audit_report"),
+        proposed_architecture=run.get("proposed_architecture"),
         error=run.get("error"),
     )
 
@@ -224,6 +482,185 @@ async def get_terraform(run_id: str):
             if name.endswith(".tf")
         ),
     }
+
+# ── Architecture-approval gate (Step 3 of the wizard) ─────────────────────────
+
+
+async def run_tail_pipeline(run_id: str, state: PipelineState):
+    """Resume the pipeline from `artifact_generator` onwards.
+
+    Driven by `build_tail_pipeline` which contains only the post-
+    architecture-approval nodes.  We re-use the same astream loop logic
+    as the main runner so per-node intermediate state (Terraform files,
+    IaC audit findings, the human-approval pause) is captured the same way.
+    """
+    _runs[run_id]["status"] = "running"
+    try:
+        from backend.orchestrator.pipeline.graph import build_tail_pipeline
+        graph = build_tail_pipeline()
+
+        def _audit_to_dict(ar):
+            if ar is None:
+                return None
+            return {
+                "fixable_findings":   list(ar.fixable_findings),
+                "unfixable_findings": list(ar.unfixable_findings),
+                "critical_count":     ar.critical_count,
+                "high_count":         ar.high_count,
+                "compliance_passed":  ar.compliance_passed,
+                "scanner_warnings":   list(getattr(ar, "scanner_warnings", []) or []),
+            }
+
+        paused_at_gate = False
+        final_state = state
+
+        async for event in graph.astream(state):
+            for node, node_output in event.items():
+                if node == "__end__":
+                    continue
+                _runs[run_id]["stage"] = node
+                logger.info(
+                    "[pipeline] run %s (tail) — node %s emitted %s",
+                    run_id, node, type(node_output).__name__,
+                )
+
+                def _get(key: str):
+                    if isinstance(node_output, dict):
+                        return node_output.get(key)
+                    return getattr(node_output, key, None)
+
+                _err = _get("error")
+                if _err:
+                    logger.error(
+                        "[pipeline] run %s (tail) — node %s error: %s",
+                        run_id, node, _err,
+                    )
+
+                if node in {"iac_security_scan", "security_compliance"}:
+                    ar = _get("audit_report")
+                    if ar:
+                        _runs[run_id]["iac_audit_report"] = _audit_to_dict(ar)
+
+                if node == "human_approval":
+                    _runs[run_id]["status"] = "awaiting_approval"
+                    logger.info(
+                        "[pipeline] run %s (tail) — PAUSED at human approval gate",
+                        run_id,
+                    )
+                    paused_at_gate = True
+                    break
+
+                if isinstance(node_output, PipelineState):
+                    final_state = node_output
+
+            if paused_at_gate:
+                break
+
+        if _runs[run_id]["status"] == "awaiting_approval":
+            return
+
+        # Determine final status from pipeline state
+        final_status = "completed"
+        if final_state.status == "failed" or final_state.error:
+            final_status = "failed"
+        elif final_state.status == "blocked":
+            final_status = "blocked"
+
+        _runs[run_id]["status"] = final_status
+        _runs[run_id]["stage"] = "done"
+
+    except Exception as e:
+        logger.error("[pipeline] run %s (tail) failed: %s", run_id, e, exc_info=True)
+        _runs[run_id]["status"] = "failed"
+        _runs[run_id]["error"] = str(e)
+
+    finally:
+        if _runs[run_id]["status"] not in (
+            "awaiting_approval", "awaiting_architecture_approval",
+        ):
+            cleanup_workspace(run_id)
+
+
+@router.post("/architecture-approval/{run_id}")
+async def approve_or_reject_architecture(
+    run_id: str,
+    request: ApprovalRequest,
+    background_tasks: BackgroundTasks,
+):
+    """Approve or reject a pipeline that is paused at the architecture gate.
+
+    On approval, flips `state.architecture_approved=True` and kicks off
+    the tail pipeline (`artifact_generator → iac_generator → ... → finops`)
+    on the saved `PipelineState`.  Rejection terminates the run.
+    """
+    if run_id not in _runs:
+        raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
+
+    run = _runs[run_id]
+
+    if run["status"] != "awaiting_architecture_approval":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Cannot approve/reject architecture for run with status "
+                f"'{run['status']}'. Run must be in "
+                "'awaiting_architecture_approval' status."
+            ),
+        )
+
+    saved_state: PipelineState | None = run.get("paused_state")
+    if saved_state is None:
+        raise HTTPException(
+            status_code=500,
+            detail="Paused state missing for this run — cannot resume.",
+        )
+
+    run["architecture_decision_comment"]   = request.comment
+    run["architecture_decision_timestamp"] = (
+        __import__("datetime").datetime.utcnow().isoformat()
+    )
+
+    if request.approved:
+        # Build the resumed state with the user's decision applied.
+        # `vcs_adapter` is cleared because the sandbox was already destroyed
+        # by `cleanup_sandbox` during the main run; carrying a stale handle
+        # would make any tail-side validation that checks `vcs_adapter`
+        # fall over.  The tail nodes (artifact_generator / iac_generator /
+        # …) operate purely on `architecture_report` / `proposed_architecture`
+        # so they don't need the sandbox.
+        resumed_state = saved_state.model_copy(update={
+            "architecture_approved": True,
+            "vcs_adapter":           None,
+            "sandbox_created":       False,
+        })
+        run["status"] = "resuming"
+        run.pop("paused_state", None)
+        logger.info(
+            "[pipeline] run %s — architecture approved, resuming tail pipeline",
+            run_id,
+        )
+        background_tasks.add_task(run_tail_pipeline, run_id, resumed_state)
+        return {
+            "run_id": run_id,
+            "status": "approved",
+            "message": "Architecture approved. Resuming with artifact + IaC generation.",
+        }
+
+    run["status"] = "failed"
+    run["error"] = (
+        f"Architecture rejected by user. Comment: {request.comment}"
+    )
+    run.pop("paused_state", None)
+    logger.info(
+        "[pipeline] run %s — architecture rejected. Comment: %s",
+        run_id, request.comment or "(none)",
+    )
+    return {
+        "run_id": run_id,
+        "status": "rejected",
+        "message": "Architecture rejected. Pipeline cancelled.",
+    }
+
 
 @router.post("/approval/{run_id}")
 async def approve_or_reject(run_id: str, request: ApprovalRequest):

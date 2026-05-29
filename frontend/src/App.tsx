@@ -44,16 +44,33 @@ function App() {
           <Route path="/policies" element={<MyPoliciesPage />} />
           <Route path="/policy-generation" element={<PolicyGenerationPage />} />
           <Route path="/new-deployment" element={<NewDeploymentPage />} />
-          {/* Pipeline steps */}
+          {/* Pipeline wizard.
+              Step 1 = setup (no runId yet — user is configuring the run).
+              Steps 2–8 are bound to a backend run via :runId in the URL.
+              Legacy paths without :runId still resolve to the same
+              components; each one treats a missing :runId as an "orphan"
+              state and renders a banner pointing back to Step 1. */}
           <Route path="/pipeline/start" element={<PipelineStep1 />} />
+          {/* Live, run-bound wizard steps */}
+          <Route path="/pipeline/:runId/source-analysis" element={<PipelineStep2 />} />
+          <Route path="/pipeline/:runId/architecture"    element={<PipelineStep3 />} />
+          <Route path="/pipeline/:runId/terraform"       element={<PipelineStep4 />} />
+          <Route path="/pipeline/:runId/iac-security"    element={<PipelineStep5 />} />
+          <Route path="/pipeline/:runId/approval"        element={<PipelineStep6 />} />
+          <Route path="/pipeline/:runId/deployment"      element={<PipelineStep7 />} />
+          <Route path="/pipeline/:runId/post-deploy"     element={<PipelineStep8 />} />
+          {/* Legacy unrouted paths — kept so old bookmarks don't 404. */}
           <Route path="/pipeline/source-analysis" element={<PipelineStep2 />} />
-          <Route path="/pipeline/architecture" element={<PipelineStep3 />} />
-          <Route path="/pipeline/terraform" element={<PipelineStep4 />} />
-          <Route path="/pipeline/iac-security" element={<PipelineStep5 />} />
-          <Route path="/pipeline/approval" element={<PipelineStep6 />} />
-          <Route path="/pipeline/deployment" element={<PipelineStep7 />} />
-          <Route path="/pipeline/post-deploy" element={<PipelineStep8 />} />
+          <Route path="/pipeline/architecture"    element={<PipelineStep3 />} />
+          <Route path="/pipeline/terraform"       element={<PipelineStep4 />} />
+          <Route path="/pipeline/iac-security"    element={<PipelineStep5 />} />
+          <Route path="/pipeline/approval"        element={<PipelineStep6 />} />
+          <Route path="/pipeline/deployment"      element={<PipelineStep7 />} />
+          <Route path="/pipeline/post-deploy"     element={<PipelineStep8 />} />
           <Route path="/pipeline" element={<PipelineMonitorPage />} />
+          {/* IMPORTANT: this catch-all sits AFTER the wizard step routes so
+              `/pipeline/<uuid>/source-analysis` lands on PipelineStep2, not
+              here. */}
           <Route path="/pipeline/:runId" element={<PipelineStatusPage />} />
           <Route path="/audit" element={<SecurityAnalysisPage />} />
           <Route path="/audit/:runId" element={<AuditReportPage />} />

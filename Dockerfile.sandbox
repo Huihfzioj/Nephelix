@@ -32,6 +32,25 @@ RUN /opt/venv/bin/pip install --no-cache-dir \
 RUN curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
     | sh -s -- -b /usr/local/bin
 
+# ── Pre-bake the Trivy vulnerability + Java DBs ───────────────────────────
+# Why bake at image-build time:
+#   * On a fresh sandbox, trivy would otherwise download its main DB
+#     (~50 MB) from ghcr.io/aquasecurity/trivy-db at first scan.
+#   * That download (a) costs 30-60 s per pipeline run, (b) can fail
+#     when GHCR rate-limits or has a network blip, leading to silent
+#     "0 findings" results that look identical to "clean repo."
+# Baking once at build time gives every sandbox an offline-ready DB and
+# lets the scanner script enforce `TRIVY_SKIP_UPDATE=true` /
+# `TRIVY_SKIP_JAVA_DB_UPDATE=true` so we never depend on runtime network.
+# `--cache-dir /opt/helex/trivy-cache` writes the DBs to a stable path
+# we expose to the runtime via TRIVY_CACHE_DIR below.
+ENV TRIVY_CACHE_DIR=/opt/helex/trivy-cache
+RUN mkdir -p "$TRIVY_CACHE_DIR" && \
+    trivy --cache-dir "$TRIVY_CACHE_DIR" image --download-db-only --no-progress && \
+    trivy --cache-dir "$TRIVY_CACHE_DIR" image --download-java-db-only --no-progress && \
+    ls -lh "$TRIVY_CACHE_DIR" && \
+    trivy --cache-dir "$TRIVY_CACHE_DIR" --version
+
 RUN curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh \
     | sh -s -- -b /usr/local/bin
 
