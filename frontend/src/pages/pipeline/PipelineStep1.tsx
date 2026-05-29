@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { mockPipelineConfig } from '@/data/mockData';
 import { useNavigate } from 'react-router-dom';
 import {
   AlertCircle,
@@ -19,6 +18,7 @@ import {
   type PolicyResponse,
 } from '@/api/policyApi';
 import { listMyOrgs } from '@/api/settingsApi';
+import { apiClient } from '@/api/client';
 
 function parseTags(raw: string | undefined): Record<string, string> {
   if (!raw) return {};
@@ -71,17 +71,20 @@ function toUserPolicy(policy: PolicyResponse): UserPolicy {
 
 const PipelineStep1: React.FC = () => {
   const navigate = useNavigate();
-  const config = mockPipelineConfig;
   const { userId, orgId } = getAuthIds();
 
-  const [repoUrl, setRepoUrl] = useState(config.repositoryUrl);
-  const [cloudPref, setCloudPref] = useState<'aws' | 'gcp' | 'azure'>(config.cloudPreference);
+  const [repoUrl, setRepoUrl] = useState('');
+  const [cloudPref, setCloudPref] = useState<'aws' | 'gcp' | 'azure'>('aws');
   const [orgName, setOrgName] = useState('Organization');
   const [obligatoryPolicies, setObligatoryPolicies] = useState<OrganizationPolicy[]>([]);
   const [optionalPolicies, setOptionalPolicies] = useState<OrganizationPolicy[]>([]);
   const [userPolicies, setUserPolicies] = useState<UserPolicy[]>([]);
   const [policiesLoading, setPoliciesLoading] = useState(true);
   const [policiesError, setPoliciesError] = useState<string | null>(null);
+  // Pipeline-start state (separate from policy loading so a slow policies
+  // request can't block the user from kicking off a run).
+  const [starting, setStarting] = useState(false);
+  const [startError, setStartError] = useState<string | null>(null);
 
   useEffect(() => { window.scrollTo(0, 0); }, []);
 
@@ -311,18 +314,51 @@ const PipelineStep1: React.FC = () => {
         </div>
       </div>
 
+      {startError && (
+        <div className="mb-3 flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
+          <AlertCircle className="w-4 h-4" />
+          <span>{startError}</span>
+        </div>
+      )}
+
       <div className="flex items-center justify-between">
         <button
           onClick={() => navigate('/dashboard')}
           className="px-6 py-2.5 rounded-lg text-sm font-medium text-muted-foreground hover:bg-gray-100 transition-colors"
+          disabled={starting}
         >
           Cancel
         </button>
         <button
-          onClick={() => { window.scrollTo(0, 0); navigate('/pipeline/source-analysis'); }}
-          className="nephele-gradient-cta text-white px-8 py-3 rounded-full font-semibold shadow-lg hover:brightness-110 transition-all flex items-center gap-2"
+          onClick={async () => {
+            const url = repoUrl.trim();
+            if (!url) {
+              setStartError('Enter a GitHub repository URL first.');
+              return;
+            }
+            setStartError(null);
+            setStarting(true);
+            try {
+              // Backend kicks off the full LangGraph pipeline run; we get
+              // back the run_id and switch the wizard into "tracking a
+              // live run" mode by routing every subsequent step under
+              // /pipeline/:runId/...
+              const res = await apiClient.startPipeline(url, cloudPref);
+              window.scrollTo(0, 0);
+              navigate(`/pipeline/${res.run_id}/source-analysis`);
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : 'Failed to start pipeline.';
+              setStartError(`${msg} — is the API reachable?`);
+            } finally {
+              setStarting(false);
+            }
+          }}
+          disabled={starting || !repoUrl.trim()}
+          className="nephele-gradient-cta text-white px-8 py-3 rounded-full font-semibold shadow-lg hover:brightness-110 transition-all flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
         >
-          Start Analysis <ChevronRight className="w-4 h-4" />
+          {starting
+            ? (<><Loader2 className="w-4 h-4 animate-spin" /> Starting…</>)
+            : (<>Start Analysis <ChevronRight className="w-4 h-4" /></>)}
         </button>
       </div>
     </div>

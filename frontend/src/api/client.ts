@@ -10,11 +10,268 @@ export interface PipelineResponse {
 
 export interface PipelineStatusResponse {
   run_id: string;
+  // The repo the run is analysing — exposed so per-step views can resume
+  // purely from the run_id in the URL (no need to re-pass the URL through
+  // wizard state).
+  repo_url?: string | null;
+  // status vocabulary:
+  //   pending / running / completed / failed / blocked
+  //   awaiting_architecture_approval — paused after architecture_proposer
+  //   awaiting_approval               — paused at human_approval gate (post-IaC)
   status: string;
   stage: string;
+  // Legacy summary (kept for back-compat with code that only consumed
+  // primary_language/frameworks/architecture_type/exposed_ports).
   architecture?: Record<string, unknown>;
+  // Full serialised ArchitectureReport — services, edges, dependencies,
+  // external services, route table, etc.  Step 3 of the wizard uses this
+  // to render the real topology.
+  architecture_report?: ArchitectureReportPayload | null;
   security_summary?: Record<string, unknown>;
+  // Findings the pipeline's `source_security_scan` node produced. Step 2
+  // of the wizard renders these instead of firing a separate scan.
+  source_audit_report?: AuditReportPayload | null;
+  // Findings the pipeline's `iac_security_scan` / `security_compliance`
+  // node produced. Step 5 renders these.
+  iac_audit_report?: AuditReportPayload | null;
+  // The architecture_proposer's frozen DeploymentArchitecture.  Lets
+  // Step 3 of the wizard render the locked decisions for user review.
+  proposed_architecture?: Record<string, unknown> | null;
   error?: string;
+}
+
+/** Pydantic-serialised `ArchitectureReport`. */
+export interface ArchitectureReportPayload {
+  // Stack
+  languages?: string[];
+  primary_language?: string;
+  frameworks?: Record<string, string>;
+  package_managers?: Record<string, string>;
+  runtime_versions?: Record<string, string>;
+  architecture_type?: string;
+  build_tool?: string;
+
+  // Topology
+  services?: ArchitectureServicePayload[];
+  services_edges?: ArchitectureEdgePayload[];
+  services_workload_profiles?: ArchitectureWorkloadProfilePayload[];
+  external_services?: ArchitectureExternalServicePayload[];
+  messaging_topology?: Array<Record<string, unknown>>;
+
+  // Dependencies — backend serialises EITHER:
+  //   * nested by ecosystem: { python: { flask: "1.0" }, javascript: { react: "18" } }
+  //   * flat fallback:       { flask: "1.0", react: "18", … }
+  dependencies?: Record<string, string | Record<string, string>>;
+
+  // Env vars
+  required_env_vars?: string[];
+  Optional_env_vars?: string[];
+  secret_env_vars?: string[];
+  config_env_vars?: string[];
+  review_env_vars?: string[];
+
+  // HTTP / routes / ingress
+  route_table?: ArchitectureRoutePayload[];
+  ingress_routes?: ArchitectureIngressRoutePayload[];
+
+  // Storage / config / network primitives
+  storage_specs?: ArchitectureStorageSpecPayload[];
+  config_specs?: Array<Record<string, unknown>>;
+  volume_mounts?: string[];
+
+  // Container / build
+  exposed_ports?: number[];
+  has_dockerfile?: boolean;
+  has_compose?: boolean;
+  has_helm_chart?: boolean;
+  has_terraform?: boolean;
+  base_image?: string;
+  dockerfile_path?: string;
+  compose_path?: string;
+  container_registry?: string;
+  entry_point?: string;
+  start_command?: string;
+  build_command?: string;
+  build_output_dir?: string;
+  health_endpoint?: string | null;
+  health_port?: number;
+
+  // CI/CD
+  ci_cd_platform?: string;
+  ci_cd_config_path?: string;
+  deployment_target?: string;
+
+  // Scaling
+  enable_hpa?: boolean;
+  hpa_min_replicas?: number;
+  hpa_max_replicas?: number;
+  min_replicas?: number;
+
+  // Phase-2 detections (every resolver's output)
+  required_cloud_resources?: ArchitectureCloudResourcePayload[];
+  domain_requirements?: ArchitectureDomainPayload[];
+  observability_backends?: ArchitectureObservabilityBackendPayload[];
+  auth_providers?: ArchitectureAuthProviderPayload[];
+  feature_flag_backends?: ArchitectureFeatureFlagBackendPayload[];
+  workflows?: ArchitectureWorkflowPayload[];
+  data_integrations?: ArchitectureDataIntegrationPayload[];
+  secrets_backend?: string;
+  compliance_signals?: ArchitectureComplianceSignalsPayload;
+
+  // Catch-all so we tolerate fields the backend adds later.
+  [key: string]: unknown;
+}
+
+export interface ArchitectureWorkloadProfilePayload {
+  service_name: string;
+  workload_type?: string;
+  estimated_qps?: number;
+  in_degree?: number;
+  out_degree?: number;
+  criticality_score?: number;
+  is_bottleneck?: boolean;
+  is_hot_path?: boolean;
+  recommended_replicas?: number;
+  recommended_cpu?: string;
+  recommended_memory?: string;
+  notes?: string;
+}
+
+export interface ArchitectureRoutePayload {
+  service_name: string;
+  method?: string;
+  path: string;
+  file?: string;
+  line?: number;
+  is_health?: boolean;
+  registered?: boolean;
+}
+
+export interface ArchitectureIngressRoutePayload {
+  path: string;
+  service_name: string;
+  service_port: number;
+  protocols?: string[];
+  tls_enabled?: boolean;
+  auth_required?: boolean;
+}
+
+export interface ArchitectureStorageSpecPayload {
+  service_name: string;
+  mount_path: string;
+  size?: string;
+  storage_class?: string;
+  access_mode?: string;
+  retention_on_delete?: boolean;
+}
+
+export interface ArchitectureCloudResourcePayload {
+  kind: string;
+  name: string;
+  used_by_services?: string[];
+  iam_actions?: string[];
+  properties?: Record<string, string>;
+  references?: Array<Record<string, unknown>>;
+}
+
+export interface ArchitectureDomainPayload {
+  host: string;
+  sources?: string[];
+  needs_tls?: boolean;
+}
+
+export interface ArchitectureObservabilityBackendPayload {
+  kind: string;
+  needs_collector?: boolean;
+  needs_sidecar?: boolean;
+  references?: Array<Record<string, unknown>>;
+}
+
+export interface ArchitectureAuthProviderPayload {
+  provider: string;
+  is_cloud_native?: boolean;
+  references?: Array<Record<string, unknown>>;
+}
+
+export interface ArchitectureFeatureFlagBackendPayload {
+  provider: string;
+  needs_relay?: boolean;
+  references?: Array<Record<string, unknown>>;
+}
+
+export interface ArchitectureWorkflowPayload {
+  kind: string;
+  name: string;
+  file: string;
+  states?: number;
+}
+
+export interface ArchitectureDataIntegrationPayload {
+  kind: string;
+  requires_provisioning?: boolean;
+  references?: Array<Record<string, unknown>>;
+}
+
+export interface ArchitectureComplianceSignalsPayload {
+  pii_detected?: boolean;
+  pii_fields?: string[];
+  hipaa_indicated?: boolean;
+  region_pins?: string[];
+}
+
+export interface ArchitectureServicePayload {
+  name: string;
+  path?: string;
+  language?: string;
+  framework?: string;
+  exposed_ports?: number[];
+  health_port?: number;
+  health_endpoint?: string;
+  start_command?: string;
+  build_command?: string;
+  build_output_dir?: string;
+  kind?: string;          // ServiceKind enum string
+  dependencies?: Record<string, string>;
+  [key: string]: unknown;
+}
+
+export interface ArchitectureEdgePayload {
+  service_from: string;
+  service_to: string;
+  protocol?: string;
+  frequency_per_sec?: number;
+  is_critical?: boolean;
+  communication_pattern?: string;
+  [key: string]: unknown;
+}
+
+export interface ArchitectureExternalServicePayload {
+  type: string;
+  name: string;
+  version?: string;
+  subtype?: string;
+  source?: string;
+  [key: string]: unknown;
+}
+
+/**
+ * Server-side shape of `audit_report` exposed by /pipeline/status.
+ * Schema mirrors `AuditReport` in pipeline_state.py.  `findings` arrays
+ * are passed as untyped dicts because the backend AuditReport stores
+ * them as `list[dict]` — each step that consumes them adapts to its
+ * preferred shape (SecurityFindings UI, IaCFinding cards, etc.).
+ */
+export interface AuditReportPayload {
+  /** Per-scanner soft failures from this run.  When non-empty, the UI
+   *  should render a banner like "Trivy didn't complete cleanly — N
+   *  findings shown may be incomplete" so a 0-findings result with a
+   *  scanner crash doesn't read as "clean repo." */
+  scanner_warnings?: string[];
+  fixable_findings:   SecurityScanFinding[];
+  unfixable_findings: SecurityScanFinding[];
+  critical_count:     number;
+  high_count:         number;
+  compliance_passed:  boolean;
 }
 
 export interface TerraformResponse {
@@ -139,6 +396,22 @@ class ApiClient {
 
   async approvePipeline(runId: string, payload: ApprovalPayload): Promise<Record<string, unknown>> {
     const response = await this.instance.post(`/pipeline/approval/${runId}`, payload);
+    return response.data;
+  }
+
+  /**
+   * Approve or reject the proposed architecture at Step 3 of the wizard.
+   * On approval the backend resumes the tail pipeline (artifact_generator
+   * → iac_generator → … → finops); on rejection the run is cancelled.
+   */
+  async approveArchitecture(
+    runId: string,
+    payload: ApprovalPayload,
+  ): Promise<Record<string, unknown>> {
+    const response = await this.instance.post(
+      `/pipeline/architecture-approval/${runId}`,
+      payload,
+    );
     return response.data;
   }
 

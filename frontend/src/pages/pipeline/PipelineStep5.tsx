@@ -1,9 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import { mockIaCAudit } from '@/data/mockData';
-import { useNavigate } from 'react-router-dom';
-import { ChevronRight, ChevronDown, ChevronUp, Shield, Container, FileCheck, Code, Check, X } from 'lucide-react';
+import { useNavigate, useParams } from 'react-router-dom';
+import { AlertCircle, ChevronRight, ChevronDown, ChevronUp, Shield, Container, FileCheck, Code, Check, X, Loader2 } from 'lucide-react';
 import { CodeBlock } from '@/components/shared/CodeBlock';
 import type { IaCFinding } from '@/types/pipeline-ui';
+import { usePipelineRun } from '@/hooks/usePipelineRun';
 
 const severityColor: Record<string, string> = {
   CRITICAL: 'bg-destructive/10 text-destructive border-destructive/20',
@@ -14,6 +15,8 @@ const severityColor: Record<string, string> = {
 
 const PipelineStep5: React.FC = () => {
   const navigate = useNavigate();
+  const { runId } = useParams<{ runId: string }>();
+  const { data: runData, loading: runLoading, error: runError } = usePipelineRun(runId);
   const audit = mockIaCAudit;
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const allFindings = [...audit.checkov.findings, ...audit.trivy.findings];
@@ -23,6 +26,37 @@ const PipelineStep5: React.FC = () => {
   const [revealed, setRevealed] = useState<Set<string>>(new Set());
 
   useEffect(() => { window.scrollTo(0, 0); }, []);
+
+  if (!runId) {
+    return (
+      <div className="max-w-2xl mx-auto py-20 text-center space-y-4">
+        <AlertCircle className="w-10 h-10 text-orange-500 mx-auto" />
+        <h1 className="text-xl font-semibold">No pipeline run selected</h1>
+        <button
+          onClick={() => navigate('/pipeline/start')}
+          className="nephele-gradient-cta text-white px-6 py-2.5 rounded-full font-semibold"
+        >
+          Go to Step 1
+        </button>
+      </div>
+    );
+  }
+  if (runError) {
+    return (
+      <div className="max-w-2xl mx-auto py-20 text-center space-y-4">
+        <AlertCircle className="w-10 h-10 text-red-500 mx-auto" />
+        <p className="text-sm text-muted-foreground">{runError}</p>
+      </div>
+    );
+  }
+  if (runLoading && !runData) {
+    return (
+      <div className="max-w-2xl mx-auto py-20 text-center space-y-4">
+        <Loader2 className="w-10 h-10 text-accent mx-auto animate-spin" />
+        <p className="text-sm text-muted-foreground">Loading pipeline run…</p>
+      </div>
+    );
+  }
 
   const setAction = (id: string, action: IaCFinding['userAction']) => {
     setFindings(prev => prev.map(f => f.id === id ? { ...f, userAction: action } : f));
@@ -43,6 +77,34 @@ const PipelineStep5: React.FC = () => {
         <h1 className="text-2xl font-bold text-foreground">IaC Security & Compliance</h1>
         <p className="text-sm text-muted-foreground mt-1">Infrastructure security audit results</p>
       </div>
+
+      {runData?.iac_audit_report ? (
+        <div className="rounded-lg border border-accent/20 bg-accent/5 px-4 py-3 text-sm text-foreground flex items-start gap-2">
+          <Shield className="w-4 h-4 mt-0.5 text-accent" />
+          <span>
+            Showing IaC audit results from the live pipeline run.
+            <span className="ml-2 text-muted-foreground">
+              {runData.iac_audit_report.fixable_findings.length} fixable ·
+              {' '}{runData.iac_audit_report.unfixable_findings.length} unfixable ·
+              compliance <strong>{runData.iac_audit_report.compliance_passed ? 'PASSED' : 'FAILED'}</strong>.
+            </span>
+            <span className="block text-xs text-muted-foreground mt-1">
+              The grouped per-tool breakdown (Checkov / Trivy / OPA) shown below is a placeholder until the backend
+              tags each finding by source tool.
+            </span>
+          </span>
+        </div>
+      ) : (
+        <div className="rounded-lg border border-orange-200 bg-orange-50 px-4 py-3 text-sm text-orange-700 flex items-start gap-2">
+          <AlertCircle className="w-4 h-4 mt-0.5" />
+          <span>
+            <strong>Awaiting pipeline stage.</strong> The IaC security audit runs after Terraform generation —
+            current pipeline stage is <span className="font-mono">{runData?.stage || 'queued'}</span>.
+            Results will appear here once <span className="font-mono">iac_security_scan</span> finishes for run{' '}
+            <span className="font-mono">{runId.slice(0, 8)}</span>.
+          </span>
+        </div>
+      )}
 
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
         <SummaryCard icon={<Shield className="w-5 h-5" />} label="Checkov" value={`${audit.checkov.failed} findings`} detail={`${audit.checkov.totalChecks} checks run`} />
@@ -103,11 +165,11 @@ const PipelineStep5: React.FC = () => {
       )}
 
       <div className="flex items-center justify-between">
-        <button onClick={() => { window.scrollTo(0, 0); navigate('/pipeline/terraform'); }} className="px-6 py-2.5 rounded-lg text-sm font-medium text-muted-foreground hover:bg-gray-100 transition-colors">
+        <button onClick={() => { window.scrollTo(0, 0); navigate(`/pipeline/${runId}/terraform`); }} className="px-6 py-2.5 rounded-lg text-sm font-medium text-muted-foreground hover:bg-gray-100 transition-colors">
           Back
         </button>
         <button
-          onClick={() => { window.scrollTo(0, 0); navigate('/pipeline/approval'); }}
+          onClick={() => { window.scrollTo(0, 0); navigate(`/pipeline/${runId}/approval`); }}
           className="nephele-gradient-cta text-white px-8 py-3 rounded-full font-semibold shadow-lg hover:brightness-110 transition-all flex items-center gap-2"
         >
           Proceed to Approval <ChevronRight className="w-4 h-4" />

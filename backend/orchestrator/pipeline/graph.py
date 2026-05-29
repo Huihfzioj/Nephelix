@@ -35,30 +35,67 @@ migration           = MigrationAgent()
 # ── Sandbox lifecycle nodes ───────────────────────────────────────────────────
 
 async def setup_sandbox(state: PipelineState) -> dict:
-    """Create sandbox once, store in state for parallel branches to share."""
+    """Create sandbox once, store in state for parallel branches to share.
+
+    IMPORTANT: this used to call `await vcs.sandbox(...).__aenter__()` and
+    rely on `cleanup_sandbox` to call `__aexit__`.  That had a Python
+    lifetime bug: the `_AsyncGeneratorContextManager` returned by
+    `vcs.sandbox()` only lived as a temporary expression — once we
+    extracted its yielded value, the CM had no remaining references and
+    Python garbage-collected it.  GC ran the generator's `finally:`
+    block, which calls `vcs.destroy()` — tearing down the container
+    seconds after we opened it, BEFORE source_security_scan could touch
+    it ("Cannot access sandbox: no active container").
+
+    Fix: inline the three lifecycle steps (ensure_resource_group / clone
+    / verify) directly so there's no async context manager hanging
+    around.  Teardown is `vcs.destroy()` in cleanup_sandbox.
+    """
+    import logging
     from backend.vcs_adapter.github import GitHubAdapter
     from backend.shared.config import settings
-    
+
+    log = logging.getLogger(__name__)
     vcs = GitHubAdapter(settings.GITHUB_TOKEN)
-    # Enter the sandbox context and store it in state
-    sandbox_context = await vcs.sandbox(state.repo_url, settings.GITHUB_TOKEN).__aenter__()
-    
+
+    vcs.ensure_resource_group()
+    if not vcs.clone(state.repo_url, settings.GITHUB_TOKEN):
+        raise RuntimeError(f"Failed to clone repository {state.repo_url}")
+    if not vcs.verify():
+        # Best-effort destroy so a partial sandbox isn't left running.
+        try:
+            vcs.destroy()
+        except Exception as exc:
+            log.warning("[pipeline] partial sandbox destroy after verify-fail: %s", exc)
+        raise RuntimeError("Sandbox verification failed after clone")
+
+    log.info("[pipeline] sandbox ready (container=%s)", vcs.container_name)
     return {
-        "vcs_adapter": sandbox_context,
-        "sandbox_created": True
+        "vcs_adapter": vcs,
+        "sandbox_created": True,
     }
 
 
 async def cleanup_sandbox(state: PipelineState) -> dict:
-    """Destroy sandbox after both parallel branches complete."""
+    """Destroy sandbox after both parallel branches complete.
+
+    Calls `vcs.destroy()` directly — pairs with the inline lifecycle
+    setup in `setup_sandbox`.  Failures are logged but swallowed so a
+    teardown blip doesn't fail the whole pipeline.
+    """
+    import logging
+    log = logging.getLogger(__name__)
+
     if state.vcs_adapter:
         try:
-            await state.vcs_adapter.__aexit__(None, None, None)
+            state.vcs_adapter.destroy()
+            log.info(
+                "[pipeline] sandbox destroyed (container=%s)",
+                getattr(state.vcs_adapter, "container_name", "?"),
+            )
         except Exception as e:
-            import logging
-            logger = logging.getLogger(__name__)
-            logger.error(f"[pipeline] sandbox cleanup error: {e}")
-    
+            log.error("[pipeline] sandbox cleanup error: %s", e, exc_info=True)
+
     return {"sandbox_created": False}
 
 
@@ -88,6 +125,55 @@ async def set_architecture_rejected(state: PipelineState) -> dict:
 async def increment_iac_attempt(state: PipelineState) -> dict:
     """Bumps the attempt counter before retrying IaC generation."""
     return {"iac_generation_attempts": state.iac_generation_attempts + 1}
+
+def build_tail_pipeline() -> StateGraph:
+    """The "post-architecture-approval" portion of the pipeline.
+
+    Starts at `artifact_generator` (the first node downstream of the
+    architecture gate) and runs through to `finops`.  Used by the
+    `/architecture-approval/{run_id}` endpoint to resume the wizard's
+    Step 3 → Step 4 transition after the user validates the proposed
+    architecture.
+
+    Why a separate graph: the main `build_pipeline` graph routes via
+    `architecture_approval` → END when `architecture_approved` is False.
+    To continue from there in vanilla LangGraph without checkpointing we
+    just invoke a graph whose entry point is `artifact_generator`,
+    passing the same `PipelineState` we paused on (with
+    `architecture_approved=True` set).
+    """
+    graph = StateGraph(PipelineState)
+
+    graph.add_node("artifact_generator",   artifact_generator.run)
+    graph.add_node("iac_generator",        iac_generator.run)
+    graph.add_node("iac_security_scan",    security_compliance.run)
+    graph.add_node("human_approval",       human_approval_gate)
+    graph.add_node("observability",        observability.run)
+    graph.add_node("finops",               finops.run)
+
+    graph.set_entry_point("artifact_generator")
+
+    graph.add_edge("artifact_generator", "iac_generator")
+    graph.add_conditional_edges(
+        "iac_generator",
+        should_continue_after_iac_generator,
+        {"continue": "iac_security_scan", "exhausted": END},
+    )
+    graph.add_conditional_edges(
+        "iac_security_scan",
+        should_continue_after_iac_security,
+        {"continue": "human_approval", "retry": "iac_generator", "exhausted": END},
+    )
+    graph.add_conditional_edges(
+        "human_approval",
+        route_after_approval,
+        {"approved": "observability", "rejected": END},
+    )
+    graph.add_edge("observability", "finops")
+    graph.add_edge("finops",        END)
+
+    return graph.compile()
+
 
 def build_pipeline() -> StateGraph:
     graph = StateGraph(PipelineState)
