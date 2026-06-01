@@ -58,6 +58,23 @@ def _run_semgrep(target_dir):
     """Run semgrep with our edge rules.  Returns (parsed_dict, error)."""
     t0 = time.time()
     try:
+        # IMPORTANT: exclude the dep-install dirs created by scip_index.py
+        # (`.scip_pyenv`, `node_modules`, `.go/pkg`, etc.).  Otherwise semgrep
+        # happily matches the gRPC / requests / express library source itself
+        # — e.g. `def secure_channel(target, ...)` inside the installed grpc
+        # package matches our `grpc.secure_channel($TARGET)` rule, polluting
+        # findings with library code that has nothing to do with the service
+        # actually calling out to another service.  Also skip common build
+        # artefact dirs that shouldn't carry app-level edges.
+        _excludes = [
+            ".scip_pyenv", "node_modules", ".npm", "vendor",
+            ".go", ".gradle", ".m2", "target", "build", "dist",
+            "__pycache__", ".venv", "venv", ".tox",
+            "test", "tests", "__tests__", "testdata",
+        ]
+        _excl_args = []
+        for _e in _excludes:
+            _excl_args.extend(["--exclude", _e])
         r = subprocess.run(
             [
                 "semgrep", "--config", RULES_DIR,
@@ -65,6 +82,7 @@ def _run_semgrep(target_dir):
                 "--no-git-ignore",
                 "--metrics", "off",
                 "--disable-version-check",
+                *_excl_args,
                 target_dir,
             ],
             capture_output=True, timeout=SEMGREP_TIMEOUT, check=False,
@@ -129,6 +147,34 @@ def _extract_findings(semgrep_doc):
                 break
 
         snippet = extra.get("lines") or ""
+
+        # WORKAROUND for semgrep's `requires login` placeholder.  When
+        # semgrep runs unauthenticated, registry-rule output replaces
+        # the matched line text with the literal string "requires login"
+        # for the `extra.lines` field — observed for ALL findings in
+        # microservices-demo (sample: ['requires login', ...] dumped by
+        # the host's Shape M diagnostic).  Without the real source text:
+        #   * `url_value` salvage below can't find a quoted URL or
+        #     env-var pattern.
+        #   * Downstream host-side resolvers (edge_resolver,
+        #     Shape M snippet→identifier) have nothing to match against.
+        # Same fix the trivy/semgrep scan already applies via its own
+        # `_read_snippet` helper — read the lines straight from /repo.
+        if snippet.strip().lower() == "requires login" or not snippet:
+            _file = r.get("path") or ""
+            _start = (r.get("start") or {}).get("line", 0) or 0
+            _end   = (r.get("end")   or {}).get("line", _start) or _start
+            if _file and _start > 0:
+                _fp = _file if _file.startswith("/") else os.path.join("/repo", _file)
+                try:
+                    with open(_fp, "r", encoding="utf-8",
+                              errors="replace") as _fh:
+                        _lines = _fh.readlines()
+                    _lo = max(0, _start - 1)
+                    _hi = min(len(_lines), max(_end, _start) + 1)
+                    snippet = "".join(_lines[_lo:_hi]).rstrip("\n")
+                except Exception:
+                    snippet = ""
 
         # Fallback: if no metavar value resolved, salvage a target token
         # from the matched source line — a quoted URL/host or an env-var

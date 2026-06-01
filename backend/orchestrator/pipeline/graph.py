@@ -20,6 +20,7 @@ from backend.orchestrator.pipeline.conditions import (
     route_after_approval,
     route_after_architecture_proposer,
     route_after_architecture_approval,
+    route_artifact_step,
 )
 code_intelligence = CodeIntelligenceAgent()
 iac_generator = IacGeneratorAgent()
@@ -119,6 +120,68 @@ async def architecture_approval_gate(state: PipelineState) -> dict:
     return {"status": "awaiting_approval"}
 
 
+async def use_existing_artifacts(state: PipelineState) -> dict:
+    """Adopt deployable artifacts the repo already ships, bypassing the
+    artifact_generator entirely.
+
+    Triggered by `route_after_architecture_*` when the architecture report
+    indicates `has_dockerfile` AND (`has_kubernetes_manifests` OR
+    `has_helm_chart`).  Building IaCOutput from existing artifacts keeps
+    operator intent intact and skips a slow LLM-driven synthesis pass.
+
+    Reads from `state.architecture_report`:
+      * `kubernetes_manifests` — {basename: yaml_content} populated by
+        code_intelligence._load_existing_k8s_manifests when the repo
+        ships its own manifests
+      * Dockerfile content per service is intentionally NOT read here —
+        the iac_generator already inspects `report.has_dockerfile` and
+        per-service Dockerfile paths when constructing image builds; we
+        don't need to inline the bytes.
+    """
+    import logging
+    from backend.shared.schemas.pipeline_state import IaCOutput
+
+    log = logging.getLogger(__name__)
+    report = state.architecture_report
+
+    prev = state.iac_output or IaCOutput()
+    k8s_manifests: dict[str, str] = {}
+    helm_chart: dict[str, str] = {}
+
+    if report is not None:
+        raw_k8s = getattr(report, "kubernetes_manifests", None) or {}
+        if isinstance(raw_k8s, dict):
+            # When the repo ships a Helm chart, the manifest content is
+            # Helm-templated YAML (`{{ .Values.X }}`).  Route those to
+            # `helm_chart` so downstream consumers know they need
+            # rendering via `helm template`.  Heuristic: any file whose
+            # content includes `{{ ` is a Helm template; a plain
+            # apiVersion/kind YAML is a concrete manifest.
+            for fname, content in raw_k8s.items():
+                cs = str(content)
+                if "{{ " in cs or "{{- " in cs or "{{." in cs:
+                    helm_chart[fname] = cs
+                else:
+                    k8s_manifests[fname] = cs
+
+    out = IaCOutput(
+        dockerfiles=prev.dockerfiles,        # nothing to add — iac_generator
+        dockerfile=prev.dockerfile,           #   reads dockerfile_path directly
+        k8s_manifests=k8s_manifests or prev.k8s_manifests,
+        helm_chart=helm_chart or prev.helm_chart,
+        terraform_files=prev.terraform_files,
+        terraform_script=prev.terraform_script,
+        validation_passed=prev.validation_passed,
+    )
+
+    log.info(
+        "[pipeline] use_existing_artifacts: adopted %d K8s manifest(s) + "
+        "%d Helm template(s) from repo, skipping artifact_generator",
+        len(k8s_manifests), len(helm_chart),
+    )
+    return {"iac_output": out}
+
+
 async def set_architecture_rejected(state: PipelineState) -> dict:
     return {"status": "failed", "error": "Proposed deployment architecture rejected."}
 
@@ -144,16 +207,27 @@ def build_tail_pipeline() -> StateGraph:
     """
     graph = StateGraph(PipelineState)
 
-    graph.add_node("artifact_generator",   artifact_generator.run)
-    graph.add_node("iac_generator",        iac_generator.run)
-    graph.add_node("iac_security_scan",    security_compliance.run)
-    graph.add_node("human_approval",       human_approval_gate)
-    graph.add_node("observability",        observability.run)
-    graph.add_node("finops",               finops.run)
+    graph.add_node("artifact_generator",     artifact_generator.run)
+    graph.add_node("use_existing_artifacts", use_existing_artifacts)
+    graph.add_node("iac_generator",          iac_generator.run)
+    graph.add_node("iac_security_scan",      security_compliance.run)
+    graph.add_node("human_approval",         human_approval_gate)
+    graph.add_node("observability",          observability.run)
+    graph.add_node("finops",                 finops.run)
 
-    graph.set_entry_point("artifact_generator")
+    # Conditional entry: same artifact gating as the main pipeline so a
+    # resumed run (post-approval) doesn't synthesize new Dockerfiles /
+    # manifests when the repo already ships them.
+    graph.set_conditional_entry_point(
+        route_artifact_step,
+        {
+            "synthesize":   "artifact_generator",
+            "use_existing": "use_existing_artifacts",
+        },
+    )
 
-    graph.add_edge("artifact_generator", "iac_generator")
+    graph.add_edge("artifact_generator",     "iac_generator")
+    graph.add_edge("use_existing_artifacts", "iac_generator")
     graph.add_conditional_edges(
         "iac_generator",
         should_continue_after_iac_generator,
@@ -184,6 +258,7 @@ def build_pipeline() -> StateGraph:
     graph.add_node("source_security_scan", source_security_scan.run)
     graph.add_node("cleanup_sandbox",      cleanup_sandbox)
     graph.add_node("artifact_generator",   artifact_generator.run)
+    graph.add_node("use_existing_artifacts", use_existing_artifacts)
     graph.add_node("iac_generator",        iac_generator.run)
     graph.add_node("iac_security_scan",    security_compliance.run)
     graph.add_node("cloud_selector",       cloud_selector.run)
@@ -226,19 +301,33 @@ def build_pipeline() -> StateGraph:
     # ── Architecture proposer → optional approval → artifact generator ────────
     # Proposer freezes the deployment decisions BEFORE any synthesis runs,
     # so artifact_generator + iac_generator translate rather than infer.
+    # Three-way routing — both proposer-continue and approval-approved
+    # paths go through the same "synthesize vs use-existing" decision.
+    # Skipping artifact_generator when the repo already ships Dockerfile
+    # + (K8s manifests OR Helm chart) saves a slow LLM round-trip and
+    # preserves the operator's hand-written artifacts verbatim.
     graph.add_conditional_edges(
         "architecture_proposer",
         route_after_architecture_proposer,
-        {"continue": "artifact_generator", "await_approval": "architecture_approval"},
+        {
+            "synthesize":     "artifact_generator",
+            "use_existing":   "use_existing_artifacts",
+            "await_approval": "architecture_approval",
+        },
     )
     graph.add_conditional_edges(
         "architecture_approval",
         route_after_architecture_approval,
-        {"approved": "artifact_generator", "rejected": END},
+        {
+            "synthesize":   "artifact_generator",
+            "use_existing": "use_existing_artifacts",
+            "rejected":     END,
+        },
     )
 
-    # ── Artifact generator → IaC (Terraform) generator ────────────────────────
-    graph.add_edge("artifact_generator", "iac_generator")
+    # ── Both artifact paths converge at iac_generator ─────────────────────────
+    graph.add_edge("artifact_generator",     "iac_generator")
+    graph.add_edge("use_existing_artifacts", "iac_generator")
 
     # ── iac_generator → exhausted or iac security ────────────────────────────
     graph.add_conditional_edges(

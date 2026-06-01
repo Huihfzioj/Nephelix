@@ -572,6 +572,29 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
         # ── Candidate registry keyed by directory path ────────────────────────
         candidates: dict[str, dict[str, Any]] = {}
 
+        # Path leaf names that almost never identify a service.  When we
+        # land on one, walk up until we hit a meaningful parent.
+        # Real-world hit: microservices-demo's `src/cartservice/src/` →
+        # leaf "src" became the service name, leaving the cart service
+        # nameless and downstream (image plans, node affinity, edges)
+        # all using "src" as the identifier.
+        _GENERIC_LEAVES = {
+            "src", "lib", "app", "server", "service", "main", "cmd",
+            "internal", "pkg", "client", "core",
+        }
+
+        def _name_from_path(path: str) -> str:
+            if path in ("", ".", "/"):
+                return "root"
+            parts = [p for p in path.replace("\\", "/").split("/") if p]
+            # Walk leaf → root, take the first non-generic segment.
+            for seg in reversed(parts):
+                if seg.lower() not in _GENERIC_LEAVES:
+                    return seg
+            # All segments were generic — fall back to leaf so the service
+            # at least has a name.  Cannot dedup, but no worse than before.
+            return parts[-1] if parts else "root"
+
         def _add(path: str, *, source: str, name: str = "",
                  manifest: str = "", language: str = "",
                  has_dockerfile: bool = False) -> None:
@@ -585,7 +608,15 @@ def build_tools(repo_url: str, vcs: BaseVCSAdapter):
                 "language_hint": "",
             })
             if not info["name"]:
-                info["name"] = name or (os.path.basename(path) if path != "." else "root")
+                # If the caller passed a name that's itself generic
+                # (e.g. `os.path.basename("src/cartservice/src")` == "src"),
+                # walk the path to find a meaningful identifier.  This is
+                # the single source of truth for service naming and
+                # protects every caller of `_add` automatically.
+                if name and name.lower() not in _GENERIC_LEAVES:
+                    info["name"] = name
+                else:
+                    info["name"] = _name_from_path(path)
             if source and source not in info["sources"]:
                 info["sources"].append(source)
             if manifest and manifest not in info["manifest_files"]:

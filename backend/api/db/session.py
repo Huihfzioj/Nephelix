@@ -65,6 +65,28 @@ def init_db():
 
 def _run_migrations() -> None:
     _MIGRATIONS = [
+        # ── Pipeline runs (dashboard persistence) ─────────────────────────
+        """CREATE TABLE IF NOT EXISTS pipeline_runs (
+            id                    VARCHAR(36) PRIMARY KEY,
+            repo_url              VARCHAR(1024) NOT NULL,
+            repository_name       VARCHAR(255) NOT NULL,
+            org_id                VARCHAR(36),
+            user_id               VARCHAR(255) NOT NULL DEFAULT 'api_user',
+            cloud_provider        VARCHAR(50) NOT NULL DEFAULT 'aws',
+            policy_profile        VARCHAR(50) NOT NULL DEFAULT 'standard',
+            status                VARCHAR(50) NOT NULL DEFAULT 'pending',
+            stage                 VARCHAR(100) NOT NULL DEFAULT 'queued',
+            progress              INTEGER NOT NULL DEFAULT 0,
+            cost_estimate         FLOAT,
+            error                 TEXT,
+            artifacts_blob_prefix VARCHAR(512),
+            artifact_count        INTEGER NOT NULL DEFAULT 0,
+            created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            completed_at          TIMESTAMPTZ
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_pipeline_org_status ON pipeline_runs (org_id, status)",
+        "CREATE INDEX IF NOT EXISTS idx_pipeline_created_at ON pipeline_runs (created_at)",
         "ALTER TABLE cloud_accounts ADD COLUMN IF NOT EXISTS monthly_budget_usd FLOAT",
         """CREATE TABLE IF NOT EXISTS power_schedules (
             id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),

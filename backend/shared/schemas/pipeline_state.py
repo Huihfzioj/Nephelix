@@ -154,6 +154,47 @@ class CodeAnalysis(BaseModel):
     import_edge_count:      int = 0
     call_graph_edges:       int = 0
     cloud_sdk_call_count:   int = 0
+    # Shape-A cross-service edge signal (Phase 2): RPC-client type names
+    # this service references — e.g. `ProductCatalogServiceStub` (Python
+    # gRPC), `CartServiceClient` (Go gRPC), `RecommendationServiceGrpc`
+    # (Java).  SCIP-resolved at the symbol level (not text-matched), so
+    # variable-indirected calls like `grpc.Dial(svc.ProductCatalogServiceAddr)`
+    # produce the signal even when semgrep's `$TARGET` capture is empty.
+    # The host edge resolver maps these to target service names by
+    # stripping the type suffix and fuzzy-matching against `{service.name}`.
+    rpc_client_symbols:     list[str] = Field(default_factory=list)
+    # Shape-B/D cross-service edge signal: class-like external symbols
+    # grouped by their source package — { package: [ClassName, ...] }.
+    # The host edge resolver correlates each package against the
+    # `own_package` of every OTHER service in the report; a match means
+    # "this service imports a type defined inside that other service",
+    # which is a strong tight-coupling signal (monorepo shared types,
+    # vendored client SDKs, proto-generated stubs whose namespace lives
+    # in the producer service's tree).  Catches edges that semgrep and
+    # the route_finder miss because the call doesn't have a literal URL.
+    foreign_class_refs:     dict[str, list[str]] = Field(default_factory=dict)
+    # Shape-E pub/sub topic edges: topic-name string literals appearing
+    # in publish/subscribe contexts.  Format: { topic: {role, file, line} }
+    # where role ∈ {"pub", "sub", "both"}.  Host correlates publishers ↔
+    # subscribers of the same topic across services to derive directed
+    # messaging edges.  Cheap to collect (regex over source files); high
+    # precision because it requires the SAME topic on both ends.
+    topic_constants:        dict[str, dict] = Field(default_factory=dict)
+    # Per-service dependency-install diagnostics.  The Phase-2 indexer
+    # runs `pip install --target` / `go mod download` / `mvn dep:resolve`
+    # / `npm install` before SCIP itself, because scip-* resolvers need
+    # the deps to be importable to attribute symbols.  When this step
+    # fails or skips, SCIP returns near-empty data and downstream Shape
+    # A/B/D cross-service detectors starve.  These two fields surface
+    # what happened so the failure mode is debuggable without re-running
+    # the pipeline:
+    #   dep_install_duration_ms : wall-clock time spent on the dep step
+    #   dep_install_summary     : free-text status from the sandbox.
+    #     Examples: "pip ok (target=/repo/src/X/.scip_pyenv)",
+    #               "go mod timeout (90s)", "java toolchain missing: mvn",
+    #               "no-pyreq" (no requirements file present), "npm exit 1: ..."
+    dep_install_duration_ms: int = 0
+    dep_install_summary:    str = ""
 
 
 class DockerfileFacts(BaseModel):
