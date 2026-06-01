@@ -1,6 +1,7 @@
 import React from 'react';
 import { useNavigate } from 'react-router-dom';
 import { usePipelineStore } from '../store/pipelineStore';
+import { apiClient, type PipelineRunSummary } from '../api/client';
 import { mockPipelineRuns, type DemoPipelineRun, type DemoPipelineStatus } from '../data/mockData';
 import {
   Play,
@@ -173,22 +174,83 @@ const RunRow: React.FC<RunRowProps> = ({ run, onOpen }) => {
   );
 };
 
+// Map a backend status onto the demo status vocabulary the UI renders.
+const mapStatus = (status: string): DemoPipelineStatus => {
+  switch (status) {
+    case 'completed':
+      return 'completed';
+    case 'failed':
+      return 'failed';
+    case 'awaiting_approval':
+    case 'awaiting_architecture_approval':
+      return 'awaiting_approval';
+    case 'running':
+    case 'resuming':
+      return 'running';
+    default:
+      return 'pending';
+  }
+};
+
+const mapCloud = (provider: string): string => {
+  const p = (provider || '').toLowerCase();
+  if (p === 'gcp') return 'GCP';
+  if (p === 'azure') return 'Azure';
+  return 'AWS';
+};
+
+const summaryToRun = (r: PipelineRunSummary): DemoPipelineRun => ({
+  id: r.run_id,
+  repositoryName: r.repository_name || r.repo_url.split('/').pop() || r.repo_url,
+  repositoryUrl: r.repo_url,
+  status: mapStatus(r.status),
+  currentStep: r.stage,
+  startedAt: r.created_at ?? new Date().toISOString(),
+  progress: r.progress ?? 0,
+  cloudProvider: mapCloud(r.cloud_provider),
+  costEstimate: r.cost_estimate ?? undefined,
+});
+
 // ── Main page ────────────────────────────────────────────────────────────────
 
 const DashboardPage: React.FC = () => {
   const navigate = useNavigate();
   const { getAllRuns } = usePipelineStore();
 
-  // Prefer real runs from the store; fall back to demo data so the page is
-  // never blank on first load.
-  const realRuns = getAllRuns();
+  // Persisted runs fetched from the backend (survive refresh / restart).
+  const [persistedRuns, setPersistedRuns] = React.useState<PipelineRunSummary[] | null>(null);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const res = await apiClient.listPipelineRuns({ limit: 100 });
+        if (!cancelled) setPersistedRuns(res.runs);
+      } catch {
+        if (!cancelled) setPersistedRuns([]);
+      }
+    };
+    load();
+    // Refresh periodically so in-flight runs advance on the dashboard.
+    const interval = setInterval(load, 5000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, []);
+
+  // Prefer persisted runs from the backend; then any in-memory store runs;
+  // fall back to demo data so the page is never blank on first load.
+  const storeRuns = getAllRuns();
   const runs: DemoPipelineRun[] =
-    realRuns.length > 0
-      ? realRuns.map((r) => ({
+    persistedRuns && persistedRuns.length > 0
+      ? persistedRuns.map(summaryToRun)
+      : storeRuns.length > 0
+      ? storeRuns.map((r) => ({
           id: r.run_id,
           repositoryName: r.repo_url.split('/').pop() ?? r.repo_url,
           repositoryUrl: r.repo_url,
-          status: (r.status as DemoPipelineStatus) || 'pending',
+          status: mapStatus(r.status as string),
           currentStep: r.stage,
           startedAt: new Date().toISOString(),
           progress: r.status === 'completed' ? 100 : r.status === 'failed' ? 0 : 50,

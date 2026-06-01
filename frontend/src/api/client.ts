@@ -8,6 +8,33 @@ export interface PipelineResponse {
   message: string;
 }
 
+// A persisted pipeline run as returned by GET /pipeline/runs — drives the
+// dashboard's run list (survives page refresh / backend restart).
+export interface PipelineRunSummary {
+  run_id: string;
+  repo_url: string;
+  repository_name: string;
+  status: string;
+  stage: string;
+  progress: number;
+  cloud_provider: string;
+  policy_profile: string;
+  org_id?: string | null;
+  user_id: string;
+  cost_estimate?: number | null;
+  error?: string | null;
+  artifacts_blob_prefix?: string | null;
+  artifact_count: number;
+  created_at?: string | null;
+  updated_at?: string | null;
+  completed_at?: string | null;
+}
+
+export interface PipelineRunListResponse {
+  total: number;
+  runs: PipelineRunSummary[];
+}
+
 export interface PipelineStatusResponse {
   run_id: string;
   // The repo the run is analysing — exposed so per-step views can resume
@@ -386,6 +413,21 @@ class ApiClient {
 
   async getPipelineStatus(runId: string): Promise<PipelineStatusResponse> {
     const response = await this.instance.get<PipelineStatusResponse>(`/pipeline/status/${runId}`);
+    return response.data;
+  }
+
+  /** List persisted pipeline runs (newest first) for the dashboard. */
+  async listPipelineRuns(
+    params: { orgId?: string; userId?: string; status?: string; limit?: number } = {},
+  ): Promise<PipelineRunListResponse> {
+    const response = await this.instance.get<PipelineRunListResponse>('/pipeline/runs', {
+      params: {
+        org_id: params.orgId,
+        user_id: params.userId,
+        status: params.status,
+        limit: params.limit,
+      },
+    });
     return response.data;
   }
 

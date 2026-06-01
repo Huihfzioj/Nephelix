@@ -1,6 +1,58 @@
 from datetime import datetime
-from sqlalchemy import Column, String, Integer, DateTime, Boolean, Text, Index
+from sqlalchemy import Column, String, Integer, Float, DateTime, Boolean, Text, Index
 from backend.api.db.session import Base
+
+
+class PipelineRun(Base):
+    """
+    A deployment-pipeline run started from the wizard / API.
+
+    Row is created the moment a run_id is minted (POST /pipeline/run) so the
+    dashboard can show it immediately, and is updated through the run's
+    lifecycle (stage / status / progress).  The generated artifacts
+    (Dockerfiles, K8s manifests, Terraform) are uploaded to Azure Blob
+    Storage; `artifacts_blob_prefix` points at the folder that holds them.
+
+    DB migration is handled in db.session._run_migrations (CREATE TABLE IF
+    NOT EXISTS) for existing deployments.
+    """
+    __tablename__ = "pipeline_runs"
+
+    id              = Column(String(36), primary_key=True)          # the run_id
+    repo_url        = Column(String(1024), nullable=False)
+    repository_name = Column(String(255), nullable=False)
+
+    org_id          = Column(String(36),  nullable=True, index=True)
+    user_id         = Column(String(255), nullable=False, default="api_user")
+
+    cloud_provider  = Column(String(50),  nullable=False, default="aws")
+    policy_profile  = Column(String(50),  nullable=False, default="standard")
+
+    # Lifecycle. status vocabulary mirrors the in-memory store:
+    #   pending / running / completed / failed / blocked
+    #   awaiting_architecture_approval / awaiting_approval / resuming
+    status          = Column(String(50),  nullable=False, default="pending", index=True)
+    stage           = Column(String(100), nullable=False, default="queued")
+    progress        = Column(Integer,     nullable=False, default=0)
+
+    cost_estimate   = Column(Float,       nullable=True)
+    error           = Column(Text,        nullable=True)
+
+    # Where the run's artifacts live in blob storage, and how many were saved.
+    artifacts_blob_prefix = Column(String(512), nullable=True)
+    artifact_count        = Column(Integer,     nullable=False, default=0)
+
+    created_at   = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    updated_at   = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    completed_at = Column(DateTime, nullable=True)
+
+    __table_args__ = (
+        Index("idx_pipeline_org_status", "org_id", "status"),
+        Index("idx_pipeline_created_at", "created_at"),
+    )
+
+    def __repr__(self):
+        return f"<PipelineRun id={self.id} status={self.status} repo={self.repository_name}>"
 
 
 class Policy(Base):

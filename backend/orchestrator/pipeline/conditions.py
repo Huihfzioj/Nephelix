@@ -56,14 +56,54 @@ def route_after_approval(state: PipelineState) -> str:
     return "approved" if state.pr_approved else "rejected"
 
 
+def route_artifact_step(state: PipelineState) -> str:
+    """Decide whether the artifact_generator should run, or be skipped
+    because the repo already ships its own deployable artifacts.
+
+    Returns:
+        "use_existing" — repo already has Dockerfile(s) AND (K8s manifests
+                         OR Helm chart).  Synthesis would overwrite the
+                         operator's hand-crafted artifacts, so we adopt
+                         them instead and route straight to iac_generator.
+        "synthesize"   — the repo is missing one or both pieces; the
+                         artifact_generator runs to fill the gap.
+
+    Rationale: existing Dockerfiles + manifests / Helm chart are stronger
+    evidence of intent than anything the LLM-driven synthesizer produces.
+    Adopting them keeps the operator's choices intact AND saves a slow
+    LLM round-trip on every run.
+    """
+    report = state.architecture_report
+    if report is None:
+        return "synthesize"
+    _has_dockerfile = bool(getattr(report, "has_dockerfile", False))
+    _has_k8s = bool(getattr(report, "has_kubernetes_manifests", False))
+    _has_helm = bool(getattr(report, "has_helm_chart", False))
+    if _has_dockerfile and (_has_k8s or _has_helm):
+        return "use_existing"
+    return "synthesize"
+
+
 def route_after_architecture_proposer(state: PipelineState) -> str:
-    """If the user must approve the proposed architecture, pause; else proceed."""
+    """Three-way routing:
+      - "await_approval" when the operator hasn't yet validated the
+        proposed architecture
+      - "use_existing"   when the repo already ships Dockerfile+K8s/Helm
+        (artifact_generator is skipped entirely)
+      - "synthesize"     when at least one artifact is missing and the
+        artifact_generator needs to produce it
+    """
     if state.proposed_architecture is None:
-        return "continue"  # fallback already ran; don't block on missing artifact
+        # Proposer fallback ran; don't block on missing artifact.
+        return route_artifact_step(state)
     if state.architecture_approved:
-        return "continue"
+        return route_artifact_step(state)
     return "await_approval"
 
 
 def route_after_architecture_approval(state: PipelineState) -> str:
-    return "approved" if state.architecture_approved else "rejected"
+    """After the human gate, either reject the run or branch into
+    artifact synthesis vs. adoption of existing repo artifacts."""
+    if not state.architecture_approved:
+        return "rejected"
+    return route_artifact_step(state)

@@ -1,4 +1,5 @@
 ﻿import base64
+import gzip
 import zlib
 import os
 import datetime
@@ -1541,6 +1542,42 @@ class CodeIntelligenceAgent(BaseAgent):
                 _grep_results, frontend_configs, workload_configs = (
                     None, {}, {},
                 )
+                # gRPC client pattern megapattern — covers Go / Python /
+                # Java / C# / Node code that instantiates a generated
+                # `<X>ServiceClient`, `<X>Client`, or `<X>ServiceStub`.
+                # Each match identifies the TARGET service whose
+                # proto-generated client is being constructed.  Owning
+                # service comes from the file path (longest-prefix-match
+                # against `service.path`).
+                #
+                # POSIX ERE constraints (the megapattern runs through
+                # BusyBox `grep -E` in the sandbox):
+                #   * no `\b` — word boundary is unreliable in BusyBox
+                #     (some builds parse it as bell `\x07`).
+                #   * no `(?:...)` — non-capturing groups are PCRE-only.
+                #   * no `\s` — use a literal `\(` only; the precise
+                #     character-class boundary doesn't matter for *grep*
+                #     (the Python re inside `_TARGET_RE` does the fine
+                #     extraction).  The grep is intentionally coarse: it
+                #     errs on the side of recall.
+                _GRPC_CLIENT_PATTERN = "|".join([
+                    # Go: `Service.NewProductCatalogServiceClient(conn)` /
+                    # `pb.NewXClient(conn)`.  Two alternations cover the
+                    # optional `Service` infix without `(?:Service)?`.
+                    r"New[A-Z][A-Za-z0-9]+ServiceClient",
+                    r"New[A-Z][A-Za-z0-9]+Client\(",
+                    # Python: `demo_pb2_grpc.ProductCatalogServiceStub(channel)`
+                    r"[A-Z][A-Za-z0-9]+ServiceStub\(",
+                    # Java: `ProductCatalogServiceGrpc.newBlockingStub(channel)`
+                    r"[A-Z][A-Za-z0-9]+ServiceGrpc\.",
+                    # C# / Node: `new ProductCatalogService.ProductCatalogServiceClient(channel)`
+                    # The first form (`...ServiceClient`) is already above; this
+                    # catches the bare-Service constructor pattern.
+                    r"[A-Z][A-Za-z0-9]+Service\.[A-Z][A-Za-z0-9]+ServiceClient",
+                ])
+                def _grpc_client_mp() -> str:
+                    return _GRPC_CLIENT_PATTERN
+
                 try:
                     _grep_results, frontend_configs, workload_configs = await asyncio.gather(
                         asyncio.gather(
@@ -1553,6 +1590,7 @@ class CodeIntelligenceAgent(BaseAgent):
                             _one_grep("data_platform",   _dp_mp),
                             _one_grep("domain",          _dom_mp),
                             _one_grep("compliance",      _comp_mp),
+                            _one_grep("grpc_client",     _grpc_client_mp),
                         ),
                         _gather_frontend_configs(),
                         _gather_workload_configs(),
@@ -1576,6 +1614,7 @@ class CodeIntelligenceAgent(BaseAgent):
                 data_platform_grep_lines   = _gmap.get("data_platform",   [])
                 domain_grep_lines          = _gmap.get("domain",          [])
                 compliance_grep_lines      = _gmap.get("compliance",      [])
+                grpc_client_grep_lines     = _gmap.get("grpc_client",     [])
 
             # ── Direct file-presence probes for known data-platform artifacts ───
             # MUST run inside the sandbox lifetime — the previous placement
@@ -1664,6 +1703,50 @@ class CodeIntelligenceAgent(BaseAgent):
                 kubernetes_manifests = await self._load_existing_k8s_manifests(vcs)
                 if kubernetes_manifests:
                     manifest_source = "existing_k8s"
+                    # Parse Deployment env vars into tool_artifacts so the
+                    # env-var wiring detector + Shape G see per-service env
+                    # the same way they'd see compose-derived env.  Without
+                    # this, having K8s manifests gives us NO downstream edge
+                    # signal because the agent's per-service env source is
+                    # `tool_artifacts["services"][svc]["config"]["environment"]`,
+                    # which is only populated by compose / kompose.
+                    try:
+                        _k8s_svc_env = self._parse_k8s_env(kubernetes_manifests)
+                        if _k8s_svc_env:
+                            # NB: deliberately NOT `... or {}` — when
+                            # tool_artifacts["services"] exists as an
+                            # empty dict, that expression returns a
+                            # fresh throwaway dict (empty-is-falsy) and
+                            # every merge lands in the throwaway,
+                            # detached from tool_artifacts.  Hit this
+                            # bug on microservices-demo: env parsed 16
+                            # Deployments but env-var wiring still saw
+                            # 0 because the writes went nowhere.
+                            if "services" not in tool_artifacts or tool_artifacts.get("services") is None:
+                                tool_artifacts["services"] = {}
+                            _existing = tool_artifacts["services"]
+                            for _name, _env in _k8s_svc_env.items():
+                                _slot = _existing.setdefault(_name, {})
+                                _cfg = _slot.setdefault("config", {})
+                                _env_now = _cfg.get("environment") or {}
+                                if isinstance(_env_now, list):
+                                    _env_now = {
+                                        e.split("=", 1)[0].strip():
+                                        e.split("=", 1)[1].strip() if "=" in e else ""
+                                        for e in _env_now if e
+                                    }
+                                _env_now.update(_env)
+                                _cfg["environment"] = _env_now
+                            logger.info(
+                                "[code_intelligence] existing_k8s: merged env "
+                                "from %d Deployment(s) into tool_artifacts",
+                                len(_k8s_svc_env),
+                            )
+                    except Exception as _exc:
+                        logger.warning(
+                            "[code_intelligence] existing_k8s env parse failed: %r",
+                            _exc,
+                        )
             elif (
                 cloned
                 and iac_flags.get("has_compose")
@@ -1698,6 +1781,7 @@ class CodeIntelligenceAgent(BaseAgent):
             data_platform_grep_lines=data_platform_grep_lines,
             domain_grep_lines=domain_grep_lines,
             compliance_grep_lines=compliance_grep_lines,
+            grpc_client_grep_lines=grpc_client_grep_lines,
             data_platform_file_presence=data_platform_file_presence,
         )
         updates: dict[str, Any] = {"manifest_source": manifest_source}
@@ -1945,42 +2029,115 @@ class CodeIntelligenceAgent(BaseAgent):
 
         if getattr(vcs, "clone_succeeded", False):
             loop = asyncio.get_running_loop()
-            _script = "\n".join([
-                "import json,glob,os",
-                # K8s detection: check common directories first, then sample YAML files
-                "def _k8s():",
-                " for d in['k8s','kubernetes','manifests','kube','deploy']:",
-                "  if glob.glob(f'/repo/{d}/**/*.yaml',recursive=True):return True",
-                " for f in glob.glob('/repo/**/*.yaml',recursive=True)[:30]:",
-                "  try:",
-                "   c=open(f).read(300)",
-                "   if 'apiVersion:' in c and 'kind:' in c:return True",
-                "  except:pass",
-                " return False",
-                "print(json.dumps({",
-                " 'helm':bool(glob.glob('/repo/**/Chart.yaml',recursive=True)),",
-                " 'terraform':bool(glob.glob('/repo/**/*.tf',recursive=True)),",
-                " 'compose':os.path.exists('/repo/docker-compose.yml') or os.path.exists('/repo/docker-compose.yaml'),",
-                " 'kubernetes':_k8s(),",
-                "}))",
-            ])
-            _b64  = base64.b64encode(_script.encode()).decode()
-            _expr = f"exec(__import__('base64').b64decode(b'{_b64}').decode())"
-            _ansi_re = re.compile(r'\x1b(?:\[[0-9;?]*[A-Za-z]|[^\[])')
-            try:
-                res = await loop.run_in_executor(
-                    None, lambda: vcs.exec(["python3", "-c", _expr], timeout=25)
-                )
-                raw = re.sub(r'[\x00-\x1f\x7f]', '', _ansi_re.sub("", res.stdout or "")).strip()
-                js = raw.find("{")
-                if js != -1:
-                    data = json.loads(raw[js:])
-                    has_helm_chart           = bool(data.get("helm"))
-                    has_terraform            = bool(data.get("terraform"))
-                    has_compose              = bool(data.get("compose"))
-                    has_kubernetes_manifests = bool(data.get("kubernetes"))
-            except Exception as exc:
-                logger.warning("[code_intelligence] iac_flags detect failed: %s", exc)
+            # Replaced the previous hex-wrapped inline Python script (which
+            # was silently returning empty stdout on real runs, blocking K8s
+            # manifest detection cascading into env-var wiring / Shape G).
+            # The script grew large enough — substring catch + content
+            # fallback — to plausibly exceed ACI exec's command-string
+            # capacity; even within capacity it produced zero output with
+            # no error trail, indicating a transport-layer regression.
+            #
+            # The replacement uses a sequence of small, proven exec primitives
+            # (`find` + `ls`) — same pattern that the data_platform
+            # file-presence detector already uses reliably.  Each call is
+            # 3 whitespace-clean tokens; busybox find on Alpine handles
+            # `-name` + `-type` natively.  Trading a few more execs for
+            # determinism.
+
+            async def _find_any(args: list[str], timeout: int = 15) -> bool:
+                """True if `find ARGS` produces any stdout (i.e. matches)."""
+                try:
+                    res = await loop.run_in_executor(
+                        None, lambda: vcs.exec(args, timeout=timeout),
+                    )
+                    return bool((res.stdout or "").strip())
+                except Exception:
+                    return False
+
+            # ── Helm: any Chart.yaml anywhere in the repo ──────────────────
+            has_helm_chart = await _find_any(
+                ["find", "/repo", "-name", "Chart.yaml", "-type", "f"],
+            )
+
+            # ── Terraform: any .tf file in the repo ─────────────────────────
+            has_terraform = await _find_any(
+                ["find", "/repo", "-name", "*.tf", "-type", "f"],
+            )
+
+            # ── Compose: docker-compose.{yml,yaml} at the root ─────────────
+            has_compose = (
+                await _find_any(["ls", "/repo/docker-compose.yml"], 10)
+                or await _find_any(["ls", "/repo/docker-compose.yaml"], 10)
+            )
+
+            # ── K8s manifests ──────────────────────────────────────────────
+            # Phase 1: try exact-name candidate dirs.  microservices-demo
+            # uses `kubernetes-manifests/` (the hyphenated variant); GCP-
+            # style repos use `release/`, `kustomize/`, `helm-chart/`.
+            _K8S_EXACT_DIRS = [
+                "kubernetes-manifests", "k8s-manifests", "kustomize-manifests",
+                "k8s", "kubernetes", "manifests", "kube", "deploy",
+                "release", "kustomize", "helm-chart", "charts",
+                "overlays", "base",
+            ]
+            for _d in _K8S_EXACT_DIRS:
+                if await _find_any(
+                    ["find", f"/repo/{_d}", "-name", "*.yaml", "-type", "f"],
+                    10,
+                ):
+                    has_kubernetes_manifests = True
+                    break
+                if await _find_any(
+                    ["find", f"/repo/{_d}", "-name", "*.yml", "-type", "f"],
+                    10,
+                ):
+                    has_kubernetes_manifests = True
+                    break
+
+            # Phase 2: substring catch for any top-level dir whose name
+            # contains manifest/k8s/kubernetes/kustomize but wasn't in the
+            # exact list above (e.g. `app-manifests/`, `infra-k8s/`).
+            if not has_kubernetes_manifests:
+                try:
+                    ls_res = await loop.run_in_executor(
+                        None, lambda: vcs.exec(["ls", "/repo"], timeout=10),
+                    )
+                    _entries = re.split(r"\s+", ls_res.stdout or "")
+                    _exact_set = set(_K8S_EXACT_DIRS)
+                    for _entry in _entries:
+                        _entry = _entry.strip()
+                        if not _entry or _entry in _exact_set:
+                            continue
+                        _el = _entry.lower()
+                        if not any(
+                            kw in _el for kw in
+                            ("manifest", "k8s", "kubernetes", "kustomize")
+                        ):
+                            continue
+                        if await _find_any(
+                            ["find", f"/repo/{_entry}",
+                             "-name", "*.yaml", "-type", "f"], 10,
+                        ):
+                            has_kubernetes_manifests = True
+                            break
+                        if await _find_any(
+                            ["find", f"/repo/{_entry}",
+                             "-name", "*.yml", "-type", "f"], 10,
+                        ):
+                            has_kubernetes_manifests = True
+                            break
+                except Exception as exc:
+                    logger.warning(
+                        "[code_intelligence] iac_flags substring catch failed: %s",
+                        exc,
+                    )
+
+            logger.info(
+                "[code_intelligence] iac_flags decoded: helm=%s tf=%s "
+                "compose=%s kubernetes=%s",
+                has_helm_chart, has_terraform, has_compose,
+                has_kubernetes_manifests,
+            )
         else:
             sem = asyncio.Semaphore(3)
 
@@ -2037,14 +2194,30 @@ class CodeIntelligenceAgent(BaseAgent):
         # /tmp via a space-free `python3 -c` expression (whose argument is
         # then a single argv token), then execute it with `python3 PATH`.
         async def _run_py(script: str, *, path: str, timeout: int) -> str:
-            payload = base64.b64encode(script.encode()).decode()
-            write_expr = (
-                f"open('{path}','wb')"
-                f".write(__import__('base64').b64decode(b'{payload}'))"
-            )
+            # Hex transport, chunked.  ACI's `execute_command` rejects
+            # command strings > ~2 KB (silent failure: the file simply
+            # never gets written, then the second `python3 path` exec
+            # returns "[Errno 2] No such file or directory").  Stream
+            # the script in 512-byte raw chunks (1024 hex chars +
+            # wrap ≈ 1100-char command per call).
+            CHUNK_RAW_BYTES = 512
             await loop.run_in_executor(
-                None, lambda: vcs.exec(["python3", "-c", write_expr], timeout=15)
+                None, lambda: vcs.exec(
+                    ["python3", "-c", f"open('{path}','wb').write(b'')"],
+                    timeout=15,
+                ),
             )
+            _b = script.encode()
+            for _i in range(0, len(_b), CHUNK_RAW_BYTES):
+                _hex_chunk = _b[_i:_i + CHUNK_RAW_BYTES].hex()
+                _wexpr = (
+                    f"open('{path}','ab').write(bytes.fromhex('{_hex_chunk}'))"
+                )
+                await loop.run_in_executor(
+                    None, lambda e=_wexpr: vcs.exec(
+                        ["python3", "-c", e], timeout=15,
+                    ),
+                )
             res = await loop.run_in_executor(
                 None, lambda: vcs.exec(["python3", path], timeout=timeout)
             )
@@ -2094,7 +2267,10 @@ class CodeIntelligenceAgent(BaseAgent):
             "for f in sorted(glob.glob('/tmp/k8s/*.yaml')):",
             " name=os.path.basename(f)",
             " try:",
-            "  data=base64.b64encode(open(f,'rb').read()).decode()",
+            # HEX (not std-b64): ACI strips `+` from std-b64 chunks
+            # mid-flight, producing length-mismatch failures on every
+            # YAML whose b64 contained a `+`.  Alphabet `[0-9a-f]` only.
+            "  data=open(f,'rb').read().hex()",
             " except Exception as exc:",
             "  w('!ERR '+name+' '+str(exc)[:120]+'\\n');continue",
             " w('!FIL '+name+' '+str(len(data))+'\\n')",
@@ -2110,7 +2286,7 @@ class CodeIntelligenceAgent(BaseAgent):
 
             Returns (loaded_manifests, failed_names).  A file is added to
             `failed` if any of its chunks had a length mismatch, the final
-            joined base64 didn't match the declared length, or the b64 decode
+            joined hex didn't match the declared length, or the hex decode
             raised — i.e. anything the caller might want to retry.
             """
             out: dict[str, str] = {}
@@ -2137,7 +2313,10 @@ class CodeIntelligenceAgent(BaseAgent):
                         failed.add(name)
                     else:
                         try:
-                            out[name] = base64.b64decode(joined).decode()
+                            # Hex decode (script now emits .hex() chunks).
+                            out[name] = bytes.fromhex(joined).decode(
+                                "utf-8", errors="replace",
+                            )
                         except Exception as exc:
                             logger.warning(
                                 "[code_intelligence] kompose: decode failed for %s: %s",
@@ -2158,7 +2337,7 @@ class CodeIntelligenceAgent(BaseAgent):
                     if len(parts) != 2 or not parts[0].isdigit():
                         continue
                     expected_len, chunk = int(parts[0]), parts[1]
-                    chunk = re.sub(r'[^A-Za-z0-9+/=]', '', chunk)
+                    chunk = re.sub(r'[^0-9a-fA-F]', '', chunk)
                     if len(chunk) != expected_len:
                         logger.warning(
                             "[code_intelligence] kompose: %s chunk length mismatch (got=%d expected=%d)",
@@ -2200,13 +2379,14 @@ class CodeIntelligenceAgent(BaseAgent):
                     len(failed), sorted(failed),
                 )
                 retry_script = "\n".join([
-                    "import base64,os,sys,json",
+                    "import os,sys,json",
                     f"names={json.dumps(sorted(failed))}",
                     "w=sys.stdout.write",
                     "for name in names:",
                     " path=os.path.join('/tmp/k8s', name)",
                     " try:",
-                    "  data=base64.b64encode(open(path,'rb').read()).decode()",
+                    # Hex (matches the main pass) — no `+` for ACI to strip.
+                    "  data=open(path,'rb').read().hex()",
                     " except Exception as exc:",
                     "  w('!ERR '+name+' '+str(exc)[:120]+'\\n');continue",
                     " w('!FIL '+name+' '+str(len(data))+'\\n')",
@@ -2243,6 +2423,130 @@ class CodeIntelligenceAgent(BaseAgent):
         except Exception as exc:
             logger.warning("[code_intelligence] kompose run failed: %s", exc)
             return {}
+
+    def _parse_k8s_env(self, manifests: dict[str, str]) -> dict[str, dict[str, str]]:
+        """Walk loaded K8s manifests and extract per-Deployment env vars.
+
+        Returns { deployment_name: { env_var_name: env_var_value } }.
+
+        Sources within each Deployment/StatefulSet/DaemonSet/Job:
+          * spec.template.spec.containers[*].env[*].value
+          * spec.template.spec.containers[*].env[*].valueFrom.fieldRef.fieldPath
+            (records the source as a sentinel marker; the value isn't
+            statically known but the env-var NAME is — which is exactly
+            what env-var wiring and Shape G key off).
+        Skips env entries with `valueFrom.secretKeyRef` / `configMapKeyRef`
+        for the value (still records the name).
+
+        Used to bridge "existing K8s manifests" → the per-service env data
+        that env-var wiring + Shape G read from `tool_artifacts["services"]`.
+        Without this, repos that ship K8s manifests (microservices-demo,
+        many GCP samples) produce zero env-based edges.
+        """
+        out: dict[str, dict[str, str]] = {}
+        _KINDS = {"Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob"}
+        for _filename, _content in (manifests or {}).items():
+            _cs = str(_content)
+            try:
+                _docs = list(yaml.safe_load_all(_cs))
+            except Exception:
+                _docs = []
+                # Fallback path: this is almost certainly a Helm template
+                # (the `_load_existing_k8s_manifests` heuristic doesn't
+                # gate by file kind, just by directory).  Helm's
+                # `{{ .Values.X }}` substitutions are NOT valid YAML and
+                # yaml.safe_load_all blows up before we get to extract
+                # anything.  But the env-var NAMES we care about are
+                # plain strings — they don't use Helm interpolation —
+                # so we can salvage them with a focused regex over the
+                # raw text.  This won't recover the Deployment name (we
+                # use the FILENAME instead) but the env wiring detector
+                # only needs (service_name, env_var_names) and that's
+                # exactly what this path produces.
+                #
+                # Helm templates aren't valid YAML — `{{ .Values.X }}`
+                # is a syntax error to safe_load_all.  Salvage env-var
+                # NAMES via a regex pass over the raw text.  The wiring
+                # detector only needs the env-var name (the prefix
+                # determines the target service), not the value, so we
+                # don't need to render the template.
+                #
+                # Match: `- name: UPPERCASE_WITH_UNDERSCORES` anywhere
+                # in the file.  The UPPERCASE filter naturally excludes
+                # container names (lowercase/kebab) and `name: Deployment`
+                # metadata.name etc. (mixed case).  Conservative line
+                # filter to skip obvious non-env contexts: must NOT be
+                # under `metadata:` or `selector:` at the line's
+                # indentation level.
+                _name_re = re.compile(
+                    r'^\s+-\s+name:\s+([A-Z][A-Z0-9_]+)\s*$',
+                    re.MULTILINE,
+                )
+                # Filename without extension → service name guess.  For
+                # Helm chart templates that's e.g. `checkoutservice` from
+                # `checkoutservice.yaml`.
+                _svc_name = os.path.splitext(_filename)[0]
+                _env_map = out.setdefault(_svc_name, {})
+                for _nm in _name_re.findall(_cs):
+                    # Filter out obviously-not-env-var common keywords
+                    # that share the uppercase shape.
+                    if _nm in (
+                        "ALL", "POSIX", "TCP", "UDP", "HTTP", "HTTPS",
+                        "GRPC", "STDOUT", "STDERR",
+                    ):
+                        continue
+                    _env_map.setdefault(_nm, "")
+                continue  # fallback handled the file end-to-end
+            for _doc in _docs:
+                if not isinstance(_doc, dict):
+                    continue
+                if _doc.get("kind") not in _KINDS:
+                    continue
+                _name = ((_doc.get("metadata") or {}).get("name") or "").strip()
+                if not _name:
+                    continue
+                # CronJob nests Job→Deployment; the env path differs.
+                _kind = _doc.get("kind")
+                if _kind == "CronJob":
+                    _tmpl = (((_doc.get("spec") or {}).get("jobTemplate") or {})
+                             .get("spec") or {}).get("template") or {}
+                else:
+                    _tmpl = (_doc.get("spec") or {}).get("template") or {}
+                _containers = ((_tmpl.get("spec") or {}).get("containers")) or []
+                if not isinstance(_containers, list):
+                    continue
+                _env_map = out.setdefault(_name, {})
+                for _c in _containers:
+                    if not isinstance(_c, dict):
+                        continue
+                    _env_list = _c.get("env") or []
+                    if not isinstance(_env_list, list):
+                        continue
+                    for _e in _env_list:
+                        if not isinstance(_e, dict):
+                            continue
+                        _ek = (_e.get("name") or "").strip()
+                        if not _ek:
+                            continue
+                        # Resolve the value: literal `value` first, then
+                        # valueFrom fieldRef (still useful — the env-var
+                        # NAME is what wiring detection keys off, not the
+                        # value).  Secret/configMap refs leave value="".
+                        if "value" in _e and _e["value"] is not None:
+                            _env_map[_ek] = str(_e["value"])
+                        elif "valueFrom" in _e:
+                            _vf = _e["valueFrom"] or {}
+                            if isinstance(_vf, dict):
+                                _fr = _vf.get("fieldRef") or {}
+                                if isinstance(_fr, dict) and _fr.get("fieldPath"):
+                                    _env_map[_ek] = f"<fieldRef:{_fr['fieldPath']}>"
+                                else:
+                                    _env_map.setdefault(_ek, "")
+                            else:
+                                _env_map.setdefault(_ek, "")
+                        else:
+                            _env_map.setdefault(_ek, "")
+        return out
 
     def _scan_kompose_unresolved(self, manifests: dict[str, str]) -> list[str]:
         """Return Deployment/StatefulSet/DaemonSet/Job names whose images or
@@ -2295,18 +2599,118 @@ class CodeIntelligenceAgent(BaseAgent):
     async def _load_existing_k8s_manifests(
         self, vcs: "BaseVCSAdapter",
     ) -> dict[str, str]:
-        """Read K8s manifests already present in the repo (k8s/, kubernetes/,
-        manifests/, kube/, deploy/, plus any *.yaml that looks like a manifest).
-        Uses the same one-exec chunked-read pattern as _run_kompose to survive
-        the WebSocket byte-corruption issue.
+        """Read K8s manifests already present in the repo via the baked
+        /opt/helex/scripts/k8s_collect.py script.
 
-        Returns {basename: yaml_content}.  Filenames are basenames only — if
-        the repo has duplicates across directories the last one wins, which is
-        fine for the iac_generator's purposes (it iterates content, not paths).
+        Returns {basename: yaml_content}.
+
+        Replaces the prior `python3 -c "<chunked-hex-write>"` approach.
+        ACI's `execute_command` rejects multi-KB command strings AND
+        tokenises commands in a way that collapses shlex single-quote
+        escapes, so any non-trivial `python3 -c "..."` invocation
+        silently failed.  Now uses the proven 3-token shape
+        (`python3 /opt/helex/scripts/k8s_collect.py <urlsafe-b64>`)
+        with a ||GZ:<gzip+b64>|| framed result — same transport as
+        svc_parse / trivy_scan / scip_index.
         """
         loop = asyncio.get_running_loop()
 
-        # ── Helpers (mirror those in _run_kompose) ─────────────────────────────
+        # URL-safe-b64 argv token.  k8s_collect.py currently ignores the
+        # config but the slot is plumbed through for future tuning
+        # (e.g. extra candidate dirs, per-file size caps).
+        cfg = {}
+        cfg_b64 = base64.urlsafe_b64encode(
+            json.dumps(cfg).encode()
+        ).decode()
+        result = await loop.run_in_executor(
+            None,
+            lambda: vcs.exec(
+                ["python3", "/opt/helex/scripts/k8s_collect.py", cfg_b64],
+                timeout=180,
+            ),
+        )
+        raw = result.stdout or ""
+        logger.info(
+            "[code_intelligence] existing_k8s: exec stdout_len=%d "
+            "has_frame=%s stderr_sample=%r",
+            len(raw), ("||GZ:" in raw),
+            (result.stderr or "")[:200],
+        )
+
+        # Use the same _decode_framed pattern as source_security_scan.
+        # Reuse a slimmed inline decoder so we don't have to move the
+        # helper to a shared module right now.
+        _ANSI_RE_LOC = re.compile(
+            r'\x1b(?:\[[\x20-\x3f]*[\x40-\x7e]|[\x20-\x2f]+[\x40-\x7e]'
+            r'|\][^\x07\x1b]*(?:\x07|\x1b\\)|[P\^_X][^\x1b]*\x1b\\|[@-~])'
+        )
+        cleaned = re.sub(
+            r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '',
+            _ANSI_RE_LOC.sub("", raw),
+        )
+        # Decode every ||GZ:|| frame; keep the last valid JSON.
+        starts = [m.start() for m in re.finditer(r"\|\|(?:GZ:)?", cleaned)]
+        doc: dict | None = None
+        for i, s in enumerate(starts):
+            seg = cleaned[s:(starts[i + 1] if i + 1 < len(starts) else len(cleaned))]
+            is_gz = seg.startswith("||GZ:")
+            body = seg[5:] if is_gz else seg[2:]
+            body = re.sub(r"[^A-Za-z0-9+/]", "", body)
+            if not body:
+                continue
+            body += "=" * ((4 - len(body) % 4) % 4)
+            try:
+                dec = base64.b64decode(body)
+                if is_gz:
+                    dec = gzip.decompress(dec)
+                cand = json.loads(dec.decode("utf-8", errors="replace"))
+                if isinstance(cand, dict):
+                    doc = cand   # last valid wins
+            except Exception:
+                continue
+
+        if doc is None:
+            logger.warning(
+                "[code_intelligence] existing_k8s: no decodable frame "
+                "(stdout_len=%d) — is the sandbox image rebuilt with "
+                "k8s_collect.py at /opt/helex/scripts/?",
+                len(raw),
+            )
+            return {}
+
+        if doc.get("fatal_error"):
+            logger.warning(
+                "[code_intelligence] existing_k8s: sandbox script crashed:\n%s",
+                str(doc["fatal_error"])[:1500],
+            )
+            return {}
+
+        manifests = doc.get("manifests") or {}
+        if not isinstance(manifests, dict):
+            return {}
+        diag = doc.get("diagnostics") or {}
+        logger.info(
+            "[code_intelligence] existing_k8s: loaded %d manifest(s) from "
+            "dirs %s (candidate_count=%d, truncated=%d)",
+            len(manifests),
+            diag.get("dirs_scanned", []),
+            diag.get("candidate_count", -1),
+            diag.get("truncated", 0),
+        )
+        if diag.get("skipped"):
+            logger.info(
+                "[code_intelligence] existing_k8s: skipped %d file(s): %s",
+                len(diag["skipped"]), diag["skipped"][:5],
+            )
+        return {k: str(v) for k, v in manifests.items()}
+
+    # NOTE: the legacy in-band chunked-hex script-write helper below is
+    # no longer used by _load_existing_k8s_manifests (which now invokes
+    # the baked /opt/helex/scripts/k8s_collect.py).  Kept for reference
+    # only — once kompose is also moved to a baked script, this block
+    # can be deleted entirely.
+    async def _legacy_unused_load_k8s_loader_body(self, vcs: "BaseVCSAdapter"):  # pragma: no cover
+        loop = asyncio.get_running_loop()
         _ansi_re = re.compile(
             r'\x1b(?:'
             r'\[[\x20-\x3f]*[\x40-\x7e]'
@@ -2316,19 +2720,59 @@ class CodeIntelligenceAgent(BaseAgent):
             r'|[@-~]'
             r')'
         )
-
         def _clean(raw: str) -> str:
             return re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', _ansi_re.sub("", raw or ""))
 
         async def _run_py(script: str, *, path: str, timeout: int) -> str:
-            payload = base64.b64encode(script.encode()).decode()
-            write_expr = (
-                f"open('{path}','wb')"
-                f".write(__import__('base64').b64decode(b'{payload}'))"
+            # Hex transport, CHUNKED.  ACI's `execute_command` rejects
+            # command strings over ~2 KB.  Stream the script in append
+            # chunks (~512 raw bytes / ~1100-char command per call).
+            # `python3 -c` with single-quoted Python is now reliable; the
+            # earlier silent-write failure was because the hex string
+            # alone overflowed ACI's command-length cap.
+            CHUNK_RAW_BYTES = 512
+            _b = script.encode()
+            _n_chunks = (len(_b) + CHUNK_RAW_BYTES - 1) // CHUNK_RAW_BYTES
+            # Step 1: truncate.  Use a quote-free Python expression.
+            _trunc = await loop.run_in_executor(
+                None, lambda: vcs.exec(
+                    ["python3", "-c", f"open('{path}','wb').write(b'')"],
+                    timeout=15,
+                ),
             )
-            await loop.run_in_executor(
-                None, lambda: vcs.exec(["python3", "-c", write_expr], timeout=15)
+            if (_trunc.stdout or "").strip():
+                logger.info(
+                    "[code_intelligence] _run_py: truncate stdout=%r",
+                    (_trunc.stdout or "")[:300],
+                )
+            # Step 2: append chunks.
+            for _i in range(0, len(_b), CHUNK_RAW_BYTES):
+                _hex_chunk = _b[_i:_i + CHUNK_RAW_BYTES].hex()
+                _wexpr = (
+                    f"open('{path}','ab').write(bytes.fromhex('{_hex_chunk}'))"
+                )
+                _wres = await loop.run_in_executor(
+                    None, lambda e=_wexpr: vcs.exec(
+                        ["python3", "-c", e], timeout=15,
+                    ),
+                )
+                _wout = (_wres.stdout or "").strip()
+                if _wout:
+                    logger.info(
+                        "[code_intelligence] _run_py: chunk %d/%d write stdout=%r",
+                        _i // CHUNK_RAW_BYTES + 1, _n_chunks, _wout[:200],
+                    )
+            # Step 3: verify the file exists and has the expected size.
+            _verify = await loop.run_in_executor(
+                None, lambda: vcs.exec(
+                    ["ls", "-l", path], timeout=10,
+                ),
             )
+            logger.info(
+                "[code_intelligence] _run_py: post-write ls %s: stdout=%r",
+                path, (_verify.stdout or "")[:200],
+            )
+            # Step 4: execute.
             res = await loop.run_in_executor(
                 None, lambda: vcs.exec(["python3", path], timeout=timeout)
             )
@@ -2336,11 +2780,27 @@ class CodeIntelligenceAgent(BaseAgent):
 
         run_script = "\n".join([
             "import base64,glob,os,sys",
-            "dirs=['k8s','kubernetes','manifests','kube','deploy']",
+            # Same expanded list as _detect_iac_flags, including the
+            # hyphenated `kubernetes-manifests` / `k8s-manifests` variants
+            # microservices-demo uses.
+            "dirs=['k8s','kubernetes','manifests','kube','deploy',"
+            "'release','kustomize','helm-chart','charts','overlays','base',"
+            "'kubernetes-manifests','k8s-manifests','kustomize-manifests']",
             "paths=set()",
             "for d in dirs:",
             " for ext in ('yaml','yml'):",
             "  paths.update(glob.glob('/repo/'+d+'/**/*.'+ext, recursive=True))",
+            # Substring match — picks up app-manifests/, infra-k8s/,
+            # deploy-kustomize/, etc.
+            "try:",
+            " for e in os.listdir('/repo'):",
+            "  ep=os.path.join('/repo',e)",
+            "  if not os.path.isdir(ep):continue",
+            "  el=e.lower()",
+            "  if 'manifest' in el or 'k8s' in el or 'kubernetes' in el or 'kustomize' in el:",
+            "   for ext in ('yaml','yml'):",
+            "    paths.update(glob.glob(ep+'/**/*.'+ext, recursive=True))",
+            "except: pass",
             # Also pick up loose top-level manifests that look like K8s.
             "for ext in ('yaml','yml'):",
             " for f in glob.glob('/repo/*.'+ext):",
@@ -2352,7 +2812,10 @@ class CodeIntelligenceAgent(BaseAgent):
             "for f in sorted(paths):",
             " name=os.path.basename(f)",
             " try:",
-            "  data=base64.b64encode(open(f,'rb').read()).decode()",
+            # HEX (not std-b64) so ACI's `+`-stripping URL-decoder can't
+            # mangle chunks mid-flight.  Alphabet `[0-9a-f]` only; 2× the
+            # size of b64 but guaranteed safe over ACI's exec WS.
+            "  data=open(f,'rb').read().hex()",
             " except Exception as exc:",
             "  w('!ERR '+name+' '+str(exc)[:120]+'\\n');continue",
             " w('!FIL '+name+' '+str(len(data))+'\\n')",
@@ -2388,7 +2851,10 @@ class CodeIntelligenceAgent(BaseAgent):
                         failed.add(name)
                     else:
                         try:
-                            out[name] = base64.b64decode(joined).decode()
+                            # Hex decode (script now emits .hex() chunks).
+                            out[name] = bytes.fromhex(joined).decode(
+                                "utf-8", errors="replace",
+                            )
                         except Exception as exc:
                             logger.warning(
                                 "[code_intelligence] existing_k8s: decode failed for %s: %s",
@@ -2409,7 +2875,7 @@ class CodeIntelligenceAgent(BaseAgent):
                     if len(parts) != 2 or not parts[0].isdigit():
                         continue
                     expected_len, chunk = int(parts[0]), parts[1]
-                    chunk = re.sub(r'[^A-Za-z0-9+/=]', '', chunk)
+                    chunk = re.sub(r'[^0-9a-fA-F]', '', chunk)
                     if len(chunk) != expected_len:
                         logger.warning(
                             "[code_intelligence] existing_k8s: %s chunk length mismatch (got=%d expected=%d)",
@@ -2425,8 +2891,22 @@ class CodeIntelligenceAgent(BaseAgent):
             return out, failed
 
         try:
+            logger.info(
+                "[code_intelligence] existing_k8s: invoking loader (script_len=%d)",
+                len(run_script),
+            )
             stdout = await _run_py(run_script, path="/tmp/k8s_collect.py", timeout=180)
             raw = _clean(stdout)
+            # Always log the raw outcome so silent failures are visible.
+            _fil_count = raw.count("!FIL ")
+            _chk_count = raw.count("!CHK ")
+            _err_count = raw.count("!ERR ")
+            logger.info(
+                "[code_intelligence] existing_k8s: exec result stdout_len=%d "
+                "fil=%d chk=%d err=%d has_end=%s head=%r",
+                len(stdout or ""), _fil_count, _chk_count, _err_count,
+                ("!END" in raw), raw[:200],
+            )
             if "!END" not in raw:
                 logger.warning(
                     "[code_intelligence] existing_k8s: missing END marker (stdout_len=%d)",
@@ -2435,6 +2915,10 @@ class CodeIntelligenceAgent(BaseAgent):
                 return {}
 
             manifests, failed = _parse_chunks(raw)
+            logger.info(
+                "[code_intelligence] existing_k8s: parsed %d manifest(s), %d failed",
+                len(manifests), len(failed),
+            )
 
             if failed:
                 logger.warning(
@@ -2518,6 +3002,7 @@ class CodeIntelligenceAgent(BaseAgent):
         data_platform_grep_lines: "list[str] | None" = None,
         domain_grep_lines: "list[str] | None" = None,
         compliance_grep_lines: "list[str] | None" = None,
+        grpc_client_grep_lines: "list[str] | None" = None,
         data_platform_file_presence: "dict[str, bool] | None" = None,
     ) -> ArchitectureReport:
         """Build ArchitectureReport deterministically from pre-computed inputs."""
@@ -2829,6 +3314,468 @@ class CodeIntelligenceAgent(BaseAgent):
                     and edge.service_from.lower() != edge.service_to.lower()):
                 fixed_edges.append(edge)
 
+        # ── Env-var wiring → service edges ────────────────────────────────
+        # Microservices that discover peers via `<TARGET>_SERVICE_ADDR` /
+        # `_URL` / `_HOST` / `_ENDPOINT` env vars (the Hipster Shop pattern)
+        # produce zero structural edges from compose/k8s "depends_on" alone
+        # — the wiring is in the deployment manifests' env spec, not the
+        # graph schema.  Walk every service's env map, extract the target
+        # prefix, and emit an edge when the prefix lowercases to a known
+        # service.
+        #
+        # Pulls env from two sources:
+        #   * tool_artifacts["services"][name]["config"]["environment"]
+        #     (populated by compose + kompose-converted k8s manifests)
+        #   * each service's Dockerfile-derived env (covers ENV lines that
+        #     name peers directly without K8s wiring)
+        try:
+            _ENV_TO_TARGET = re.compile(
+                r"^([A-Z][A-Z0-9_]*?)_(?:SERVICE_)?"
+                r"(?:ADDR|ADDRESS|URL|HOST|ENDPOINT|URI|TARGET)$"
+            )
+            _per_svc_env: dict[str, dict[str, str]] = {}
+            _ts_svcs = tool_artifacts.get("services") or {}
+            if isinstance(_ts_svcs, dict):
+                for _sn, _sp in _ts_svcs.items():
+                    if not isinstance(_sp, dict):
+                        continue
+                    _se = (_sp.get("config") or {}).get("environment") or {}
+                    if isinstance(_se, dict):
+                        _per_svc_env.setdefault(_sn, {}).update(
+                            {str(k): str(v) for k, v in _se.items()}
+                        )
+                    elif isinstance(_se, list):
+                        for _entry in _se:
+                            _es = str(_entry)
+                            if "=" not in _es:
+                                continue
+                            _k, _v = _es.split("=", 1)
+                            _per_svc_env.setdefault(_sn, {})[_k.strip()] = _v.strip()
+            for _svc in new_services:
+                _df_env = (
+                    getattr(getattr(_svc, "dockerfile_facts", None), "env", None)
+                    or {}
+                )
+                if _df_env:
+                    _per_svc_env.setdefault(_svc.name, {}).update(_df_env)
+
+            _existing_edge_keys = {
+                (e.service_from.lower(), e.service_to.lower())
+                for e in fixed_edges
+            }
+            _env_wired = 0
+            for _src_svc, _envmap in _per_svc_env.items():
+                _src_lc = _src_svc.lower()
+                for _key, _val in _envmap.items():
+                    _m = _ENV_TO_TARGET.match(_key)
+                    if not _m:
+                        continue
+                    _prefix = _m.group(1).lower()
+                    # Find a service whose lowercased name matches the
+                    # prefix.  Resolution order (each rule is tried in
+                    # turn; first hit wins):
+                    #   1) Exact name match.
+                    #   2) Service whose name STARTS with the flat
+                    #      prefix.  Critical for short prefixes — `AD`
+                    #      → `adservice` (NOT `loadgenerator` which
+                    #      also contains `ad` mid-string).
+                    #   3) Service whose name ENDS with the flat
+                    #      prefix.  Less common but covers cases like
+                    #      `*_SHIPPING_ADDR` if the service is named
+                    #      `int-shipping`.
+                    #   4) Last resort: longest containing-substring
+                    #      match.  Keeps prior recall for
+                    #      `PRODUCT_CATALOG` → `productcatalogservice`.
+                    # Prior bug: rule 4 was rule 2 with no startswith
+                    # check, so `AD` → `loadgenerator` (wrong, longer)
+                    # instead of `adservice`.
+                    _flat = _prefix.replace("_", "")
+                    _target = None
+                    if _flat:
+                        _target = next(
+                            (n for n in _known_names if n == _flat),
+                            None,
+                        )
+                        if not _target:
+                            _target = next(
+                                (n for n in sorted(_known_names, key=len)
+                                 if n.startswith(_flat)),
+                                None,
+                            )
+                        if not _target:
+                            _target = next(
+                                (n for n in sorted(_known_names, key=len)
+                                 if n.endswith(_flat)),
+                                None,
+                            )
+                        if not _target:
+                            _target = next(
+                                (n for n in sorted(_known_names, key=len, reverse=True)
+                                 if _flat in n),
+                                None,
+                            )
+                    if not _target or _target == _src_lc:
+                        continue
+                    _key_pair = (_src_lc, _target)
+                    if _key_pair in _existing_edge_keys:
+                        continue
+                    _existing_edge_keys.add(_key_pair)
+                    fixed_edges.append(ServiceEdge(
+                        service_from=_src_svc,
+                        service_to=next(
+                            (s.name for s in new_services
+                             if s.name.lower() == _target),
+                            _target,
+                        ),
+                        protocol="grpc",  # microservices-demo style; safe default
+                        frequency_per_sec=1.0,
+                        data_size_kb=5.0,
+                        is_critical=False,
+                        communication_pattern="sync_grpc",
+                        avg_latency_ms=5.0,
+                        p99_latency_ms=20.0,
+                        request_size_kb=2.0,
+                        response_size_kb=3.0,
+                    ))
+                    _env_wired += 1
+            logger.info(
+                "[code_intelligence] env-var wiring: scanned %d service env "
+                "map(s), derived %d edge(s) from *_SERVICE_ADDR / _URL / _HOST "
+                "/ _ENDPOINT patterns",
+                len(_per_svc_env), _env_wired,
+            )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] env-var wiring edge detection failed: %r",
+                _exc,
+            )
+
+        # ── gRPC client AST → service edges ────────────────────────────────
+        # `grpc_client_grep_lines` carries hits for generated-client
+        # constructors across Go / Python / Java.  Each hit identifies the
+        # TARGET service whose proto-generated stub is being instantiated:
+        #
+        #   * Go    — `NewProductCatalogServiceClient(conn)`
+        #             → target = productcatalogservice
+        #   * Python— `demo_pb2_grpc.ProductCatalogServiceStub(channel)`
+        #             → target = productcatalogservice
+        #   * Java  — `ProductCatalogServiceGrpc.newBlockingStub(channel)`
+        #             → target = productcatalogservice
+        #
+        # The SOURCE service comes from the file path (longest-prefix-match
+        # against each `new_services[i].path`).  This is the fallback when
+        # neither structural compose `depends_on` nor `*_SERVICE_ADDR` env
+        # vars are present (microservices-demo before the K8s manifests
+        # land via release/kustomize fix).
+        try:
+            # Compiled per-language extractor.  `_TARGET_RE` captures the
+            # bare TypeName (without `New`, without `Service`, without
+            # `Client/Stub/Grpc`) so we can fuzzy-match against existing
+            # service names.
+            _TARGET_RE = re.compile(
+                # Go: `NewXClient` / `NewXServiceClient`
+                r"\bNew([A-Z][A-Za-z0-9]+?)(?:Service)?Client\b"
+                r"|"
+                # Python: `XServiceStub(`
+                r"\b([A-Z][A-Za-z0-9]+?)ServiceStub\s*\("
+                r"|"
+                # Java: `XServiceGrpc`
+                r"\b([A-Z][A-Za-z0-9]+?)ServiceGrpc\b"
+            )
+            # Longest-prefix-match index: { service_path_with_trailing_slash → service_name }
+            _path_idx: list[tuple[str, str]] = []
+            for _s in new_services:
+                _sp = (_s.path or "").replace("\\", "/").strip("/")
+                if _sp and _sp != ".":
+                    _path_idx.append((_sp + "/", _s.name))
+            _path_idx.sort(key=lambda t: len(t[0]), reverse=True)
+            _name_lookup = {s.name.lower(): s.name for s in new_services}
+            _grpc_wired = 0
+            for _line in (grpc_client_grep_lines or []):
+                # Grep format: `<filepath>:<lineno>:<content>`.  We split
+                # on `:` with maxsplit=2 to keep colons inside the
+                # content (e.g. Go's `pb.NewXClient(conn)`).
+                _parts = _line.split(":", 2)
+                if len(_parts) < 3:
+                    continue
+                _fp, _, _content = _parts
+                _fp_norm = _fp.replace("\\", "/").lstrip("/")
+                # Map file → owning service via longest-prefix match.
+                _src = next(
+                    (name for prefix, name in _path_idx
+                     if _fp_norm.startswith(prefix)),
+                    None,
+                )
+                if not _src:
+                    continue
+                _src_lc = _src.lower()
+                for _m in _TARGET_RE.finditer(_content):
+                    _t = (_m.group(1) or _m.group(2) or _m.group(3) or "").lower()
+                    if not _t:
+                        continue
+                    # `productcatalog` → service named `productcatalogservice`.
+                    # Try exact first, then suffix-with-service, then
+                    # contained-as-substring (longest first).
+                    _target = (
+                        _name_lookup.get(_t)
+                        or _name_lookup.get(_t + "service")
+                        or next(
+                            (orig for lc, orig in sorted(
+                                _name_lookup.items(),
+                                key=lambda kv: len(kv[0]),
+                                reverse=True,
+                            ) if _t in lc),
+                            None,
+                        )
+                    )
+                    if not _target or _target.lower() == _src_lc:
+                        continue
+                    _key_pair = (_src_lc, _target.lower())
+                    if _key_pair in _existing_edge_keys:
+                        continue
+                    _existing_edge_keys.add(_key_pair)
+                    fixed_edges.append(ServiceEdge(
+                        service_from=_src,
+                        service_to=_target,
+                        protocol="grpc",
+                        frequency_per_sec=1.0,
+                        data_size_kb=5.0,
+                        is_critical=False,
+                        communication_pattern="sync_grpc",
+                        avg_latency_ms=5.0,
+                        p99_latency_ms=20.0,
+                        request_size_kb=2.0,
+                        response_size_kb=3.0,
+                    ))
+                    _grpc_wired += 1
+            logger.info(
+                "[code_intelligence] gRPC client edges: scanned %d grep "
+                "line(s), derived %d edge(s) from NewXServiceClient / "
+                "XServiceStub / XServiceGrpc patterns",
+                len(grpc_client_grep_lines or []), _grpc_wired,
+            )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] gRPC client edge detection failed: %r",
+                _exc,
+            )
+
+        # ── SCIP-derived cross-service edges (Shape A) ─────────────────────
+        # Higher fidelity than the grep above because SCIP RESOLVES symbols
+        # rather than text-matching call sites.  Catches services that
+        # import a typed stub without ever making a literal `Dial(...)` or
+        # `New<X>Client(...)` call (helper methods on the stub class, etc.)
+        # — exactly the gap that produced microservices-demo's `unresolved=9`
+        # contentless semgrep findings.
+        #
+        # Each `svc.code_analysis.rpc_client_symbols` is the set of
+        # generated-RPC-client class names that service references —
+        # `ProductCatalogServiceStub`, `CartServiceClient`,
+        # `RecommendationServiceGrpc`, etc.  Stripping the type suffix
+        # reveals the target service prefix.
+        try:
+            _SUFFIX_RE = re.compile(
+                r"(?:Service)?(?:Stub|Client|Grpc|TwirpClient|ConnectClient|ServiceProxy)$"
+            )
+            _name_lookup_scip = {s.name.lower(): s.name for s in new_services}
+            # Read directly from scip_facts (rather than waiting for the
+            # code_analysis assignment in section 9c) so this resolver runs
+            # in section-4 order alongside the other edge detectors.  Build
+            # a {service_name: [class_names]} index from the raw SCIP output.
+            _scip_services_raw = (scip_facts or {}).get("services") or {}
+            _scip_symbols_per_svc: dict[str, list[str]] = {}
+            for _scip_path, _facts in _scip_services_raw.items():
+                if not isinstance(_facts, dict):
+                    continue
+                _refs = _facts.get("rpc_client_refs") or {}
+                if not isinstance(_refs, dict) or not _refs:
+                    continue
+                # Map scip_path → service name (longest-prefix-match
+                # against new_services[*].path; "." path becomes the
+                # fallback for single-service repos).
+                _norm = _scip_path.replace("\\", "/").strip("/")
+                _owner = None
+                for _s in sorted(new_services, key=lambda s: len(s.path or ""), reverse=True):
+                    _sp = (_s.path or "").replace("\\", "/").strip("/")
+                    if _sp and _sp == _norm:
+                        _owner = _s.name
+                        break
+                if not _owner and _norm == "" and new_services:
+                    _owner = new_services[0].name
+                if _owner:
+                    _scip_symbols_per_svc[_owner] = sorted(_refs.keys())
+            _scip_wired = 0
+            _scip_scanned = 0
+            for _svc in new_services:
+                _symbols = _scip_symbols_per_svc.get(_svc.name) or []
+                _scip_scanned += len(_symbols)
+                _src_lc = _svc.name.lower()
+                for _sym in _symbols:
+                    # Strip suffix → bare prefix.  E.g.:
+                    #   ProductCatalogServiceStub → ProductCatalog
+                    #   CartServiceClient         → Cart
+                    #   PaymentClient             → Payment
+                    _prefix = _SUFFIX_RE.sub("", _sym).lower()
+                    if not _prefix:
+                        continue
+                    # Fuzzy match: exact, then `+service` suffix, then
+                    # substring-contained (longest-name first to break ties
+                    # toward more specific matches).
+                    _target = (
+                        _name_lookup_scip.get(_prefix)
+                        or _name_lookup_scip.get(_prefix + "service")
+                        or next(
+                            (orig for lc, orig in sorted(
+                                _name_lookup_scip.items(),
+                                key=lambda kv: len(kv[0]),
+                                reverse=True,
+                            ) if _prefix in lc),
+                            None,
+                        )
+                    )
+                    if not _target or _target.lower() == _src_lc:
+                        continue
+                    _key_pair = (_src_lc, _target.lower())
+                    if _key_pair in _existing_edge_keys:
+                        continue
+                    _existing_edge_keys.add(_key_pair)
+                    fixed_edges.append(ServiceEdge(
+                        service_from=_svc.name,
+                        service_to=_target,
+                        protocol="grpc",
+                        frequency_per_sec=1.0,
+                        data_size_kb=5.0,
+                        is_critical=True,   # SCIP-resolved = high-confidence backbone call
+                        communication_pattern="sync_grpc",
+                        avg_latency_ms=5.0,
+                        p99_latency_ms=20.0,
+                        request_size_kb=2.0,
+                        response_size_kb=3.0,
+                    ))
+                    _scip_wired += 1
+            logger.info(
+                "[code_intelligence] SCIP rpc edges: scanned %d symbol(s) "
+                "across %d service(s), derived %d edge(s)",
+                _scip_scanned, len(new_services), _scip_wired,
+            )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] SCIP rpc edge detection failed: %r",
+                _exc,
+            )
+
+        # ── SCIP-derived package-ownership edges (Shape B + D) ────────────
+        # Where Shape A keys off the TYPE-NAME suffix (`...Stub` / `...Grpc`),
+        # Shape B/D keys off the PACKAGE.  When emailservice imports any
+        # class from `checkoutservice/protos`, and `checkoutservice` is
+        # the `own_package` of the checkoutservice repo, that's an edge
+        # from emailservice → checkoutservice — no naming convention
+        # required.  This catches:
+        #   * Shape B: monorepo shared-types (`from users.models import User`
+        #     where users/ lives in src/userservice/).
+        #   * Shape D: cross-service SDK imports (emailservice depends on
+        #     `cartservice-client`, which is the own_package of cartservice).
+        #
+        # Filtering: skip third-party packages that aren't anyone's
+        # own_package (most external_packages); only emit when the
+        # package matches some service's own_package exactly OR with a
+        # path/dot suffix.  False-positive risk: two services with the
+        # same own_package (unlikely in practice — own_package is the
+        # service's root module/group ID).
+        try:
+            # Build {own_package_lower: service_name} from raw scip_facts
+            # so we don't depend on code_analysis being committed yet.
+            _pkg_owners: dict[str, str] = {}
+            _scip_services_raw_bd = (scip_facts or {}).get("services") or {}
+            _path_to_name_bd: dict[str, str] = {}
+            for _s in new_services:
+                _sp = (_s.path or "").replace("\\", "/").strip("/")
+                if _sp:
+                    _path_to_name_bd[_sp] = _s.name
+                elif new_services:
+                    _path_to_name_bd[""] = _s.name
+            for _scip_path, _facts_b in _scip_services_raw_bd.items():
+                if not isinstance(_facts_b, dict):
+                    continue
+                _norm = _scip_path.replace("\\", "/").strip("/")
+                _owner = _path_to_name_bd.get(_norm)
+                if not _owner and _norm == "" and new_services:
+                    _owner = new_services[0].name
+                _own_pkg = (_facts_b.get("own_package") or "").strip()
+                if _owner and _own_pkg:
+                    _pkg_owners[_own_pkg.lower()] = _owner
+
+            def _resolve_pkg_to_service(pkg: str) -> str | None:
+                """Match a referenced package against any service's own_package.
+
+                Tries exact match first; falls back to prefix match with
+                `/`/`.` separator so `users/models` resolves to the
+                service whose own_package is `users`.
+                """
+                p = pkg.lower()
+                if p in _pkg_owners:
+                    return _pkg_owners[p]
+                for _own, _name in _pkg_owners.items():
+                    if p.startswith(_own + "/") or p.startswith(_own + "."):
+                        return _name
+                return None
+
+            _bd_wired = 0
+            _bd_scanned_pkgs = 0
+            for _scip_path, _facts_b in _scip_services_raw_bd.items():
+                if not isinstance(_facts_b, dict):
+                    continue
+                _foreign = _facts_b.get("foreign_class_refs") or {}
+                if not isinstance(_foreign, dict) or not _foreign:
+                    continue
+                _norm = _scip_path.replace("\\", "/").strip("/")
+                _src = _path_to_name_bd.get(_norm)
+                if not _src and _norm == "" and new_services:
+                    _src = new_services[0].name
+                if not _src:
+                    continue
+                _src_lc = _src.lower()
+                for _pkg, _classes in _foreign.items():
+                    _bd_scanned_pkgs += 1
+                    _target = _resolve_pkg_to_service(str(_pkg))
+                    if not _target or _target.lower() == _src_lc:
+                        continue
+                    _key_pair = (_src_lc, _target.lower())
+                    if _key_pair in _existing_edge_keys:
+                        continue
+                    _existing_edge_keys.add(_key_pair)
+                    fixed_edges.append(ServiceEdge(
+                        service_from=_src,
+                        service_to=_target,
+                        # `internal` rather than `grpc`/`http` — a shared-
+                        # package import is a *coupling* signal, not
+                        # necessarily a runtime call.  Architecture proposer
+                        # may still route to gRPC at IaC time, but the
+                        # detected edge is at compile/build time.
+                        protocol="internal",
+                        frequency_per_sec=1.0,
+                        data_size_kb=1.0,
+                        is_critical=True,
+                        communication_pattern="sync_internal",
+                        avg_latency_ms=1.0,
+                        p99_latency_ms=4.0,
+                        request_size_kb=1.0,
+                        response_size_kb=1.0,
+                    ))
+                    _bd_wired += 1
+            logger.info(
+                "[code_intelligence] SCIP package edges (Shape B/D): "
+                "scanned %d package ref(s) across %d service(s) "
+                "(owners=%d), derived %d edge(s)",
+                _bd_scanned_pkgs, len(new_services),
+                len(_pkg_owners), _bd_wired,
+            )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] SCIP package edge detection failed: %r",
+                _exc,
+            )
+
         # ── 5. External services ───────────────────────────────────────────────
         _EXT_TYPE_MAP: dict[str, ExternalServiceType] = {
             "queue":      ExternalServiceType.QUEUE,
@@ -2868,6 +3815,417 @@ class CodeIntelligenceAgent(BaseAgent):
                     ext_svcs.append(ExternalService(type=_stype, name=svc.name, version=""))
                     existing_ext.add(_n_lc)
                     break
+
+        # ── Shape G: env-var connection strings → service↔external edges ──
+        # When a service has a `MONGO_URI`, `DATABASE_URL`, `REDIS_URL`,
+        # `KAFKA_BROKERS`, etc. env var, the runtime resolves it against
+        # a managed service (DB / cache / queue / storage), NOT another
+        # microservice.  These should produce edges from the internal
+        # service to the corresponding external_services entry — fixing
+        # the long-standing gap where `mongodb` was detected as
+        # ExternalService but no service linked to it in the architecture
+        # graph (ProjetTest case).
+        #
+        # Also synthesises a new ExternalService when an env-var of this
+        # shape exists but no matching external service has been detected
+        # yet (e.g. `POSTGRES_URL` on a service whose name doesn't trigger
+        # the name-token rules above).
+        try:
+            # (env-var-pattern → (ExternalServiceType, subtype, default_name))
+            # `default_name` is what we'll synthesise if no ext_svc with
+            # matching subtype already exists.  Empty subtype means "DB
+            # of unspecified flavour" — IaC stays generic.
+            _GENERIC_CONN: list[tuple[str, ExternalServiceType, str, str]] = [
+                # Databases
+                (r"^DATABASE_URL$",          ExternalServiceType.DATABASE, "",         ""),
+                (r"^DB_URL$",                 ExternalServiceType.DATABASE, "",         ""),
+                (r"^DB_HOST$",                ExternalServiceType.DATABASE, "",         ""),
+                (r"^DB_CONNECTION_STRING$",   ExternalServiceType.DATABASE, "",         ""),
+                (r"^MONGO_URI$",              ExternalServiceType.DATABASE, "mongodb",  "mongodb"),
+                (r"^MONGODB_URI$",            ExternalServiceType.DATABASE, "mongodb",  "mongodb"),
+                (r"^MONGO_URL$",              ExternalServiceType.DATABASE, "mongodb",  "mongodb"),
+                (r"^MONGODB_URL$",            ExternalServiceType.DATABASE, "mongodb",  "mongodb"),
+                (r"^POSTGRES_URL$",           ExternalServiceType.DATABASE, "postgres", "postgres"),
+                (r"^POSTGRESQL_URL$",         ExternalServiceType.DATABASE, "postgres", "postgres"),
+                (r"^MYSQL_URL$",              ExternalServiceType.DATABASE, "mysql",    "mysql"),
+                # Cache
+                (r"^REDIS_URL$",              ExternalServiceType.CACHE,    "redis",    "redis"),
+                (r"^REDIS_HOST$",             ExternalServiceType.CACHE,    "redis",    "redis"),
+                (r"^CACHE_URL$",              ExternalServiceType.CACHE,    "",         ""),
+                (r"^MEMCACHED_URL$",          ExternalServiceType.CACHE,    "memcached", "memcached"),
+                # Queue / messaging
+                (r"^KAFKA_BROKERS$",          ExternalServiceType.QUEUE,    "kafka",    "kafka"),
+                (r"^KAFKA_BOOTSTRAP_SERVERS$", ExternalServiceType.QUEUE,    "kafka",    "kafka"),
+                (r"^RABBITMQ_URL$",           ExternalServiceType.QUEUE,    "rabbitmq", "rabbitmq"),
+                (r"^AMQP_URL$",                ExternalServiceType.QUEUE,    "amqp",     "rabbitmq"),
+                (r"^NATS_URL$",               ExternalServiceType.QUEUE,    "nats",     "nats"),
+                # Storage
+                (r"^S3_BUCKET$",              ExternalServiceType.STORAGE,  "s3",       ""),
+                (r"^AWS_BUCKET$",             ExternalServiceType.STORAGE,  "s3",       ""),
+                (r"^BUCKET_NAME$",            ExternalServiceType.STORAGE,  "",         ""),
+                (r"^GCS_BUCKET$",             ExternalServiceType.STORAGE,  "gcs",      ""),
+                (r"^BLOB_CONTAINER$",         ExternalServiceType.STORAGE,  "blob",     ""),
+                # Search
+                (r"^ELASTICSEARCH_URL$",      ExternalServiceType.SEARCH,   "elasticsearch", "elasticsearch"),
+                (r"^OPENSEARCH_URL$",         ExternalServiceType.SEARCH,   "opensearch",    "opensearch"),
+            ]
+            _GENERIC_CONN_COMPILED = [
+                (re.compile(p), t, sub, n) for p, t, sub, n in _GENERIC_CONN
+            ]
+
+            # Build per-service env map (same source set the env-var
+            # wiring detector already uses).
+            _conn_env: dict[str, dict[str, str]] = {}
+            _ts_g = tool_artifacts.get("services") or {}
+            if isinstance(_ts_g, dict):
+                for _sn, _sp in _ts_g.items():
+                    if not isinstance(_sp, dict):
+                        continue
+                    _se = (_sp.get("config") or {}).get("environment") or {}
+                    if isinstance(_se, dict):
+                        _conn_env.setdefault(_sn, {}).update(
+                            {str(k): str(v) for k, v in _se.items()}
+                        )
+                    elif isinstance(_se, list):
+                        for _entry in _se:
+                            _es = str(_entry)
+                            if "=" in _es:
+                                _k, _v = _es.split("=", 1)
+                                _conn_env.setdefault(_sn, {})[_k.strip()] = _v.strip()
+            for _svc in new_services:
+                _df_env = (
+                    getattr(getattr(_svc, "dockerfile_facts", None), "env", None)
+                    or {}
+                )
+                if _df_env:
+                    _conn_env.setdefault(_svc.name, {}).update(_df_env)
+            # Also pull from config_facts (which carries .env files).
+            for _scfg_name, _scfg_blob in ((config_facts or {}).get("services") or {}).items():
+                if not isinstance(_scfg_blob, dict):
+                    continue
+                _ev = _scfg_blob.get("env_vars") or _scfg_blob.get("env") or {}
+                if isinstance(_ev, dict):
+                    _conn_env.setdefault(_scfg_name, {}).update(
+                        {str(k): str(v) for k, v in _ev.items()}
+                    )
+
+            # Index external services by subtype + name for quick lookup.
+            _ext_by_subtype = {e.subtype.lower(): e for e in ext_svcs if e.subtype}
+            _ext_by_name    = {e.name.lower(): e for e in ext_svcs}
+            _g_wired = 0
+            _g_synth = 0
+            for _src_svc, _envmap in _conn_env.items():
+                # _src_svc must be a known internal service
+                if not any(s.name == _src_svc for s in new_services):
+                    continue
+                _src_lc = _src_svc.lower()
+                for _key in _envmap:
+                    for _re_pat, _ext_type, _subtype, _dflt_name in _GENERIC_CONN_COMPILED:
+                        if not _re_pat.match(_key):
+                            continue
+                        # Find or synthesise the external service.
+                        _target_ext = None
+                        if _subtype and _subtype.lower() in _ext_by_subtype:
+                            _target_ext = _ext_by_subtype[_subtype.lower()]
+                        elif _dflt_name and _dflt_name.lower() in _ext_by_name:
+                            _target_ext = _ext_by_name[_dflt_name.lower()]
+                        if _target_ext is None and _dflt_name:
+                            # Synthesise: e.g. `MONGO_URI` on a repo
+                            # without an env-prefix detection.
+                            _target_ext = ExternalService(
+                                type=_ext_type, name=_dflt_name,
+                                version="", subtype=_subtype,
+                                source=f"env-var:{_key}",
+                            )
+                            ext_svcs.append(_target_ext)
+                            _ext_by_subtype[_subtype.lower()] = _target_ext
+                            _ext_by_name[_dflt_name.lower()] = _target_ext
+                            existing_ext.add(_dflt_name.lower())
+                            _g_synth += 1
+                        if _target_ext is None:
+                            break
+                        # Emit edge src_svc → target_ext.name
+                        _tgt_lc = _target_ext.name.lower()
+                        _key_pair = (_src_lc, _tgt_lc)
+                        if _key_pair in _existing_edge_keys:
+                            break
+                        _existing_edge_keys.add(_key_pair)
+                        # Protocol/pattern keyed off the resource type.
+                        _proto = {
+                            ExternalServiceType.DATABASE: "tcp_db",
+                            ExternalServiceType.CACHE:    "redis",
+                            ExternalServiceType.QUEUE:    "amqp",
+                            ExternalServiceType.STORAGE:  "https",
+                            ExternalServiceType.SEARCH:   "http",
+                        }.get(_ext_type, "tcp")
+                        fixed_edges.append(ServiceEdge(
+                            service_from=_src_svc,
+                            service_to=_target_ext.name,
+                            protocol=_proto,
+                            frequency_per_sec=1.0,
+                            data_size_kb=2.0,
+                            is_critical=(_ext_type in (
+                                ExternalServiceType.DATABASE,
+                                ExternalServiceType.QUEUE,
+                            )),
+                            communication_pattern="sync_external",
+                            avg_latency_ms=5.0,
+                            p99_latency_ms=20.0,
+                            request_size_kb=1.0,
+                            response_size_kb=2.0,
+                        ))
+                        _g_wired += 1
+                        break  # one match per env-var key is enough
+            logger.info(
+                "[code_intelligence] Shape G env-conn edges: derived %d "
+                "service→external edge(s); synthesised %d ExternalService(s)",
+                _g_wired, _g_synth,
+            )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] Shape G env-conn detection failed: %r",
+                _exc,
+            )
+
+        # ── Shape J: SDK-package naming → service edges ────────────────────
+        # When emailservice depends on `cartservice-client` / `@acme/user-sdk`
+        # / `payments_pb`, the package name itself encodes the producer.  This
+        # catches code-gen client packages whose `own_package` doesn't trip
+        # Shape D (the SDK is published under a different namespace than the
+        # producer's source tree), and vendored type packages that wrap proto
+        # files without the suffix conventions Shape A keys off.
+        #
+        # Pure host (no sandbox change): walks each service's
+        # `code_analysis.external_packages` against a small set of suffix
+        # patterns.  Captured name fuzzy-matches against service names
+        # (with the trailing 'service' tolerated either way) and against
+        # each service's `own_package` so monorepo packages count too.
+        #
+        # NOTE: a full contract-file ownership detector (which would also
+        # walk for `*.proto` / `openapi.{yaml,json}` files) needs sandbox
+        # enumeration that's not available in `_assemble_report`.  Adding
+        # that as Shape J-extended would be the natural next step in the
+        # SAME rebuild round as a future scip_index.py extension.
+        try:
+            # Suffix patterns indicating "client SDK package for some service":
+            # group(1) captures the SERVICE-NAME prefix; group(2) is the
+            # SDK-flavour suffix (just for logging/evidence).
+            _SDK_PKG_RES = [
+                # bare:  cartservice-client, payments_sdk, foo-api, bar-proto
+                re.compile(
+                    r"^([A-Za-z][A-Za-z0-9_-]+?)"
+                    r"[_-](client|sdk|api|proto|protos|stub|grpc|gen|types)$",
+                ),
+                # scoped: @acme/cart-client, @org/payments-sdk
+                re.compile(
+                    r"^@[A-Za-z0-9_-]+/"
+                    r"([A-Za-z][A-Za-z0-9_-]+?)"
+                    r"[_-](client|sdk|api|proto|protos|stub|grpc|gen|types)$",
+                ),
+            ]
+
+            # Build {fuzzy_key: service_name}: every service name + its
+            # `service`-suffix-stripped variant + every own_package.
+            _name_lookup_j: dict[str, str] = {}
+            for _s in new_services:
+                _nl = _s.name.lower()
+                _name_lookup_j[_nl] = _s.name
+                if _nl.endswith("service") and len(_nl) > 7:
+                    _name_lookup_j[_nl[:-7]] = _s.name
+                if "-" in _nl or "_" in _nl:
+                    _name_lookup_j[_nl.replace("-", "").replace("_", "")] = _s.name
+            for _scip_path, _facts_j in ((scip_facts or {}).get("services") or {}).items():
+                if not isinstance(_facts_j, dict):
+                    continue
+                _own = (_facts_j.get("own_package") or "").lower()
+                if not _own:
+                    continue
+                _norm = _scip_path.replace("\\", "/").strip("/")
+                for _s in new_services:
+                    _sp = (_s.path or "").replace("\\", "/").strip("/")
+                    if _sp == _norm or (_norm == "" and not _sp):
+                        _name_lookup_j[_own] = _s.name
+                        break
+
+            def _match_sdk_name(name: str) -> str | None:
+                _n = name.lower().replace("-", "").replace("_", "")
+                if _n in _name_lookup_j:
+                    return _name_lookup_j[_n]
+                # Try suffix `service` either way.
+                if _n + "service" in _name_lookup_j:
+                    return _name_lookup_j[_n + "service"]
+                # Longest-substring fallback against known names.
+                _best = None
+                _best_len = 0
+                for _k, _v in _name_lookup_j.items():
+                    if _k and _k in _n and len(_k) > _best_len:
+                        _best = _v
+                        _best_len = len(_k)
+                return _best
+
+            _j_wired = 0
+            for _src_svc in new_services:
+                _ca = getattr(_src_svc, "code_analysis", None)
+                if _ca is None:
+                    continue
+                _ext_pkgs = getattr(_ca, "external_packages", None) or []
+                _src_lc = _src_svc.name.lower()
+                for _pkg in _ext_pkgs:
+                    if not isinstance(_pkg, str) or not _pkg:
+                        continue
+                    _matched_target = None
+                    for _re_pat in _SDK_PKG_RES:
+                        _m = _re_pat.match(_pkg)
+                        if not _m:
+                            continue
+                        _captured = _m.group(1)
+                        _matched_target = _match_sdk_name(_captured)
+                        if _matched_target:
+                            break
+                    if not _matched_target or _matched_target.lower() == _src_lc:
+                        continue
+                    _key_pair = (_src_lc, _matched_target.lower())
+                    if _key_pair in _existing_edge_keys:
+                        continue
+                    _existing_edge_keys.add(_key_pair)
+                    fixed_edges.append(ServiceEdge(
+                        service_from=_src_svc.name,
+                        service_to=_matched_target,
+                        # SDK-package coupling — treat as gRPC by default
+                        # since most code-gen client SDKs back gRPC.  Could
+                        # be refined per-suffix later.
+                        protocol="grpc",
+                        frequency_per_sec=1.0,
+                        data_size_kb=2.0,
+                        is_critical=True,
+                        communication_pattern="sync_grpc",
+                        avg_latency_ms=5.0,
+                        p99_latency_ms=20.0,
+                        request_size_kb=1.0,
+                        response_size_kb=2.0,
+                    ))
+                    _j_wired += 1
+            logger.info(
+                "[code_intelligence] Shape J SDK-package edges: "
+                "derived %d edge(s) from service-SDK naming conventions",
+                _j_wired,
+            )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] Shape J SDK-package detection failed: %r",
+                _exc,
+            )
+
+        # ── Shape E: Pub/Sub topic correlation across services ─────────────
+        # Each service emits `topic_constants` = { topic: {role, file, line} }
+        # via the sandbox (SCIP-side scan of source files for topic-name
+        # literals on publish/subscribe-context lines).  Cross-reference
+        # publishers vs subscribers of the same topic to derive directed
+        # messaging edges.  High precision: a topic referenced ONLY in
+        # one service produces no edge — the correlator's join filter is
+        # the precision mechanism.
+        #
+        # Also populates `messaging_topology` entries so the architecture
+        # proposer / iac_generator can emit topic provisioning (Kafka
+        # topics, SNS/SQS, EventBridge buses, Cloud Pub/Sub).
+        try:
+            # Read directly from scip_facts (same source-of-truth pattern
+            # as Shapes A and B/D — avoids dependence on code_analysis
+            # being committed yet).
+            _scip_services_raw_e = (scip_facts or {}).get("services") or {}
+            _path_to_name_e: dict[str, str] = {}
+            for _s in new_services:
+                _sp = (_s.path or "").replace("\\", "/").strip("/")
+                if _sp:
+                    _path_to_name_e[_sp] = _s.name
+                elif new_services:
+                    _path_to_name_e[""] = _s.name
+            # topic → ({publisher_names}, {subscriber_names})
+            _topic_pub: dict[str, set[str]] = {}
+            _topic_sub: dict[str, set[str]] = {}
+            _topic_evidence: dict[str, list[tuple[str, str, int]]] = {}
+            _topic_scanned = 0
+            for _scip_path, _facts_e in _scip_services_raw_e.items():
+                if not isinstance(_facts_e, dict):
+                    continue
+                _tc = _facts_e.get("topic_constants") or {}
+                if not isinstance(_tc, dict) or not _tc:
+                    continue
+                _norm = _scip_path.replace("\\", "/").strip("/")
+                _svc_name = _path_to_name_e.get(_norm)
+                if not _svc_name and _norm == "" and new_services:
+                    _svc_name = new_services[0].name
+                if not _svc_name:
+                    continue
+                for _topic, _info in _tc.items():
+                    if not isinstance(_info, dict):
+                        continue
+                    _role = (_info.get("role") or "").lower()
+                    _topic_scanned += 1
+                    if _role in ("pub", "both"):
+                        _topic_pub.setdefault(_topic, set()).add(_svc_name)
+                    if _role in ("sub", "both"):
+                        _topic_sub.setdefault(_topic, set()).add(_svc_name)
+                    _topic_evidence.setdefault(_topic, []).append(
+                        (_svc_name, _info.get("file", ""), int(_info.get("line", 0) or 0)),
+                    )
+            _e_wired = 0
+            _topics_correlated = 0
+            for _topic, _pubs in _topic_pub.items():
+                _subs = _topic_sub.get(_topic) or set()
+                if not _subs:
+                    continue
+                _topics_correlated += 1
+                for _pub in _pubs:
+                    for _sub in _subs:
+                        if _pub == _sub:
+                            continue
+                        _key_pair = (_pub.lower(), _sub.lower())
+                        if _key_pair in _existing_edge_keys:
+                            continue
+                        _existing_edge_keys.add(_key_pair)
+                        fixed_edges.append(ServiceEdge(
+                            service_from=_pub,
+                            service_to=_sub,
+                            protocol="messaging",
+                            frequency_per_sec=1.0,
+                            data_size_kb=2.0,
+                            is_critical=False,
+                            communication_pattern="async_pubsub",
+                            avg_latency_ms=50.0,
+                            p99_latency_ms=200.0,
+                            request_size_kb=1.0,
+                            response_size_kb=0.0,
+                        ))
+                        _e_wired += 1
+            # Collect topic→pubsub-record into a local for later merge into
+            # `messaging_topology` (declared further down in section 9f).
+            # Function-scope means the variable stays visible there.
+            _shape_e_topics_for_messaging: list[dict] = []
+            for _topic in (set(_topic_pub) | set(_topic_sub)):
+                _pubs = sorted(_topic_pub.get(_topic) or set())
+                _subs = sorted(_topic_sub.get(_topic) or set())
+                if not (_pubs or _subs):
+                    continue
+                _shape_e_topics_for_messaging.append({
+                    "topic": _topic,
+                    "protocol": "pubsub",
+                    "publishers": [{"service": p} for p in _pubs],
+                    "subscribers": [{"service": s} for s in _subs],
+                    "orphan_endpoints": [],
+                })
+            logger.info(
+                "[code_intelligence] Shape E pub/sub: scanned %d topic ref(s) "
+                "across %d service(s); %d topics correlated; derived %d edge(s)",
+                _topic_scanned, len(new_services),
+                _topics_correlated, _e_wired,
+            )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] Shape E pub/sub correlation failed: %r",
+                _exc,
+            )
+            _shape_e_topics_for_messaging = []
 
         # ── 6. Languages ───────────────────────────────────────────────────────
         _NON_LANGUAGES = {
@@ -3083,6 +4441,30 @@ class CodeIntelligenceAgent(BaseAgent):
                 if _s.path:
                     _svc_by_path[_s.path.replace("\\", "/").strip("/")] = _i
 
+            # Per-service dep-install + indexer summary.  Fires for EVERY
+            # SCIP-attempted service regardless of whether the indexer
+            # succeeded — that's how we see why scip-go / scip-java / etc.
+            # produced no code_analysis for 8 of 12 microservices-demo
+            # services after the dep-install change landed.
+            for _scip_path, _facts in _scip_services.items():
+                if not isinstance(_facts, dict):
+                    continue
+                _dep_ms = _facts.get("dep_install_duration_ms", 0)
+                _dep_sum = _facts.get("dep_install_summary") or ""
+                _ok = bool(_facts.get("indexer_ok"))
+                _err = _facts.get("error") or ""
+                logger.info(
+                    "[code_intelligence] scip[%s]: lang=%s indexer_ok=%s "
+                    "files=%d dep=%dms (%s) err=%r",
+                    _scip_path,
+                    _facts.get("language") or "?",
+                    _ok,
+                    _facts.get("files_indexed", 0),
+                    _dep_ms,
+                    _dep_sum[:80] if _dep_sum else "none",
+                    _err[:80] if _err else "",
+                )
+
             for _scip_path, _facts in _scip_services.items():
                 if not isinstance(_facts, dict) or not _facts.get("indexer_ok"):
                     continue
@@ -3119,6 +4501,29 @@ class CodeIntelligenceAgent(BaseAgent):
                 # (Replaces the older `dependencies["__scip__"]` JSON-string
                 # hack — downstream synthesizers now get a typed object.)
                 from backend.shared.schemas.pipeline_state import CodeAnalysis
+                # Shape-A cross-service signal extraction.  `rpc_client_refs`
+                # is the sandbox's filtered map {ClassName: {file,line,package}}.
+                # We only need the class names for the edge resolver — the
+                # call-site location is preserved as metadata for future
+                # CodeReference generation.
+                _rpc_refs = _facts.get("rpc_client_refs") or {}
+                _rpc_classes = sorted(_rpc_refs.keys()) if isinstance(_rpc_refs, dict) else []
+                # Shape-B/D: package → [class_names], already serialised
+                # as a plain dict from the sandbox.
+                _foreign = _facts.get("foreign_class_refs") or {}
+                _foreign = (
+                    {str(p): sorted(cs) for p, cs in _foreign.items()
+                     if isinstance(cs, (list, set, tuple))}
+                    if isinstance(_foreign, dict) else {}
+                )
+                # Shape-E: topic_constants is {topic: {role, file, line}}.
+                # Pass through as-is; host correlator runs over the full set.
+                _topics = _facts.get("topic_constants") or {}
+                _topics = (
+                    {str(k): dict(v) for k, v in _topics.items()
+                     if isinstance(v, dict)}
+                    if isinstance(_topics, dict) else {}
+                )
                 _code_analysis = CodeAnalysis(
                     language               = _facts.get("language") or "",
                     files_indexed          = _facts.get("files_indexed", 0),
@@ -3131,6 +4536,15 @@ class CodeIntelligenceAgent(BaseAgent):
                     import_edge_count      = _facts.get("import_edge_count", 0),
                     cloud_sdk_call_count   = len(_facts.get("cloud_sdk_call_sites") or []),
                     call_graph_edges       = _facts.get("call_graph_edge_count", 0),
+                    rpc_client_symbols     = _rpc_classes,
+                    foreign_class_refs     = _foreign,
+                    topic_constants        = _topics,
+                    # Per-service dep-install diagnostics surfaced from
+                    # scip_index.py's _install_deps step.  Empty when SCIP
+                    # ran on a language without a dep install path or when
+                    # the rebuild predates the dep-install feature.
+                    dep_install_duration_ms = _facts.get("dep_install_duration_ms", 0),
+                    dep_install_summary    = _facts.get("dep_install_summary") or "",
                 )
                 new_services[_idx] = _svc.model_copy(update={
                     "code_analysis": _code_analysis,
@@ -3708,6 +5122,41 @@ class CodeIntelligenceAgent(BaseAgent):
         except Exception as _exc:
             logger.warning(
                 "[code_intelligence] messaging fallback failed: %r", _exc,
+            )
+
+        # ── Shape E topic merge into messaging_topology ────────────────────
+        # Shape E (sandbox SCIP topic_constants) collected pub/sub topic
+        # records earlier — merge them in now that messaging_topology is
+        # finalised by the structural/broker fallback above.  Dedup against
+        # any topic name already present (the structural path may have
+        # produced a broker-level entry that matches).
+        try:
+            _existing_topics = {
+                (t.get("topic", ""), t.get("protocol", ""))
+                for t in (messaging_topology or [])
+                if isinstance(t, dict)
+            }
+            _e_added = 0
+            for _entry in (_shape_e_topics_for_messaging or []):
+                _k = (_entry.get("topic", ""), _entry.get("protocol", ""))
+                if _k in _existing_topics:
+                    continue
+                _existing_topics.add(_k)
+                messaging_topology.append(_entry)
+                _e_added += 1
+            if _e_added:
+                logger.info(
+                    "[code_intelligence] Shape E messaging_topology: +%d "
+                    "pubsub topic(s) from SCIP topic_constants",
+                    _e_added,
+                )
+        except NameError:
+            # _shape_e_topics_for_messaging wasn't initialised — Shape E
+            # exception path already logged.
+            pass
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] Shape E topic merge failed: %r", _exc,
             )
 
         # ── 9g. Route extraction (Phase 6A: real Ingress + probe paths) ───────
@@ -4576,6 +6025,307 @@ class CodeIntelligenceAgent(BaseAgent):
                         "%s → %s (http, SPA→API)", _fe, _backend,
                     )
 
+            # ── Shape F: URL path → route_table matching ──────────────────
+            # Every unresolved HTTP edge has a `raw_value` that's a URL
+            # (literal, env-var-derived, or f-string fragment).  Many of
+            # them have a usable PATH component even when the hostname
+            # was indirected through an env var (`f"{base_url}/api/v1/users"`
+            # captures the path).  Match that path against every service's
+            # registered routes in `report_route_table`; the receiving
+            # service is the target.
+            #
+            # This catches a class of edges that compose/k8s/SCIP all miss:
+            # REST calls to peer services where the hostname is dynamic but
+            # the URL path is a literal.  No naming convention, no contract
+            # file, no SCIP symbol — just "this service hits an endpoint
+            # the other service registered."
+            try:
+                # Build a [(compiled_pattern, route_path, service_name)] index.
+                # Path templates use {id} (FastAPI/Express) or :id (Spring)
+                # or <int:id> (Flask) — normalise all three to `[^/]+`.
+                _route_idx: list[tuple[re.Pattern, str, str]] = []
+                _ROUTE_PARAM_RE = re.compile(
+                    r"\{[^/{}]+\}|<[^/<>]+>|:[A-Za-z_][A-Za-z0-9_]*"
+                )
+                for _r in (report_route_table or []):
+                    _path = (getattr(_r, "path", "") or "").strip()
+                    _svc  = (getattr(_r, "service_name", "") or "").strip()
+                    if not _path or not _svc or _path == "/":
+                        continue
+                    # Build a regex with escaped literal slashes and
+                    # `[^/]+` wildcards in place of path params.
+                    _pat = re.escape(_path)
+                    _pat = re.sub(
+                        re.escape(r"\{") + r"[^/{}]+" + re.escape(r"\}"),
+                        r"[^/]+", _pat,
+                    )
+                    _pat = re.sub(
+                        re.escape(r"\<") + r"[^/<>]+" + re.escape(r"\>"),
+                        r"[^/]+", _pat,
+                    )
+                    _pat = re.sub(
+                        r"\\:[A-Za-z_][A-Za-z0-9_]*",
+                        r"[^/]+", _pat,
+                    )
+                    _route_idx.append((
+                        re.compile(r"^" + _pat + r"(?:[/?#].*)?$"),
+                        _path, _svc,
+                    ))
+                # Longer routes first — more specific match wins.
+                _route_idx.sort(key=lambda t: -len(t[1]))
+
+                def _extract_url_path(raw: str) -> str | None:
+                    """Strip scheme+host from a URL literal; return the path."""
+                    if not raw:
+                        return None
+                    # `http://host:port/path?query` → `/path`
+                    _m = re.search(
+                        r"""https?://[^/\s'"`]+(/[^\s?#'"`]*)""", raw,
+                    )
+                    if _m:
+                        return _m.group(1) or "/"
+                    # f-string or bare path: `f"{base}/api/v1/users"` keeps
+                    # `/api/v1/users` as a literal fragment.  Match `/segment`.
+                    _m = re.search(
+                        r"""(/[A-Za-z][A-Za-z0-9_/.\-{}<>:]+)""", raw,
+                    )
+                    if _m:
+                        _p = _m.group(1)
+                        # Filter out non-path leftovers (a single segment
+                        # like `/health` is fine; `/something_with_dots`
+                        # too — but `/c:` from a Windows path isn't).
+                        if not re.match(r"^/[A-Za-z]:?$", _p):
+                            return _p
+                    return None
+
+                _resolved_via_route = []
+                _f_wired = 0
+                for _u in (unresolved_edge_findings or []):
+                    if not isinstance(_u, dict):
+                        continue
+                    _src = (_u.get("from") or "").strip()
+                    if not _src:
+                        continue
+                    _path = _extract_url_path(_u.get("raw_value", ""))
+                    if not _path:
+                        continue
+                    _matched_svc = None
+                    for _pat, _route, _svc in _route_idx:
+                        if _svc.lower() == _src.lower():
+                            continue
+                        if _pat.match(_path):
+                            _matched_svc = _svc
+                            break
+                    if not _matched_svc:
+                        continue
+                    _key_pair = (_src.lower(), _matched_svc.lower())
+                    if _key_pair in _existing_edge_keys:
+                        _resolved_via_route.append(_u)
+                        continue
+                    _existing_edge_keys.add(_key_pair)
+                    fixed_edges.append(ServiceEdge(
+                        service_from=_src,
+                        service_to=_matched_svc,
+                        protocol=(_u.get("protocol") or "http"),
+                        frequency_per_sec=1.0,
+                        data_size_kb=2.0,
+                        is_critical=False,
+                        communication_pattern="sync_http",
+                        avg_latency_ms=50.0,
+                        p99_latency_ms=200.0,
+                        request_size_kb=1.0,
+                        response_size_kb=3.0,
+                    ))
+                    _f_wired += 1
+                    _resolved_via_route.append(_u)
+                # Remove rescued entries from the unresolved list so they
+                # don't get dropped as "contentless" or surfaced as warnings.
+                if _resolved_via_route:
+                    _rids = {id(x) for x in _resolved_via_route}
+                    unresolved_edge_findings = [
+                        u for u in (unresolved_edge_findings or [])
+                        if id(u) not in _rids
+                    ]
+                logger.info(
+                    "[code_intelligence] Shape F URL→route edges: "
+                    "%d route(s) indexed across %d service(s), "
+                    "derived %d edge(s) from unresolved HTTP findings",
+                    len(_route_idx),
+                    len({s for _, _, s in _route_idx}),
+                    _f_wired,
+                )
+            except Exception as _exc:
+                logger.warning(
+                    "[code_intelligence] Shape F URL→route resolution failed: %r",
+                    _exc,
+                )
+
+            # ── Shape M: semgrep snippet → typed-target identifier ─────────
+            # The edge_resolver drops findings whose `url_value` is empty —
+            # those are typically Go/Java/Python gRPC dials whose `$TARGET`
+            # captured a struct field reference (`svc.ProductCatalogServiceAddr`)
+            # rather than a literal URL.  But semgrep's `snippet` (the raw
+            # source line) DOES contain the field reference text — and the
+            # typed-target identifier (`ProductCatalogServiceAddr`,
+            # `NewProductCatalogServiceClient`, `ProductCatalogServiceStub`)
+            # uniquely identifies the target service whose name we just
+            # need to fuzzy-match against `_known_names`.
+            #
+            # Recovers a large chunk of `unresolved=N` findings without any
+            # rebuild or SCIP fix — the snippet is already in edge_facts
+            # (emitted by edge_finder.py), we just weren't reading it.
+            try:
+                # Patterns that uniquely identify a target service by name:
+                #   * `*ServiceAddr` / `*ServiceURL` / `*ServiceHost`
+                #     / `*ServiceEndpoint` — Go config-struct fields
+                #   * `New*ServiceClient` — Go gRPC client constructor
+                #   * `*ServiceStub` — Python gRPC client
+                #   * `*ServiceGrpc.` — Java grpc-stub class
+                _TARGET_IDENT_RE = re.compile(
+                    r"\b(?:New)?"
+                    r"([A-Z][A-Za-z0-9]+?)"
+                    r"(?:Service)?"
+                    r"(?:Addr|Address|URL|Url|Host|Endpoint|"
+                    r"Client|Stub|Grpc|Target|Uri)"
+                    r"\b"
+                )
+                # Reuse the env-var prefix resolver (it implements the
+                # priority order: exact → startswith → endswith → contains).
+                def _resolve_ident_to_service(ident: str) -> str | None:
+                    _id_flat = ident.lower().replace("_", "").replace("-", "")
+                    if not _id_flat:
+                        return None
+                    _t = next((n for n in _known_names if n == _id_flat), None)
+                    if _t:
+                        return _t
+                    _t = next(
+                        (n for n in sorted(_known_names, key=len)
+                         if n.startswith(_id_flat)), None,
+                    )
+                    if _t:
+                        return _t
+                    _t = next(
+                        (n for n in sorted(_known_names, key=len)
+                         if n.endswith(_id_flat)), None,
+                    )
+                    if _t:
+                        return _t
+                    return next(
+                        (n for n in sorted(_known_names, key=len, reverse=True)
+                         if _id_flat and _id_flat in n), None,
+                    )
+
+                _m_wired = 0
+                _m_scanned = 0
+                _m_attempted = 0
+                _ef_services_m = (edge_facts or {}).get("services") or {}
+                # Build path→service longest-prefix index for src attribution.
+                _path_idx_m: list[tuple[str, str]] = []
+                for _s in new_services:
+                    _sp = (_s.path or "").replace("\\", "/").strip("/")
+                    if _sp and _sp != ".":
+                        _path_idx_m.append((_sp + "/", _s.name))
+                    elif new_services:
+                        _path_idx_m.append(("", _s.name))
+                _path_idx_m.sort(key=lambda t: len(t[0]), reverse=True)
+                for _svc_path_m, _svc_blob_m in _ef_services_m.items():
+                    if not isinstance(_svc_blob_m, dict):
+                        continue
+                    for _f in (_svc_blob_m.get("findings") or []):
+                        if not isinstance(_f, dict):
+                            continue
+                        _proto_m = _f.get("protocol") or ""
+                        if _proto_m in ("kafka", "rabbitmq", "nats", "sqs", "pubsub"):
+                            continue
+                        _snippet = _f.get("snippet") or ""
+                        if not _snippet:
+                            continue
+                        _m_scanned += 1
+                        _fp_m = (_f.get("file") or "").replace("\\", "/").lstrip("/")
+                        _src_m = next(
+                            (name for prefix, name in _path_idx_m
+                             if _fp_m.startswith(prefix) or prefix == ""),
+                            None,
+                        )
+                        if not _src_m:
+                            continue
+                        _src_lc_m = _src_m.lower()
+                        for _id_match in _TARGET_IDENT_RE.finditer(_snippet):
+                            _ident = _id_match.group(1)
+                            # Common non-service words that share the
+                            # naming shape — filter them out.
+                            if _ident.lower() in (
+                                "context", "config", "client", "server",
+                                "request", "response", "error", "status",
+                                "metadata", "options", "logger", "tracer",
+                                "buffer", "string", "bytes", "default",
+                                "test", "tests", "internal", "common",
+                            ):
+                                continue
+                            _m_attempted += 1
+                            _tgt_m = _resolve_ident_to_service(_ident)
+                            if not _tgt_m or _tgt_m.lower() == _src_lc_m:
+                                continue
+                            _key_pair_m = (_src_lc_m, _tgt_m.lower())
+                            if _key_pair_m in _existing_edge_keys:
+                                continue
+                            _existing_edge_keys.add(_key_pair_m)
+                            fixed_edges.append(ServiceEdge(
+                                service_from=_src_m,
+                                service_to=_tgt_m,
+                                # gRPC is the dominant case (struct-field
+                                # addresses on Go services); HTTP/REST is
+                                # rarer but also detected via path-component
+                                # fallbacks already.
+                                protocol=("grpc" if _proto_m in ("grpc", "rpc") else "http"),
+                                frequency_per_sec=1.0,
+                                data_size_kb=5.0,
+                                is_critical=False,
+                                communication_pattern=(
+                                    "sync_grpc" if _proto_m in ("grpc", "rpc")
+                                    else "sync_http"
+                                ),
+                                avg_latency_ms=5.0,
+                                p99_latency_ms=20.0,
+                                request_size_kb=2.0,
+                                response_size_kb=3.0,
+                            ))
+                            _m_wired += 1
+                            break  # one edge per finding is enough
+                logger.info(
+                    "[code_intelligence] Shape M snippet→identifier edges: "
+                    "scanned %d finding(s), attempted %d ident match(es), "
+                    "derived %d edge(s)",
+                    _m_scanned, _m_attempted, _m_wired,
+                )
+                # When the regex finds zero candidates despite snippets
+                # being present, dump a few samples so we can see what
+                # semgrep actually captured (variable names, env-var
+                # quotes, literal URLs, …) and tighten the regex.
+                if _m_scanned > 0 and _m_attempted == 0:
+                    _sample_snippets = []
+                    for _svc_blob_dbg in _ef_services_m.values():
+                        if not isinstance(_svc_blob_dbg, dict):
+                            continue
+                        for _f_dbg in (_svc_blob_dbg.get("findings") or []):
+                            _s_dbg = (_f_dbg or {}).get("snippet") or ""
+                            if _s_dbg.strip():
+                                _sample_snippets.append(_s_dbg.strip()[:160])
+                                if len(_sample_snippets) >= 5:
+                                    break
+                        if len(_sample_snippets) >= 5:
+                            break
+                    logger.info(
+                        "[code_intelligence] Shape M sample snippets (for "
+                        "regex tuning): %s",
+                        _sample_snippets,
+                    )
+            except Exception as _exc:
+                logger.warning(
+                    "[code_intelligence] Shape M snippet→identifier failed: %r",
+                    _exc,
+                )
+
             # Drop contentless unresolved shells.
             _before = len(unresolved_edge_findings or [])
             unresolved_edge_findings = [
@@ -5212,6 +6962,78 @@ class CodeIntelligenceAgent(BaseAgent):
                 "[code_intelligence] observability_resolver failed: %r", _exc,
             )
 
+        # ── Phase 2E side-effect: ext_svcs(tracing) → ObservabilityBackend ───
+        # The compose / k8s / dependency-tag based extractor produces
+        # entries like `ExternalService(type=TRACING, name="opentelemetry",
+        # source="env-prefix:OTEL_")` long before the grep-based
+        # observability_resolver runs.  When the source-grep doesn't fire
+        # (microservices-demo's OpenTelemetry imports are partially in
+        # generated proto code that semgrep skips), the resolver's output
+        # is empty and the proposer wrongly concludes "no observability."
+        # Bridge the slots: any tracing entry in ext_svcs that hasn't
+        # already produced an ObservabilityBackend gets one synthesised.
+        try:
+            from backend.shared.schemas.pipeline_state import ObservabilityBackend
+            _NAME_TO_KIND = {
+                "opentelemetry": "otlp",
+                "otlp":          "otlp",
+                "datadog":       "datadog",
+                "dd":            "datadog",
+                "newrelic":      "newrelic",
+                "new-relic":     "newrelic",
+                "sentry":        "sentry",
+                "prometheus":    "prometheus",
+            }
+            _kinds_have = {b.kind for b in observability_backends_out}
+            for _ext in ext_svcs:
+                if getattr(_ext.type, "value", str(_ext.type)).lower() not in (
+                    "tracing", "monitoring",
+                ):
+                    continue
+                _ekey = (
+                    _ext.name.lower()
+                    if _ext.name else ""
+                )
+                _kind = _NAME_TO_KIND.get(_ekey)
+                if not _kind:
+                    # `_ext.subtype` (if present) often carries the family:
+                    # e.g. type=tracing, subtype=opentelemetry.
+                    _sub = getattr(_ext, "subtype", "") or ""
+                    _kind = _NAME_TO_KIND.get(_sub.lower())
+                if not _kind or _kind in _kinds_have:
+                    continue
+                # If any new_service already exists with this name, an
+                # OTLP collector is already deployed (microservices-demo
+                # ships otelcollector as a service).  Otherwise the
+                # proposer needs to add one.
+                _has_collector_svc = any(
+                    "otelcollector" in s.name.lower()
+                    or "otel-collector" in s.name.lower()
+                    or "collector" == s.name.lower()
+                    for s in new_services
+                )
+                # Datadog/New Relic always need a sidecar/daemonset.
+                _needs_sidecar = _kind in ("datadog", "newrelic")
+                observability_backends_out.append(ObservabilityBackend(
+                    kind=_kind,
+                    references=[],
+                    needs_collector=(_kind == "otlp") and not _has_collector_svc,
+                    needs_sidecar=_needs_sidecar,
+                ))
+                _kinds_have.add(_kind)
+                logger.info(
+                    "[code_intelligence] observability[ext-svc bridge]: "
+                    "%s (from ext_svc name=%r, needs_collector=%s, needs_sidecar=%s)",
+                    _kind, _ext.name,
+                    (_kind == "otlp") and not _has_collector_svc,
+                    _needs_sidecar,
+                )
+        except Exception as _exc:
+            logger.warning(
+                "[code_intelligence] observability ext-svc bridge failed: %r",
+                _exc,
+            )
+
         # ── Phase 2A: cloud SDK call sites → required_cloud_resources ────────
         # Aggregate ScanHits from the sandbox grep into CloudResourceRef
         # entries and union each service's IAM actions.  Pure-function call;
@@ -5415,7 +7237,7 @@ if __name__ == "__main__":
         agent = CodeIntelligenceAgent()
 
         state = PipelineState(
-            repo_url="https://github.com/dbt-labs/jaffle_shop_duckdb",
+            repo_url="https://github.com/GoogleCloudPlatform/microservices-demo",
             run_id=str(uuid4()),
             user_id="test_user"
         )

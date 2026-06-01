@@ -42,8 +42,13 @@ def _detect_lang(service_path, exclude_subdirs=None, debug=None):
     so the caller can surface diagnostic info in the run output.
     """
     exclude_subdirs = set(exclude_subdirs or [])
-    counts = {"python": 0, "typescript": 0, "go": 0, "java": 0}
-    sample_files = {"typescript": [], "python": [], "go": [], "java": []}
+    # `csharp` is detected for diagnostic visibility but routed to a no-op
+    # indexer (scip-csharp doesn't exist as a maintained tool).  Marking
+    # it explicitly is better than mis-classifying as null — keeps the
+    # service in the per-service diagnostic log so the operator sees
+    # "C# not supported" rather than "no recognized source files".
+    counts = {"python": 0, "typescript": 0, "go": 0, "java": 0, "csharp": 0}
+    sample_files = {"typescript": [], "python": [], "go": [], "java": [], "csharp": []}
     walked_dirs = []
     for dp, dns, fns in os.walk(service_path):
         rel = os.path.relpath(dp, service_path)
@@ -69,6 +74,8 @@ def _detect_lang(service_path, exclude_subdirs=None, debug=None):
                 bucket = "go"
             elif ext == ".java":
                 bucket = "java"
+            elif ext in (".cs", ".csx"):
+                bucket = "csharp"
             if bucket:
                 counts[bucket] += 1
                 if len(sample_files[bucket]) < 5:
@@ -84,7 +91,192 @@ def _detect_lang(service_path, exclude_subdirs=None, debug=None):
     return lang if n > 0 else None
 
 
-def _run_indexer(lang, service_path):
+# ── Dep install (must run BEFORE _run_indexer) ──────────────────────────────
+#
+# scip-python / scip-go / scip-java / scip-typescript resolve external
+# symbols by looking at the packages that are actually INSTALLED — pip's
+# site-packages, GOPATH/pkg/mod, Maven's local repo, node_modules.
+# Without that, every external import comes back as an unresolved name
+# and the indexer's `external_packages` set stays nearly empty.  For
+# microservices-demo this produced files_indexed=12 across 12 services
+# (vs the ground truth of dozens of files per service) and own_package
+# was detectable in only 1 of 12 services — cascading into every
+# downstream cross-service edge detector returning zero.
+#
+# Per-language strategy:
+#   Python: pip install -r requirements.txt / pyproject.toml deps into
+#           a per-service dir; PYTHONPATH passed to scip-python.
+#   Go:     go mod download (uses GOPATH/pkg/mod, no extra path needed).
+#   Java:   mvn dependency:resolve (uses ~/.m2/repository).
+#   Node:   npm install --omit=dev for scip-typescript.
+#
+# Aggressive timeouts because the sandbox-side budget is bounded; if a
+# language install times out, the indexer runs anyway and produces a
+# partial index — better than no index.
+
+_DEP_INSTALL_TIMEOUTS = {
+    "python":     90,
+    "go":         90,
+    "java":       240,
+    "typescript": 180,
+}
+
+
+def _install_deps(lang, service_path):
+    """Install language deps for a service before running the SCIP indexer.
+
+    Returns (extra_env_overrides_dict_or_none, duration_ms, summary_str).
+    `extra_env_overrides` is merged into the env passed to scip-* below
+    (e.g. PYTHONPATH for Python).  None means no overrides needed.
+    """
+    t0 = time.time()
+    timeout = _DEP_INSTALL_TIMEOUTS.get(lang, 60)
+
+    if lang == "python":
+        req = os.path.join(service_path, "requirements.txt")
+        pyproject = os.path.join(service_path, "pyproject.toml")
+        setup_py = os.path.join(service_path, "setup.py")
+        target = os.path.join(service_path, ".scip_pyenv")
+        cmd = None
+        if os.path.isfile(req):
+            cmd = ["pip", "install", "--quiet", "--no-warn-script-location",
+                   "--no-deps", "--target", target, "-r", req]
+        elif os.path.isfile(pyproject):
+            cmd = ["pip", "install", "--quiet", "--no-warn-script-location",
+                   "--no-deps", "--target", target, service_path]
+        elif os.path.isfile(setup_py):
+            cmd = ["pip", "install", "--quiet", "--no-warn-script-location",
+                   "--no-deps", "--target", target, service_path]
+        if cmd is None:
+            return None, int((time.time() - t0) * 1000), "no-pyreq"
+        try:
+            r = subprocess.run(cmd, capture_output=True, timeout=timeout)
+            ms = int((time.time() - t0) * 1000)
+            if r.returncode != 0:
+                return None, ms, "pip exit {}: {}".format(
+                    r.returncode,
+                    (r.stderr or b"")[-200:].decode("utf-8", "replace"),
+                )
+            return ({"PYTHONPATH": target},
+                    ms, "pip ok (target={})".format(target))
+        except subprocess.TimeoutExpired:
+            return None, int((time.time() - t0) * 1000), \
+                "pip timeout ({}s)".format(timeout)
+        except FileNotFoundError:
+            return None, int((time.time() - t0) * 1000), "pip not found"
+
+    if lang == "go":
+        gomod = os.path.join(service_path, "go.mod")
+        if not os.path.isfile(gomod):
+            return None, int((time.time() - t0) * 1000), "no-gomod"
+        try:
+            # GOTOOLCHAIN=auto: Go 1.21+ supports auto-fetch of the
+            # toolchain version a `go.mod` requires.  Without this,
+            # microservices-demo (which requires Go 1.25) errors with
+            # "go.mod requires go >= 1.25.0 (running go 1.21.10;
+            # GOTOOLCHAIN)" and dep download fails.  Auto lets Go pull
+            # the right toolchain on demand from go.dev/dl/.
+            go_env = dict(os.environ)
+            go_env["GOTOOLCHAIN"] = "auto"
+            r = subprocess.run(
+                ["go", "mod", "download"],
+                capture_output=True, timeout=timeout, cwd=service_path,
+                env=go_env,
+            )
+            ms = int((time.time() - t0) * 1000)
+            if r.returncode != 0:
+                return None, ms, "go mod exit {}: {}".format(
+                    r.returncode,
+                    (r.stderr or b"")[-200:].decode("utf-8", "replace"),
+                )
+            # Propagate GOTOOLCHAIN so scip-go uses the same auto-fetched
+            # toolchain.  Without this, scip-go would error out again
+            # even after `go mod download` succeeded.
+            return {"GOTOOLCHAIN": "auto"}, ms, "go mod download ok"
+        except subprocess.TimeoutExpired:
+            return None, int((time.time() - t0) * 1000), \
+                "go mod timeout ({}s)".format(timeout)
+        except FileNotFoundError:
+            return None, int((time.time() - t0) * 1000), "go not found"
+
+    if lang == "java":
+        pom = os.path.join(service_path, "pom.xml")
+        gradle = os.path.join(service_path, "build.gradle")
+        gradle_kts = os.path.join(service_path, "build.gradle.kts")
+        try:
+            if os.path.isfile(pom):
+                r = subprocess.run(
+                    ["mvn", "-q", "-B", "-DskipTests=true",
+                     "dependency:resolve"],
+                    capture_output=True, timeout=timeout, cwd=service_path,
+                )
+            elif os.path.isfile(gradle) or os.path.isfile(gradle_kts):
+                # Strongly prefer ./gradlew — fresh clones often lose the
+                # executable bit, so chmod it first.  System `gradle` is
+                # NOT installed in the sandbox image (we ship Maven only),
+                # so falling back to `gradle` produces ENOENT.
+                gw = os.path.join(service_path, "gradlew")
+                if os.path.isfile(gw):
+                    try:
+                        os.chmod(gw, 0o755)
+                    except OSError:
+                        pass
+                    cmd = ["bash", gw, "--quiet", "--no-daemon", "dependencies"]
+                else:
+                    cmd = ["mvn", "-q", "-B", "-DskipTests=true",
+                           "dependency:resolve"]  # last-resort
+                r = subprocess.run(
+                    cmd,
+                    capture_output=True, timeout=timeout, cwd=service_path,
+                )
+            else:
+                return None, int((time.time() - t0) * 1000), "no-javaproj"
+            ms = int((time.time() - t0) * 1000)
+            if r.returncode != 0:
+                return None, ms, "mvn/gradle exit {}: {}".format(
+                    r.returncode,
+                    (r.stderr or b"")[-200:].decode("utf-8", "replace"),
+                )
+            return None, ms, "java deps ok"
+        except subprocess.TimeoutExpired:
+            return None, int((time.time() - t0) * 1000), \
+                "java deps timeout ({}s)".format(timeout)
+        except FileNotFoundError as exc:
+            return None, int((time.time() - t0) * 1000), \
+                "java toolchain missing: {}".format(exc)
+
+    if lang == "typescript":
+        pkg = os.path.join(service_path, "package.json")
+        if not os.path.isfile(pkg):
+            return None, int((time.time() - t0) * 1000), "no-package.json"
+        # Skip if node_modules already populated (covers fixture repos
+        # that vendor their deps).
+        if os.path.isdir(os.path.join(service_path, "node_modules")):
+            return None, int((time.time() - t0) * 1000), \
+                "node_modules already present"
+        try:
+            r = subprocess.run(
+                ["npm", "install", "--silent", "--omit=dev",
+                 "--no-audit", "--no-fund", "--ignore-scripts"],
+                capture_output=True, timeout=timeout, cwd=service_path,
+            )
+            ms = int((time.time() - t0) * 1000)
+            if r.returncode != 0:
+                return None, ms, "npm exit {}: {}".format(
+                    r.returncode,
+                    (r.stderr or b"")[-200:].decode("utf-8", "replace"),
+                )
+            return None, ms, "npm install ok"
+        except subprocess.TimeoutExpired:
+            return None, int((time.time() - t0) * 1000), \
+                "npm timeout ({}s)".format(timeout)
+        except FileNotFoundError:
+            return None, int((time.time() - t0) * 1000), "npm not found"
+
+    return None, int((time.time() - t0) * 1000), "lang={}".format(lang)
+
+
+def _run_indexer(lang, service_path, extra_env=None):
     """Invoke scip-<lang>; return (scip_file_path, stderr_summary, duration_ms)."""
     out_scip = os.path.join(service_path, "index.scip")
     # Remove stale index so we don't read the previous run.
@@ -98,7 +290,15 @@ def _run_indexer(lang, service_path):
     # uniform: scip-typescript silently ignores `--cwd` (was the cause of
     # `missing tsconfig.json` errors with no actual missing file).
     if lang == "python":
-        cmd = ["scip-python", "index", "--project-name", "service",
+        # `--project-name` becomes the canonical SCIP package name for the
+        # service's symbols.  Hardcoding "service" made every Python svc
+        # appear to "own" the package called "service", breaking Shape D
+        # (cross-service type imports) because owners aren't unique.  Use
+        # the service directory's basename instead — so emailservice ends
+        # up as `emailservice`, recommendationservice as `recommendationservice`,
+        # etc.  Falls back to "service" only for unnamed root scans.
+        _proj = os.path.basename(service_path.rstrip("/")) or "service"
+        cmd = ["scip-python", "index", "--project-name", _proj,
                "--output", out_scip]
     elif lang == "typescript":
         cmd = ["scip-typescript", "index", "--output", out_scip]
@@ -106,21 +306,28 @@ def _run_indexer(lang, service_path):
         cmd = ["scip-go", "--output", out_scip]
     elif lang == "java":
         cmd = ["scip-java", "index", "--output", out_scip]
+    elif lang == "csharp":
+        # scip-csharp doesn't exist as a maintained tool.  Surface this
+        # clearly so the operator can see the gap rather than a generic
+        # "unsupported" message that gets lost.
+        return None, "csharp_no_indexer: scip-csharp not available", 0
     else:
         return None, "unsupported language: " + str(lang), 0
 
-    # For pure-JS projects, scip-typescript still needs a tsconfig.json or
-    # jsconfig.json to know what to index.  Auto-generate a minimal jsconfig
-    # if neither exists; clean it up afterwards so the workspace is
-    # observationally unchanged (purely cosmetic â€” sandbox is throwaway,
-    # but it keeps subsequent runs deterministic).
+    # For pure-JS projects, scip-typescript needs a tsconfig.json
+    # SPECIFICALLY — it ignores jsconfig.json (confirmed empirically:
+    # currencyservice + paymentservice failed with `missing tsconfig.json`
+    # despite the auto-created jsconfig).  Generate a minimal tsconfig
+    # with allowJs/checkJs=false so the indexer treats the JS files as
+    # source.  Clean up afterwards so the workspace is unchanged.
     created_config = None
     if lang == "typescript":
         tsconfig = os.path.join(service_path, "tsconfig.json")
         jsconfig = os.path.join(service_path, "jsconfig.json")
         if not os.path.isfile(tsconfig) and not os.path.isfile(jsconfig):
             try:
-                with open(jsconfig, "w") as _f:
+                # Write tsconfig.json (was jsconfig.json — see comment above).
+                with open(tsconfig, "w") as _f:
                     _f.write(json.dumps({
                         "compilerOptions": {
                             "allowJs": True,
@@ -138,15 +345,25 @@ def _run_indexer(lang, service_path):
                         ],
                         "exclude": ["node_modules", "dist", "build", "coverage"],
                     }))
-                created_config = jsconfig
+                created_config = tsconfig
             except OSError:
                 pass
+
+    # Merge optional extra env (e.g. PYTHONPATH from _install_deps).
+    indexer_env = None
+    if extra_env:
+        indexer_env = dict(os.environ)
+        for k, v in extra_env.items():
+            if k == "PYTHONPATH" and "PYTHONPATH" in indexer_env:
+                indexer_env[k] = v + ":" + indexer_env["PYTHONPATH"]
+            else:
+                indexer_env[k] = v
 
     t0 = time.time()
     try:
         r = subprocess.run(
             cmd, capture_output=True, timeout=INDEXER_TIMEOUT_SEC,
-            cwd=service_path,
+            cwd=service_path, env=indexer_env,
         )
         ms = int((time.time() - t0) * 1000)
         if r.returncode != 0 and not os.path.isfile(out_scip):
@@ -196,6 +413,61 @@ def _is_internal(symbol_str):
         return False
     package, version = parts[2], parts[3]
     return package in (".", "local", "", "$root") or version in (".", "local")
+
+
+# ── Cross-service edge signals (Shape A — RPC client stubs) ─────────────────
+#
+# SCIP resolves typed-symbol references at index time.  For every external
+# symbol reference in a service, we can read the trailing class/type name
+# and filter for generated-RPC-client naming conventions:
+#
+#   Python: ProductCatalogServiceStub   (gRPC code-gen suffix)
+#   Go    : ProductCatalogServiceClient (gRPC code-gen suffix)
+#   Java  : ProductCatalogServiceGrpc   (gRPC code-gen suffix)
+#   Twirp : ProductCatalogServiceTwirpClient
+#   Connect: ProductCatalogServiceConnectClient
+#
+# When emailservice imports `ProductCatalogServiceStub`, that type exists
+# for exactly one reason: to talk to productcatalogservice.  The agent
+# host doesn't need to know the runtime address (which is what semgrep
+# can't recover from variable references) — the typed-client import IS
+# the edge signal.  Output is a deduplicated list of class names per
+# service, ~few hundred bytes max even for the busiest service — well
+# under the WS corruption envelope that forced the summary-to-count
+# compromise for the full graph.
+_RPC_CLIENT_SUFFIX_RE = re.compile(
+    r"^[A-Z][A-Za-z0-9]+(?:Service)?"
+    r"(?:Stub|Client|Grpc|TwirpClient|ConnectClient|ServiceProxy)$"
+)
+
+
+def _symbol_descriptor_name(symbol_str):
+    """Return the last class-like descriptor name of a SCIP symbol, or None.
+
+    SCIP descriptors are slash-separated (`pkg/sub/ClassName#methodName().`).
+    The kind suffix is one of `#` (type), `.` (term/var), `()` (function),
+    `[]` (type parameter).  We strip that and return the bare name when it
+    starts with an upper-case letter (class-like).
+    """
+    if not symbol_str:
+        return None
+    parts = symbol_str.split(" ", 4)
+    if len(parts) < 5:
+        return None
+    descriptors = parts[4]
+    # Walk path segments from rightmost so we get the most specific name.
+    for seg in reversed(descriptors.split("/")):
+        bare = re.split(r"[#.()\[\]]", seg, maxsplit=1)[0]
+        if bare and bare[0:1].isupper():
+            return bare
+    return None
+
+
+def _is_rpc_client_symbol(name):
+    """True if `name` (a SCIP class-descriptor) matches a generated-RPC-
+    client naming convention.  Matches drive Shape-A cross-service edges
+    in the host resolver."""
+    return bool(name and _RPC_CLIENT_SUFFIX_RE.match(name))
 
 
 def _occ_role_has(occ, role_bit):
@@ -326,6 +598,22 @@ def _parse_scip(scip_path):
     external_refs = {}     # rel_path â†’ set of external package names
     call_graph = {}        # caller_symbol â†’ set of callee_symbols
     cloud_sites = []
+    # Shape-A cross-service signal: every external symbol whose class-
+    # descriptor name matches an RPC-client naming convention.  Keyed
+    # by name to dedupe across files; the file/line of first occurrence
+    # is preserved for the host to construct CodeReferences.
+    rpc_client_refs = {}   # class_name â†’ {first_file, first_line, package}
+    # Shape-B/D cross-service signal: every CLASS-LIKE external symbol
+    # grouped by its source package.  The host correlates the package
+    # against {service.code_analysis.own_package} to map "this service
+    # imports a type from another service's package tree" → an edge.
+    # Captures monorepo-internal type sharing (Shape B — `from
+    # users.models import User` where `users/` lives in src/userservice/)
+    # and cross-service SDK package imports (Shape D — emailservice
+    # imports `checkoutservice/protos`).  Class-level granularity lets
+    # the host show WHICH types are shared as edge evidence; package-
+    # level matching gives the actual edge.
+    foreign_class_refs = {}  # package â†’ set of class_names referenced
     role_stats = {"definition": 0, "import": 0, "read": 0, "write": 0,
                   "other": 0, "total": 0}
 
@@ -390,6 +678,28 @@ def _parse_scip(scip_path):
                             "line": occ.range[0] + 1 if occ.range else 0,
                             "caller": enc[0] if enc else None,
                         })
+                    # Shape-A: filter for RPC-client class names.  Dedup
+                    # by class name across files — the host doesn't need
+                    # every call site, just "did service X import the
+                    # ProductCatalogServiceStub type?".
+                    _class_name = _symbol_descriptor_name(sym)
+                    if _class_name and _is_rpc_client_symbol(_class_name):
+                        if _class_name not in rpc_client_refs:
+                            rpc_client_refs[_class_name] = {
+                                "file":    rel,
+                                "line":    occ.range[0] + 1 if occ.range else 0,
+                                "package": pkg,
+                            }
+                    # Shape-B/D: every class-like (capitalised first char)
+                    # external symbol, grouped by its source package.
+                    # Filtering to class-like names alone keeps the
+                    # payload tight — function/method refs would explode
+                    # the dict size by 10-50× and rarely encode the
+                    # service-ownership signal anyway.  Same descriptor
+                    # extractor as Shape A; the suffix filter is what
+                    # differentiates them.
+                    if _class_name and _class_name[0:1].isupper():
+                        foreign_class_refs.setdefault(pkg, set()).add(_class_name)
 
         import_graph[rel] = sorted(imps)
         external_refs[rel] = sorted(exts)
@@ -414,6 +724,13 @@ def _parse_scip(scip_path):
         "external_refs":        external_refs,
         "call_graph":           {k: sorted(v) for k, v in call_graph.items()},
         "cloud_sdk_call_sites": uniq_sites,
+        # Shape-A cross-service edge signal: per-class first-occurrence info.
+        "rpc_client_refs":      rpc_client_refs,
+        # Shape-B/D cross-service edge signal: every class-like external
+        # symbol grouped by its source package.  Host correlates each
+        # package against {service.own_package} to derive edges.
+        # Sets serialised as sorted lists for JSON.
+        "foreign_class_refs":   {p: sorted(cs) for p, cs in foreign_class_refs.items()},
         "files_indexed":        len(docs),
         "role_stats":           role_stats,
         "kind_stats":           dict(top_kinds),
@@ -760,6 +1077,102 @@ def _classify_external_import(imp, lang, own_pkg, internal_tops):
     return s
 
 
+# ── Shape-E messaging constants (Pub/sub topic edges) ───────────────────────
+#
+# Detect string literals that look like topic names AND appear on lines with
+# publish/subscribe semantics.  Output: { topic_name: {role, file, line} }
+# where role is "pub" (publisher), "sub" (subscriber), or "both".
+#
+# Host-side correlator pairs publishers and subscribers of the same topic
+# across services to derive directed edges.  This is the workhorse signal
+# for event-driven architectures (Kafka, RabbitMQ, SNS/SQS, NATS, EventBridge,
+# Cloud Pub/Sub).
+#
+# Recall-vs-precision posture: this is a regex over source text, NOT a SCIP
+# symbol resolution.  The host filters by cross-service topic match (publishers
+# and subscribers of the SAME topic must both be detected for an edge), which
+# is a strong precision filter — a stray topic-like string in one service
+# alone produces no edges.
+
+# Topic name shape: lowercase letters/digits with dot/dash/underscore
+# separators, at least two segments.  Catches `user.created`, `order_event`,
+# `payment.succeeded`, `shipping-update`.  Min 4 chars to avoid noise.
+_TOPIC_LITERAL_RE = re.compile(
+    r"""['"]([a-z][a-z0-9]*(?:[.\-_][a-z][a-z0-9]*){1,})['"]""",
+)
+
+# Publish-side keywords.  Looking for these on the same line as the topic
+# literal.  Covers: Kafka producers, RabbitMQ/AMQP, AWS SNS/SQS/EventBridge,
+# GCP Pub/Sub, Azure Service Bus, Redis pub/sub, NATS.
+_PUB_KW_RE = re.compile(
+    r"\b(?:publish|produce|emit|\.send\b|"
+    r"send_message|send_messages|put_events|publish_message|"
+    r"@?Publisher|KafkaProducer|sns_publish|sqs_send|"
+    r"basic_publish|topic\.publish|producer\.send)\b",
+    re.IGNORECASE,
+)
+
+# Subscribe-side keywords.
+_SUB_KW_RE = re.compile(
+    r"\b(?:consume|subscribe|on_message|"
+    r"@?Consumer|@?Subscriber|@?KafkaListener|@?EventListener|"
+    r"KafkaConsumer|RabbitMQConsumer|"
+    r"basic_consume|message_handler|receive_message|"
+    r"@app\.task|@shared_task|@celery\.task)\b",
+    re.IGNORECASE,
+)
+
+
+def _scan_messaging_constants(service_path, lang):
+    """Walk source files; extract topic literals on lines with pub/sub kw.
+
+    Returns: {topic_name: {role: 'pub'|'sub'|'both', file, line}}
+    First-occurrence file/line are preserved as evidence for the host.
+    """
+    out = {}
+
+    _EXT_MAP = {
+        "python":     (".py",),
+        "go":         (".go",),
+        "java":       (".java", ".kt"),
+        "typescript": (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"),
+        "javascript": (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"),
+    }
+    exts = _EXT_MAP.get(lang, (".py", ".go", ".java", ".ts", ".js"))
+
+    for dp, dns, fns in os.walk(service_path):
+        dns[:] = [d for d in dns
+                  if d not in SKIP_DIRS and not d.startswith(".")]
+        for fn in fns:
+            if os.path.splitext(fn)[1].lower() not in exts:
+                continue
+            p = os.path.join(dp, fn)
+            try:
+                with open(p, "r", encoding="utf-8", errors="replace") as f:
+                    text = f.read(250_000)
+            except OSError:
+                continue
+            rel = os.path.relpath(p, service_path).replace("\\", "/")
+            for lineno, line in enumerate(text.split("\n"), start=1):
+                if "'" not in line and '"' not in line:
+                    continue
+                has_pub = bool(_PUB_KW_RE.search(line))
+                has_sub = bool(_SUB_KW_RE.search(line))
+                if not (has_pub or has_sub):
+                    continue
+                for m in _TOPIC_LITERAL_RE.finditer(line):
+                    topic = m.group(1)
+                    role = "pub" if has_pub else "sub"
+                    if topic in out:
+                        if out[topic]["role"] != role:
+                            out[topic]["role"] = "both"
+                    else:
+                        out[topic] = {
+                            "role": role, "file": rel, "line": lineno,
+                        }
+    return out
+
+
 def _scan_imports_regex(service_path, lang):
     """Text-level pass over source files to collect imported top-level names.
 
@@ -1053,7 +1466,14 @@ def _analyze(service_path, exclude_subdirs=None):
         out["error"] = "no recognized source files"
         return out
 
-    scip_path, err, ms = _run_indexer(lang, service_path)
+    # Install language deps so scip-* can resolve external symbols.
+    # Without this, external_packages is empty and own_package detection
+    # fails on every service — cascading into zero edges downstream.
+    dep_env, dep_ms, dep_summary = _install_deps(lang, service_path)
+    out["dep_install_duration_ms"] = dep_ms
+    out["dep_install_summary"] = dep_summary
+
+    scip_path, err, ms = _run_indexer(lang, service_path, extra_env=dep_env)
     out["duration_ms"] = ms
     if scip_path is None:
         out["error"] = err
@@ -1115,6 +1535,21 @@ def _analyze(service_path, exclude_subdirs=None):
     out["import_edge_count"]     = sum(len(v) for v in facts["import_graph"].values())
     out["call_graph_edge_count"] = sum(len(v) for v in facts["call_graph"].values())
     out["cloud_sdk_call_sites"]  = facts["cloud_sdk_call_sites"]
+    # Shape-A: filtered RPC-client references for cross-service edge derivation.
+    # Compact even on the chattiest service: { ClassName: {file, line, package} }.
+    out["rpc_client_refs"]       = facts.get("rpc_client_refs") or {}
+    # Shape-B/D: package → [class_names] for ALL class-like external refs.
+    # Host correlates package against {service.own_package} to derive edges.
+    out["foreign_class_refs"]    = facts.get("foreign_class_refs") or {}
+    # Shape-E: topic literals appearing on publish/subscribe-context lines.
+    # { topic: {role, file, line} }.  Host correlates publishers ↔ subscribers
+    # of the same topic across services.  Cheap (regex over source files we
+    # already walk for _scan_imports_regex); precision is enforced host-side
+    # by requiring the same topic to appear on BOTH ends.
+    try:
+        out["topic_constants"]   = _scan_messaging_constants(service_path, lang)
+    except Exception:
+        out["topic_constants"]   = {}
     out["entry_modules"]         = _ems
     out["primary_entry_module"]  = _pick_primary_entry(_ems, lang)
     out["role_stats"]            = facts.get("role_stats", {})
