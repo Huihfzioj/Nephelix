@@ -351,6 +351,100 @@ class OrgCostAggregate(BaseModel):
     accounts: list[OrgCostSummaryItem] = Field(default_factory=list)
 
 
+class IaCCostComponent(BaseModel):
+    """One priced line item of a generated Terraform resource (e.g. the
+    compute hours of an instance, or the provisioned IOPS of a volume)."""
+    name: str
+    unit: str = ""
+    monthly_quantity: Optional[float] = None
+    monthly_cost_usd: float = 0.0
+    price_not_found: bool = False
+
+
+class IaCResourceCost(BaseModel):
+    """Estimated monthly cost of a single resource in the generated IaC."""
+    name: str                       # Terraform address, e.g. aws_instance.web
+    resource_type: str = ""         # e.g. aws_instance
+    monthly_cost_usd: float = 0.0
+    hourly_cost_usd: float = 0.0
+    cost_components: list[IaCCostComponent] = Field(default_factory=list)
+
+
+class IaCCostRecommendation(BaseModel):
+    """A cost-optimization recommendation for the generated infrastructure.
+
+    Field shape mirrors Infracost's `Policy` object (id/title/description/
+    resource_type/address/suggested/no_cost/cost) so it reads the same as the
+    recommendations Infracost Cloud returns — but it's computed locally by our
+    own rules engine from the breakdown, so nothing about the infrastructure
+    leaves the host. `no_cost=True` marks changes with negligible cost/effort
+    (e.g. an EBS volume-type switch) vs. ones needing validation.
+    """
+    id: str                                  # e.g. "aws-ebs-gp3"
+    title: str
+    description: str
+    resource_type: str = ""
+    address: str = ""                        # Terraform address, e.g. aws_instance.web
+    suggested: str = ""                      # the concrete change to make
+    no_cost: bool = False
+    current_monthly_cost_usd: float = 0.0
+    estimated_savings_usd: Optional[float] = None
+
+
+class IaCCostEstimate(BaseModel):
+    """Pre-deployment cost estimate of the Terraform the pipeline generated.
+
+    Produced by running Infracost over `IaCOutput.terraform_files` BEFORE
+    anything is provisioned — distinct from the post-deployment billing
+    data in `FinOpsReport`.  `available=False` (with `error` set) means the
+    estimate could not be produced (infracost binary / API key missing, or
+    the HCL failed to parse) — callers should treat it as "no estimate"
+    rather than "0 cost".
+    """
+    available: bool = True
+    currency: str = "USD"
+    total_monthly_cost_usd: float = 0.0
+    total_hourly_cost_usd: float = 0.0
+    resources: list[IaCResourceCost] = Field(default_factory=list)
+    total_detected_resources: int = 0
+    total_supported_resources: int = 0
+    total_unsupported_resources: int = 0
+    total_no_price_resources: int = 0
+    # resource_type -> count, for the resources infracost could not price.
+    unsupported_resource_counts: dict[str, int] = Field(default_factory=dict)
+    infracost_version: str = ""
+    # Project-level parse errors / warnings surfaced by infracost.
+    diagnostics: list[str] = Field(default_factory=list)
+
+    # ── Usage-based accuracy ────────────────────────────────────────────
+    # Which scale tier ("small" | "medium" | "large") the usage-file was
+    # generated for, so usage-based costs (Lambda invocations, S3 requests,
+    # NAT GB, data transfer) are priced instead of assumed 0. "" = none.
+    usage_profile: str = ""
+
+    # ── Run-over-run cost diff (Infracost `diff` vs a saved baseline) ────
+    has_diff: bool = False
+    past_monthly_cost_usd: Optional[float] = None     # previous run's total
+    diff_monthly_cost_usd: Optional[float] = None     # this run − previous (signed)
+
+    # ── Budget guardrail ────────────────────────────────────────────────
+    budget_usd: Optional[float] = None
+    over_budget: bool = False
+    budget_overage_usd: float = 0.0
+    # Most expensive resources, highest first — drives cost recommendations.
+    top_cost_drivers: list[IaCResourceCost] = Field(default_factory=list)
+
+    # ── Cost-optimization recommendations (Infracost-style, computed locally) ─
+    recommendations: list[IaCCostRecommendation] = Field(default_factory=list)
+    estimated_savings_usd: float = 0.0       # sum of recommendation savings
+
+    # ── Human-readable report (markdown) for the PR / frontend ──────────
+    summary_markdown: str = ""
+
+    generated_at: str = Field(default_factory=lambda: datetime.utcnow().isoformat())
+    error: Optional[str] = None
+
+
 class FinOpsReport(BaseModel):
     cloud_account_id: str
     cloud_type: str

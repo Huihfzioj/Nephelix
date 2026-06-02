@@ -38,8 +38,12 @@ _STAGE_PROGRESS: dict[str, int] = {
     "iac_generator": 75,
     "iac_security_scan": 80,
     "security_compliance": 85,
-    "human_approval": 90,
-    "finops": 95,
+    # FinOps now runs BEFORE the approval gate (cost report informs the
+    # deploy decision), so it sits below human_approval on the progress bar.
+    "finops": 88,
+    "human_approval": 92,
+    # Post-approval: observability applies the Terraform and observes.
+    "observability": 97,
     "done": 100,
 }
 

@@ -87,6 +87,15 @@ class RunStatusResponse(BaseModel):
     # Step 3 of the wizard render the locked decisions for user review
     # at the architecture-approval pause.
     proposed_architecture: dict | None = None
+    # ── FinOps (cost) outputs ────────────────────────────────────────────
+    # Produced by the finops node, which now runs BEFORE the human-approval
+    # gate.  `iac_cost_estimate` is the Infracost breakdown of the generated
+    # Terraform (projected monthly cost, diff vs last run, budget status,
+    # top cost drivers, markdown report); `finops_reports` is best-effort
+    # current spend on the user's connected accounts.  The wizard's approval
+    # step renders these so the developer can decide whether to deploy.
+    iac_cost_estimate: dict | None = None
+    finops_reports: list[dict] | None = None
     error: str | None
 
 
@@ -151,316 +160,218 @@ class ApprovalRequest(BaseModel):
 
 # ── Background pipeline runner ────────────────────────────────────────────────
 
-async def run_pipeline(run_id: str, repo_url: str, config: PipelineConfig):
-    """Runs the full agent pipeline via LangGraph in the background."""
-    _runs[run_id]["status"] = "running"
-    update_pipeline_run(run_id, status="running")
+def _capture_finops(run_id: str, get) -> None:
+    """Snapshot the finops node's outputs into the in-memory run store and
+    persist the headline monthly cost.  `get(key)` reads the node delta.
+
+    Called for the `finops` node, which runs just before the human-approval
+    gate — so by the time the wizard renders the gate, the cost estimate and
+    any account reports are already available on /status/{run_id}.
+    """
+    est = get("iac_cost_estimate")
+    if est is not None:
+        try:
+            est_dict = est.model_dump(mode="json") if hasattr(est, "model_dump") else dict(est)
+        except Exception as exc:
+            logger.warning("[pipeline] run %s — could not serialize iac_cost_estimate: %r",
+                           run_id, exc)
+            est_dict = None
+        if est_dict is not None:
+            _runs[run_id]["iac_cost_estimate"] = est_dict
+            total = est_dict.get("total_monthly_cost_usd")
+            if est_dict.get("available") and total is not None:
+                update_pipeline_run(run_id, cost_estimate=float(total))
+                logger.info("[pipeline] run %s — projected infra cost: %.2f %s/mo",
+                            run_id, float(total), est_dict.get("currency", "USD"))
+
+    reports = get("finops_reports")
+    if reports is not None:
+        _runs[run_id]["finops_reports"] = reports
+
+
+def _audit_to_dict(ar):
+    if ar is None:
+        return None
+    return {
+        "fixable_findings":   list(ar.fixable_findings),
+        "unfixable_findings": list(ar.unfixable_findings),
+        "critical_count":     ar.critical_count,
+        "high_count":         ar.high_count,
+        "compliance_passed":  ar.compliance_passed,
+        # Soft scanner failures — the wizard renders these as a banner so a
+        # "0 findings" result with an underlying scanner failure doesn't read
+        # as "clean repo."
+        "scanner_warnings":   list(getattr(ar, "scanner_warnings", []) or []),
+    }
+
+
+def _handle_node_event(run_id: str, node: str, get) -> None:
+    """Capture one node's outputs into the in-memory run store for polling.
+
+    `get(key)` reads a field from the node's emitted delta.  Shared by the
+    initial run and every resume so the wizard sees the same data regardless
+    of which segment of the (single) pipeline produced it.
+    """
+    _err = get("error")
+    if _err:
+        logger.error("[pipeline] run %s — node %s reported error: %s", run_id, node, _err)
+
+    if node == "source_security_scan":
+        ar = get("source_security_report")
+        if ar:
+            _runs[run_id]["source_audit_report"] = _audit_to_dict(ar)
+            _runs[run_id]["security_summary"] = {
+                "compliance_passed": ar.compliance_passed,
+                "fixable":           len(ar.fixable_findings),
+                "unfixable":         len(ar.unfixable_findings),
+                "critical":          ar.critical_count,
+                "high":              ar.high_count,
+            }
+    elif node == "code_intelligence":
+        ar = get("architecture_report")
+        if ar:
+            _runs[run_id]["architecture"] = {
+                "primary_language":  ar.primary_language,
+                "frameworks":        ar.frameworks,
+                "architecture_type": ar.architecture_type.value
+                    if hasattr(ar.architecture_type, "value") else str(ar.architecture_type),
+                "exposed_ports":     list(ar.exposed_ports),
+                "has_dockerfile":    ar.has_dockerfile,
+            }
+            try:
+                _runs[run_id]["architecture_report"] = (
+                    ar.model_dump(mode="json") if hasattr(ar, "model_dump") else dict(ar)
+                )
+            except Exception as exc:
+                logger.warning("[pipeline] could not serialize architecture_report: %r", exc)
+    elif node == "architecture_proposer":
+        pa = get("proposed_architecture")
+        if pa:
+            try:
+                _runs[run_id]["proposed_architecture"] = (
+                    pa.model_dump(mode="json") if hasattr(pa, "model_dump") else dict(pa)
+                )
+            except Exception as exc:
+                logger.warning("[pipeline] could not serialize proposed_architecture: %r", exc)
+    elif node in {"iac_security_scan", "security_compliance"}:
+        ar = get("audit_report")
+        if ar:
+            _runs[run_id]["iac_audit_report"] = _audit_to_dict(ar)
+    elif node == "finops":
+        _capture_finops(run_id, get)
+
+
+async def _drive_pipeline(run_id: str, stream_input) -> None:
+    """Drive the ONE checkpointed pipeline graph until it ends or pauses.
+
+    `stream_input` is the initial `PipelineState` for a fresh run, or `None`
+    to resume from a checkpointed interrupt (after the API has set the
+    approval flag via `aupdate_state`).  Pauses are detected from
+    `aget_state(cfg).next` — when it points at a gate node, the graph
+    interrupted there and is waiting for the user.
+
+    Replaces the old three-runner design (`run_pipeline` /
+    `run_tail_pipeline` / `run_post_approval_pipeline`): the checkpointer
+    holds the full state across pauses, so we no longer accumulate/merge it
+    by hand or hand it to a separate graph.
+    """
+    from backend.orchestrator.pipeline.graph import (
+        build_pipeline, get_checkpointer, pipeline_config,
+    )
+
+    cp    = await get_checkpointer()
+    graph = build_pipeline(cp)
+    cfg   = pipeline_config(run_id)
 
     try:
-        from backend.orchestrator.pipeline.graph import build_pipeline
-
-        state = PipelineState(
-            run_id=run_id,
-            user_id="api_user",
-            repo_url=repo_url,
-            config=config,
-        )
-
-        # Build and invoke the compiled pipeline graph.  We use the ASYNC
-        # iterator (`astream`) because every node in the graph is an
-        # `async def` — `setup_sandbox` does `await vcs.sandbox(...).__aenter__()`,
-        # the BaseAgent.run is async, every gate is async, etc.  Calling
-        # `graph.stream(...)` (sync) on an async node raises:
-        #   No synchronous function provided to "setup_sandbox".  Either
-        #   initialize with a synchronous function or invoke via the async
-        #   API (ainvoke, astream, etc.)
-        # Switching to astream both fixes that and removes the
-        # `asyncio.to_thread` wrapper — we're already inside an async
-        # background task so the event loop drives the graph directly.
-        graph_obj = build_pipeline()
-        # The CompiledGraph (build_pipeline returns a StateGraph; some
-        # langgraph versions require an explicit `.compile()` to expose
-        # streaming).  We accept either.
-        graph = graph_obj.compile() if hasattr(graph_obj, "compile") else graph_obj
-
-        def _audit_to_dict(ar):
-            if ar is None:
-                return None
-            return {
-                "fixable_findings":   list(ar.fixable_findings),
-                "unfixable_findings": list(ar.unfixable_findings),
-                "critical_count":     ar.critical_count,
-                "high_count":         ar.high_count,
-                "compliance_passed":  ar.compliance_passed,
-                # Soft scanner failures.  Step 2 of the wizard renders these
-                # as a banner so a "0 findings" result with an underlying
-                # scanner failure doesn't read as "clean repo."
-                "scanner_warnings":   list(getattr(ar, "scanner_warnings", []) or []),
-            }
-
-        final_state = state
-        # Accumulator — track the live PipelineState across all node events.
-        # LangGraph's astream yields per-node DELTAS (dicts), NOT full
-        # state snapshots, so we have to merge them ourselves.  Without
-        # this, a pause at the architecture-approval gate would save
-        # the ORIGINAL input state (with architecture_report=None,
-        # proposed_architecture=None, …), and the resumed tail pipeline
-        # would crash on `Agent artifact_generator requires
-        # architecture_report in state but it is None`.
-        accumulated_state = state
-        # Fields that exist on PipelineState — used to filter out
-        # incidental keys (e.g. langgraph's own bookkeeping) before we
-        # merge a node's update into the accumulator.
-        _state_fields = set(PipelineState.model_fields.keys())
-        paused_at_gate = False
-
-        async for event in graph.astream(state):
-            # event is {node_name: state_updates}.  In some langgraph
-            # versions there's also a `__end__` sentinel — skip it.
+        async for event in graph.astream(stream_input, cfg):
+            # event is {node_name: delta}; skip langgraph's own sentinels.
             for node, node_output in event.items():
-                if node == "__end__":
+                if node in ("__end__", "__interrupt__"):
                     continue
-
                 _runs[run_id]["stage"] = node
                 update_pipeline_run(run_id, stage=node)
-                # Log enough info that "I don't see source_security_scan in
-                # the logs" can be diagnosed at a glance: node name, the
-                # type of node_output, and the top-level keys it carries.
-                if isinstance(node_output, dict):
-                    _keys = sorted(node_output.keys())
-                    logger.info(
-                        "[pipeline] run %s — node %s emitted dict with keys=%s",
-                        run_id, node, _keys,
-                    )
-                else:
-                    logger.info(
-                        "[pipeline] run %s — node %s emitted %s",
-                        run_id, node, type(node_output).__name__,
-                    )
+                logger.info("[pipeline] run %s — node %s emitted %s",
+                            run_id, node, type(node_output).__name__)
 
-                def _get(key: str):
-                    if isinstance(node_output, dict):
-                        return node_output.get(key)
-                    return getattr(node_output, key, None)
+                def _get(key: str, _o=node_output):
+                    return _o.get(key) if isinstance(_o, dict) else getattr(_o, key, None)
 
-                # ── Merge this node's update into the accumulator so the
-                # paused-state snapshot we save (and the post-loop
-                # final_state) reflects ALL agent outputs up to this point.
-                try:
-                    if isinstance(node_output, dict):
-                        _patch = {k: v for k, v in node_output.items() if k in _state_fields}
-                        if _patch:
-                            accumulated_state = accumulated_state.model_copy(update=_patch)
-                    elif isinstance(node_output, PipelineState):
-                        accumulated_state = node_output
-                except Exception as _merge_exc:
-                    logger.warning(
-                        "[pipeline] run %s — could not merge state update from %s: %r",
-                        run_id, node, _merge_exc,
-                    )
+                _handle_node_event(run_id, node, _get)
 
-                # Surface agent-side errors (BaseAgent.run returns
-                # {"error": ..., "status": "failed"} when _execute raises).
-                _err = _get("error")
-                if _err:
-                    logger.error(
-                        "[pipeline] run %s — node %s reported error: %s",
-                        run_id, node, _err,
-                    )
+        # The stream ends either at a gate interrupt or at END.  Inspect the
+        # checkpoint to tell which, and read the full persisted state.
+        snap = await graph.aget_state(cfg)
+        nxt  = set(snap.next or ())
+        vals = snap.values or {}
 
-                if node == "source_security_scan":
-                    ar = _get("source_security_report")
-                    if ar:
-                        logger.info(
-                            "[pipeline] run %s — source scan complete: "
-                            "critical=%d high=%d fixable=%d unfixable=%d",
-                            run_id,
-                            ar.critical_count, ar.high_count,
-                            len(ar.fixable_findings), len(ar.unfixable_findings),
-                        )
-                        _runs[run_id]["source_audit_report"] = _audit_to_dict(ar)
-                        _runs[run_id]["security_summary"] = {
-                            "compliance_passed": ar.compliance_passed,
-                            "fixable":           len(ar.fixable_findings),
-                            "unfixable":         len(ar.unfixable_findings),
-                            "critical":          ar.critical_count,
-                            "high":              ar.high_count,
-                        }
-                    else:
-                        logger.warning(
-                            "[pipeline] run %s — source_security_scan node ran "
-                            "but emitted no source_security_report (node_output keys=%s)",
-                            run_id,
-                            sorted(node_output.keys()) if isinstance(node_output, dict)
-                            else dir(node_output),
-                        )
-                elif node == "code_intelligence":
-                    ar = _get("architecture_report")
-                    if ar:
-                        # Legacy summary for back-compat (older clients
-                        # only consume this field).
-                        _runs[run_id]["architecture"] = {
-                            "primary_language":  ar.primary_language,
-                            "frameworks":        ar.frameworks,
-                            "architecture_type": ar.architecture_type.value
-                                if hasattr(ar.architecture_type, "value")
-                                else str(ar.architecture_type),
-                            "exposed_ports":     list(ar.exposed_ports),
-                            "has_dockerfile":    ar.has_dockerfile,
-                        }
-                        # Full serialised report — services, edges,
-                        # dependencies, external services, the works.
-                        # Step 3 of the wizard renders these instead of
-                        # the placeholder topology.
-                        try:
-                            _runs[run_id]["architecture_report"] = (
-                                ar.model_dump(mode="json")
-                                if hasattr(ar, "model_dump")
-                                else dict(ar)
-                            )
-                        except Exception as _exc:
-                            logger.warning(
-                                "[pipeline] could not serialize architecture_report: %r",
-                                _exc,
-                            )
-                elif node == "architecture_proposer":
-                    # Snapshot the proposer's frozen DeploymentArchitecture
-                    # so Step 3 of the wizard can render it for user review.
-                    pa = _get("proposed_architecture")
-                    if pa:
-                        try:
-                            _runs[run_id]["proposed_architecture"] = (
-                                pa.model_dump(mode="json")
-                                if hasattr(pa, "model_dump")
-                                else dict(pa)
-                            )
-                        except Exception as _exc:
-                            logger.warning(
-                                "[pipeline] could not serialize proposed_architecture: %r",
-                                _exc,
-                            )
-                elif node in {"iac_security_scan", "security_compliance"}:
-                    ar = _get("audit_report")
-                    if ar:
-                        _runs[run_id]["iac_audit_report"] = _audit_to_dict(ar)
+        def _v(key):
+            return vals.get(key) if isinstance(vals, dict) else getattr(vals, key, None)
 
-                # Architecture-approval gate — pipeline pauses here after
-                # architecture_proposer when `require_architecture_approval`
-                # is True.  Step 3 of the wizard shows the proposed
-                # architecture and lets the user accept / reject via POST
-                # /pipeline/architecture-approval/{run_id}, which resumes
-                # the "tail" pipeline (artifact_generator → iac_generator
-                # → … → finops) from the saved state.
-                if node == "architecture_approval":
-                    _runs[run_id]["status"] = "awaiting_architecture_approval"
-                    update_pipeline_run(
-                        run_id, status="awaiting_architecture_approval",
-                    )
-                    # Save the FULL accumulated state — architecture_report
-                    # from code_intelligence, proposed_architecture from
-                    # architecture_proposer, source_security_report,
-                    # cloud_selection, every prior agent's output.  The
-                    # tail pipeline can't run without these.
-                    _runs[run_id]["paused_state"] = accumulated_state
-                    logger.info(
-                        "[pipeline] run %s — PAUSED at architecture approval gate "
-                        "(accumulated state has: architecture_report=%s, "
-                        "proposed_architecture=%s, cloud_selection=%s)",
-                        run_id,
-                        bool(accumulated_state.architecture_report),
-                        bool(accumulated_state.proposed_architecture),
-                        bool(accumulated_state.cloud_selection),
-                    )
-                    paused_at_gate = True
-                    break
-
-                # Pause-at-gate signal.  The PipelineState mutator pattern
-                # would let us merge state updates here but we don't need to
-                # — the graph itself yields no more events after the gate,
-                # the user resumes via POST /approval which (in a future
-                # iteration) will re-enter the graph from this point.
-                if node == "human_approval":
-                    _runs[run_id]["status"] = "awaiting_approval"
-                    update_pipeline_run(run_id, status="awaiting_approval")
-                    # Artifacts (Dockerfiles, K8s, Terraform) are fully
-                    # generated by the time we reach this gate — persist them
-                    # now so they're available even while the run waits.
-                    persist_run_artifacts(run_id, accumulated_state.iac_output)
-                    logger.info(
-                        "[pipeline] run %s — PAUSED at human approval gate", run_id,
-                    )
-                    paused_at_gate = True
-                    break
-
-                # Keep `final_state` pointing at the accumulator so the
-                # post-loop "extract results" block sees the merged state
-                # rather than the original input.
-                final_state = accumulated_state
-
-            if paused_at_gate:
-                break
-
-        # Check if we're at an approval gate (paused).  Both the architecture
-        # gate (early — Step 3 of the wizard) and the final human approval
-        # gate (Step 6 of the wizard) suspend here without falling through
-        # to the post-pipeline "extract results" / cleanup blocks.
-        if _runs[run_id]["status"] in (
-            "awaiting_approval", "awaiting_architecture_approval",
-        ):
-            logger.info(
-                "[pipeline] run %s — paused at %s, waiting for user decision",
-                run_id, _runs[run_id]["status"],
-            )
+        if "architecture_approval" in nxt:
+            _runs[run_id]["status"] = "awaiting_architecture_approval"
+            update_pipeline_run(run_id, status="awaiting_architecture_approval")
+            logger.info("[pipeline] run %s — PAUSED at architecture approval gate", run_id)
             return
 
-        # Extract results from final state
-        if final_state.architecture_report:
-            _runs[run_id]["architecture"] = {
-                "primary_language": final_state.architecture_report.primary_language,
-                "frameworks": final_state.architecture_report.frameworks,
-                "architecture_type": final_state.architecture_report.architecture_type.value,
-                "exposed_ports": final_state.architecture_report.exposed_ports,
-                "has_dockerfile": final_state.architecture_report.has_dockerfile,
-            }
+        if "human_approval" in nxt:
+            _runs[run_id]["status"] = "awaiting_approval"
+            update_pipeline_run(run_id, status="awaiting_approval")
+            # Artifacts are fully generated by now — persist so they're
+            # available while the run waits for the deploy decision.
+            persist_run_artifacts(run_id, _v("iac_output"))
+            logger.info("[pipeline] run %s — PAUSED at human approval gate", run_id)
+            return
 
-        if final_state.audit_report:
-            _runs[run_id]["security_summary"] = {
-                "compliance_passed": final_state.audit_report.compliance_passed,
-                "fixable": len(final_state.audit_report.fixable_findings),
-                "unfixable": len(final_state.audit_report.unfixable_findings),
-                "critical": final_state.audit_report.critical_count,
-                "high": final_state.audit_report.high_count,
-            }
-
-        # Determine final status from pipeline state
-        final_status = final_state.status or "completed"
-        if final_state.status == "failed" or final_state.error:
+        # Finished — derive the terminal status from the persisted state.
+        status_val = _v("status")
+        err_val    = _v("error")
+        if status_val == "failed" or err_val:
             final_status = "failed"
-        elif final_state.status == "blocked":
+        elif status_val == "blocked":
             final_status = "blocked"
         else:
             final_status = "completed"
 
         _runs[run_id]["status"] = final_status
-        _runs[run_id]["stage"] = "done"
-
-        # Persist generated artifacts to blob storage and finalise the row.
-        persist_run_artifacts(run_id, final_state.iac_output)
-        update_pipeline_run(run_id, status=final_status, stage="done")
+        _runs[run_id]["stage"]  = "done"
+        if err_val:
+            _runs[run_id]["error"] = err_val
+        persist_run_artifacts(run_id, _v("iac_output"))
+        update_pipeline_run(run_id, status=final_status, stage="done", error=err_val)
 
     except Exception as e:
-        logger.error(f"[pipeline] run {run_id} failed: {e}", exc_info=True)
+        logger.error("[pipeline] run %s failed: %s", run_id, e, exc_info=True)
         _runs[run_id]["status"] = "failed"
-        _runs[run_id]["error"] = str(e)
+        _runs[run_id]["error"]  = str(e)
         update_pipeline_run(run_id, status="failed", error=str(e))
 
     finally:
-        # Don't reap the workspace while the pipeline is paused at EITHER
-        # of the two gates — the user is still actively reviewing.
+        # Don't reap the workspace while paused at a gate — the user is
+        # still reviewing, and a resume will need the workspace.
         if _runs[run_id]["status"] not in (
             "awaiting_approval", "awaiting_architecture_approval",
         ):
             cleanup_workspace(run_id)
+
+
+async def run_pipeline(run_id: str, repo_url: str, config: PipelineConfig):
+    """Start a fresh pipeline run — drives the checkpointed graph to its first
+    gate pause or to completion."""
+    _runs[run_id]["status"] = "running"
+    update_pipeline_run(run_id, status="running")
+    state = PipelineState(
+        run_id=run_id, user_id="api_user", repo_url=repo_url, config=config,
+    )
+    await _drive_pipeline(run_id, state)
+
+
+async def resume_pipeline(run_id: str, deploying: bool = False) -> None:
+    """Resume a checkpointed run after an approval decision was applied via
+    `aupdate_state`.  `deploying=True` marks the post-deploy-approval segment."""
+    _runs[run_id]["status"] = "deploying" if deploying else "running"
+    update_pipeline_run(run_id, status=_runs[run_id]["status"])
+    await _drive_pipeline(run_id, None)
 
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
@@ -537,6 +448,8 @@ async def get_run_status(run_id: str):
         source_audit_report=run.get("source_audit_report"),
         iac_audit_report=run.get("iac_audit_report"),
         proposed_architecture=run.get("proposed_architecture"),
+        iac_cost_estimate=run.get("iac_cost_estimate"),
+        finops_reports=run.get("finops_reports"),
         error=run.get("error"),
     )
 
@@ -663,120 +576,6 @@ async def get_terraform(run_id: str):
         ),
     }
 
-# ── Architecture-approval gate (Step 3 of the wizard) ─────────────────────────
-
-
-async def run_tail_pipeline(run_id: str, state: PipelineState):
-    """Resume the pipeline from `artifact_generator` onwards.
-
-    Driven by `build_tail_pipeline` which contains only the post-
-    architecture-approval nodes.  We re-use the same astream loop logic
-    as the main runner so per-node intermediate state (Terraform files,
-    IaC audit findings, the human-approval pause) is captured the same way.
-    """
-    _runs[run_id]["status"] = "running"
-    update_pipeline_run(run_id, status="running")
-    # Track the live iac_output across node deltas so we can persist artifacts
-    # at the human-approval gate / on completion (astream yields per-node
-    # dicts, not full snapshots).
-    accumulated_iac_output = state.iac_output
-    try:
-        from backend.orchestrator.pipeline.graph import build_tail_pipeline
-        graph = build_tail_pipeline()
-
-        def _audit_to_dict(ar):
-            if ar is None:
-                return None
-            return {
-                "fixable_findings":   list(ar.fixable_findings),
-                "unfixable_findings": list(ar.unfixable_findings),
-                "critical_count":     ar.critical_count,
-                "high_count":         ar.high_count,
-                "compliance_passed":  ar.compliance_passed,
-                "scanner_warnings":   list(getattr(ar, "scanner_warnings", []) or []),
-            }
-
-        paused_at_gate = False
-        final_state = state
-
-        async for event in graph.astream(state):
-            for node, node_output in event.items():
-                if node == "__end__":
-                    continue
-                _runs[run_id]["stage"] = node
-                update_pipeline_run(run_id, stage=node)
-                logger.info(
-                    "[pipeline] run %s (tail) — node %s emitted %s",
-                    run_id, node, type(node_output).__name__,
-                )
-
-                def _get(key: str):
-                    if isinstance(node_output, dict):
-                        return node_output.get(key)
-                    return getattr(node_output, key, None)
-
-                _err = _get("error")
-                if _err:
-                    logger.error(
-                        "[pipeline] run %s (tail) — node %s error: %s",
-                        run_id, node, _err,
-                    )
-
-                # Capture artifacts as the artifact / iac nodes emit them.
-                _io = _get("iac_output")
-                if _io is not None:
-                    accumulated_iac_output = _io
-
-                if node in {"iac_security_scan", "security_compliance"}:
-                    ar = _get("audit_report")
-                    if ar:
-                        _runs[run_id]["iac_audit_report"] = _audit_to_dict(ar)
-
-                if node == "human_approval":
-                    _runs[run_id]["status"] = "awaiting_approval"
-                    update_pipeline_run(run_id, status="awaiting_approval")
-                    persist_run_artifacts(run_id, accumulated_iac_output)
-                    logger.info(
-                        "[pipeline] run %s (tail) — PAUSED at human approval gate",
-                        run_id,
-                    )
-                    paused_at_gate = True
-                    break
-
-                if isinstance(node_output, PipelineState):
-                    final_state = node_output
-
-            if paused_at_gate:
-                break
-
-        if _runs[run_id]["status"] == "awaiting_approval":
-            return
-
-        # Determine final status from pipeline state
-        final_status = "completed"
-        if final_state.status == "failed" or final_state.error:
-            final_status = "failed"
-        elif final_state.status == "blocked":
-            final_status = "blocked"
-
-        _runs[run_id]["status"] = final_status
-        _runs[run_id]["stage"] = "done"
-
-        persist_run_artifacts(run_id, accumulated_iac_output)
-        update_pipeline_run(run_id, status=final_status, stage="done")
-
-    except Exception as e:
-        logger.error("[pipeline] run %s (tail) failed: %s", run_id, e, exc_info=True)
-        _runs[run_id]["status"] = "failed"
-        _runs[run_id]["error"] = str(e)
-        update_pipeline_run(run_id, status="failed", error=str(e))
-
-    finally:
-        if _runs[run_id]["status"] not in (
-            "awaiting_approval", "awaiting_architecture_approval",
-        ):
-            cleanup_workspace(run_id)
-
 
 def _apply_report_edits(report, edits: "ReportEdits") -> dict[str, int]:
     """Apply operator edits to the architecture report IN PLACE.
@@ -867,11 +666,12 @@ async def approve_or_reject_architecture(
     request: ApprovalRequest,
     background_tasks: BackgroundTasks,
 ):
-    """Approve or reject a pipeline that is paused at the architecture gate.
+    """Approve or reject a pipeline paused at the architecture gate.
 
-    On approval, flips `state.architecture_approved=True` and kicks off
-    the tail pipeline (`artifact_generator → iac_generator → ... → finops`)
-    on the saved `PipelineState`.  Rejection terminates the run.
+    On approval we apply operator edits + confirmed-SaaS to the checkpointed
+    `architecture_report`, set `architecture_approved=True` via
+    `aupdate_state`, and resume the SAME graph (which continues into artifact
+    + IaC generation).  Rejection terminates the run.
     """
     if run_id not in _runs:
         raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
@@ -888,116 +688,109 @@ async def approve_or_reject_architecture(
             ),
         )
 
-    saved_state: PipelineState | None = run.get("paused_state")
-    if saved_state is None:
-        raise HTTPException(
-            status_code=500,
-            detail="Paused state missing for this run — cannot resume.",
-        )
-
     run["architecture_decision_comment"]   = request.comment
     run["architecture_decision_timestamp"] = (
         __import__("datetime").datetime.utcnow().isoformat()
     )
 
-    if request.approved:
-        # Apply operator edits to the report's key generation fields FIRST
-        # (save-on-approve), so the SaaS promotion below and the tail
-        # pipeline both see the edited report.
-        if request.report_edits is not None and saved_state.architecture_report is not None:
-            try:
-                _ec = _apply_report_edits(
-                    saved_state.architecture_report, request.report_edits,
-                )
-                logger.info(
-                    "[pipeline] run %s — applied report edits: %s", run_id, _ec,
-                )
-            except Exception as _exc:
-                logger.warning(
-                    "[pipeline] run %s — report-edit apply failed (proceeding "
-                    "with unedited report): %r", run_id, _exc,
-                )
+    # Load the checkpointed state for this run from the (single) graph.
+    from backend.orchestrator.pipeline.graph import (
+        build_pipeline, get_checkpointer, pipeline_config,
+    )
+    cp    = await get_checkpointer()
+    graph = build_pipeline(cp)
+    cfg   = pipeline_config(run_id)
+    snap  = await graph.aget_state(cfg)
+    vals  = snap.values or {}
+    report = vals.get("architecture_report") if isinstance(vals, dict) \
+        else getattr(vals, "architecture_report", None)
 
-        # Promote any operator-CONFIRMED inferred-SaaS into the
-        # deterministic external_services list, so the tail pipeline wires
-        # their secrets/IAM.  Anchored by raw_value; only entries the user
-        # ticked in the wizard are promoted, deduped against existing
-        # services (by subtype/name) so a re-approval can't double-add.
-        if request.confirmed_saas and saved_state.architecture_report is not None:
-            _report = saved_state.architecture_report
-            _confirm = {str(rv).strip() for rv in request.confirmed_saas if str(rv).strip()}
-            _existing_keys = {
-                (e.type.value, (e.subtype or e.name or "").lower())
-                for e in (_report.external_services or [])
-            }
-            _promoted = 0
-            for _saas in (_report.inferred_saas or []):
-                if _saas.raw_value not in _confirm:
-                    continue
-                _es = _saas.to_external_service()
-                _key = (_es.type.value, (_es.subtype or _es.name or "").lower())
-                if _key in _existing_keys:
-                    continue
-                _existing_keys.add(_key)
-                _report.external_services.append(_es)
-                _promoted += 1
-            if _promoted:
-                logger.info(
-                    "[pipeline] run %s — promoted %d confirmed SaaS into "
-                    "external_services", run_id, _promoted,
-                )
-
-        # Build the resumed state with the user's decision applied.
-        # `vcs_adapter` is cleared because the sandbox was already destroyed
-        # by `cleanup_sandbox` during the main run; carrying a stale handle
-        # would make any tail-side validation that checks `vcs_adapter`
-        # fall over.  The tail nodes (artifact_generator / iac_generator /
-        # …) operate purely on `architecture_report` / `proposed_architecture`
-        # so they don't need the sandbox.
-        resumed_state = saved_state.model_copy(update={
-            "architecture_approved": True,
-            "vcs_adapter":           None,
-            "sandbox_created":       False,
-        })
-        run["status"] = "resuming"
-        run.pop("paused_state", None)
-        update_pipeline_run(run_id, status="resuming")
-        logger.info(
-            "[pipeline] run %s — architecture approved, resuming tail pipeline",
-            run_id,
-        )
-        background_tasks.add_task(run_tail_pipeline, run_id, resumed_state)
+    if not request.approved:
+        run["status"] = "failed"
+        run["error"]  = f"Architecture rejected by user. Comment: {request.comment}"
+        update_pipeline_run(run_id, status="failed", error=run["error"])
+        cleanup_workspace(run_id)
+        logger.info("[pipeline] run %s — architecture rejected. Comment: %s",
+                    run_id, request.comment or "(none)")
         return {
             "run_id": run_id,
-            "status": "approved",
-            "message": "Architecture approved. Resuming with artifact + IaC generation.",
+            "status": "rejected",
+            "message": "Architecture rejected. Pipeline cancelled.",
         }
 
-    run["status"] = "failed"
-    run["error"] = (
-        f"Architecture rejected by user. Comment: {request.comment}"
-    )
-    run.pop("paused_state", None)
-    update_pipeline_run(run_id, status="failed", error=run["error"])
-    logger.info(
-        "[pipeline] run %s — architecture rejected. Comment: %s",
-        run_id, request.comment or "(none)",
-    )
+    # ── Approved ──────────────────────────────────────────────────────────
+    # Apply operator edits to the report's key generation fields FIRST
+    # (save-on-approve), so the SaaS promotion and the resumed run see them.
+    if report is not None and request.report_edits is not None:
+        try:
+            _ec = _apply_report_edits(report, request.report_edits)
+            logger.info("[pipeline] run %s — applied report edits: %s", run_id, _ec)
+        except Exception as _exc:
+            logger.warning(
+                "[pipeline] run %s — report-edit apply failed (proceeding "
+                "with unedited report): %r", run_id, _exc,
+            )
+
+    # Promote operator-CONFIRMED inferred-SaaS into external_services so the
+    # resumed run wires their secrets/IAM.  Deduped so re-approval can't
+    # double-add.
+    if report is not None and request.confirmed_saas:
+        _confirm = {str(rv).strip() for rv in request.confirmed_saas if str(rv).strip()}
+        _existing_keys = {
+            (e.type.value, (e.subtype or e.name or "").lower())
+            for e in (report.external_services or [])
+        }
+        _promoted = 0
+        for _saas in (report.inferred_saas or []):
+            if _saas.raw_value not in _confirm:
+                continue
+            _es = _saas.to_external_service()
+            _key = (_es.type.value, (_es.subtype or _es.name or "").lower())
+            if _key in _existing_keys:
+                continue
+            _existing_keys.add(_key)
+            report.external_services.append(_es)
+            _promoted += 1
+        if _promoted:
+            logger.info("[pipeline] run %s — promoted %d confirmed SaaS into "
+                        "external_services", run_id, _promoted)
+
+    # Write the decision (+ edited report) into the checkpoint, then resume.
+    # vcs_adapter is cleared — the sandbox was destroyed during the main run
+    # and the downstream nodes operate on the report, not the sandbox.
+    update_values: dict = {
+        "architecture_approved": True,
+        "vcs_adapter":           None,
+        "sandbox_created":       False,
+    }
+    if report is not None:
+        update_values["architecture_report"] = report
+    await graph.aupdate_state(cfg, update_values)
+
+    run["status"] = "resuming"
+    update_pipeline_run(run_id, status="resuming")
+    logger.info("[pipeline] run %s — architecture approved, resuming pipeline", run_id)
+    background_tasks.add_task(resume_pipeline, run_id, False)
     return {
         "run_id": run_id,
-        "status": "rejected",
-        "message": "Architecture rejected. Pipeline cancelled.",
+        "status": "approved",
+        "message": "Architecture approved. Resuming with artifact + IaC generation.",
     }
 
 
 @router.post("/approval/{run_id}")
-async def approve_or_reject(run_id: str, request: ApprovalRequest):
+async def approve_or_reject(
+    run_id: str,
+    request: ApprovalRequest,
+    background_tasks: BackgroundTasks,
+):
     """
     Approve or reject a pipeline that is awaiting human approval.
-    
-    This endpoint is called when the pipeline reaches the human approval gate.
-    After calling this, the pipeline will resume and proceed to deployment (if approved)
-    or terminate (if rejected).
+
+    The developer reaches this gate AFTER the FinOps cost report is available
+    on /status/{run_id}, so the decision is cost-informed.  On approval we
+    resume the post-approval pipeline (the observability deploy/observe stage)
+    from the state we paused on; on rejection the run terminates.
     """
     if run_id not in _runs:
         raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
@@ -1016,25 +809,12 @@ async def approve_or_reject(run_id: str, request: ApprovalRequest):
     run["approval_comment"] = request.comment
     run["approval_timestamp"] = __import__("datetime").datetime.utcnow().isoformat()
 
-    if request.approved:
-        # Mark as approved — pipeline will resume from here
-        # (In production, you'd trigger a continuation or webhook handler)
-        run["status"] = "resuming"
-        update_pipeline_run(run_id, status="resuming")
-        logger.info(
-            f"[pipeline] run {run_id} approved. "
-            f"Comment: {request.comment or '(none)'}"
-        )
-        return {
-            "run_id": run_id,
-            "status": "approved",
-            "message": "Pipeline approved and will resume deployment.",
-        }
-    else:
+    if not request.approved:
         # Mark as rejected — terminate pipeline
         run["status"] = "failed"
         run["error"] = f"Pipeline rejected by user. Comment: {request.comment}"
         update_pipeline_run(run_id, status="failed", error=run["error"])
+        cleanup_workspace(run_id)
         logger.info(
             f"[pipeline] run {run_id} rejected. "
             f"Comment: {request.comment or '(none)'}"
@@ -1044,3 +824,33 @@ async def approve_or_reject(run_id: str, request: ApprovalRequest):
             "status": "rejected",
             "message": "Pipeline rejected. Deployment cancelled.",
         }
+
+    # Approved — set pr_approved on the checkpointed state and resume the SAME
+    # graph; it continues from the human_approval interrupt into observability
+    # (the deploy/observe stage).
+    from backend.orchestrator.pipeline.graph import (
+        build_pipeline, get_checkpointer, pipeline_config,
+    )
+    cp    = await get_checkpointer()
+    graph = build_pipeline(cp)
+    cfg   = pipeline_config(run_id)
+    await graph.aupdate_state(cfg, {
+        "pr_approved":     True,
+        # Sandbox was destroyed during the main run; the deploy stage operates
+        # on iac_output, so clear the stale handle.
+        "vcs_adapter":     None,
+        "sandbox_created": False,
+    })
+
+    run["status"] = "resuming"
+    update_pipeline_run(run_id, status="resuming")
+    logger.info(
+        "[pipeline] run %s approved — resuming deployment. Comment: %s",
+        run_id, request.comment or "(none)",
+    )
+    background_tasks.add_task(resume_pipeline, run_id, True)
+    return {
+        "run_id": run_id,
+        "status": "approved",
+        "message": "Pipeline approved. Resuming deployment (observability stage).",
+    }

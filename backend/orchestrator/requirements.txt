@@ -1,0 +1,6 @@
+# Pipeline checkpointing — lets the single LangGraph pipeline pause at the
+# approval gates and resume in place (see backend/orchestrator/pipeline/graph.py).
+# In-memory is the default; Postgres (PIPELINE_CHECKPOINTER=postgres) needs these.
+langgraph-checkpoint-postgres>=3.1.0
+psycopg[binary]>=3.1
+psycopg-pool>=3.2
