@@ -3,7 +3,7 @@ import time
 import logging
 from abc import ABC, abstractmethod
 from typing import Any 
-from backend.shared.schemas.pipeline_state import PipelineState, AgentLog
+from backend.shared.schemas.pipeline_state import PipelineState
 
 logger = logging.getLogger(__name__)
 ## TODO : Logging persistence
@@ -30,28 +30,13 @@ class BaseAgent(ABC):
         try:
             result = await self._execute(state)
             duration = round(time.time() - start, 2)
-            log = AgentLog(
-                agent=self.name,
-                status="completed",
-                message=f"finished in {duration}s",
-                duration_s=duration
-            )
-            result["logs"] = state.logs + [log]
             logger.info(f"[{self.name}] completed in {duration}s")
             return result
         except Exception as e:
-            duration = round(time.time() - start, 2)
-            log = AgentLog(
-                agent=self.name,
-                status="failed",
-                message=str(e),
-                duration_s=duration
-            )
             logger.error(f"[{self.name}] failed: {e}")
             return {
-                "logs": state.logs + [log],
                 "error": f"[{self.name}] {str(e)}",
-                "status": "failed"
+                "status": "failed",
             }
     def _validate_inputs(self, state: PipelineState) -> None:
         for key in self.required_state_keys:

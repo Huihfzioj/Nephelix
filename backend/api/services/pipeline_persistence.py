@@ -32,6 +32,8 @@ _STAGE_PROGRESS: dict[str, int] = {
     "setup_sandbox": 10,
     "code_intelligence": 25,
     "source_security_scan": 35,
+    # Extraction-review gate — verify code_intelligence facts before proposal.
+    "extraction_approval": 40,
     "architecture_proposer": 45,
     "architecture_approval": 50,
     "artifact_generator": 60,

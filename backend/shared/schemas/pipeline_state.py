@@ -1,8 +1,7 @@
 from __future__ import annotations
-from typing import Any, Optional, Annotated
+from typing import Any, Optional
 from pydantic import BaseModel, Field, model_validator
 from enum import Enum
-from operator import add
 
 from backend.shared.schemas.finops import IaCCostEstimate
 
@@ -461,11 +460,7 @@ class NodeSize(str, Enum):
 
 class PipelineConfig(BaseModel):
     """User-defined at pipeline invocation"""
-    enable_transformation : bool = False # only runs if True and monolith
-    enable_migration : bool = False
-    enable_deep_security_scan : bool = False  # Joern moved to separate CodeBadger integration
     enable_finops : bool = True
-    enable_qa : bool = True
     # Optional monthly budget (USD) for the generated infrastructure. When
     # set, the FinOps agent flags the Infracost estimate as over/under budget.
     monthly_budget_usd : Optional[float] = None
@@ -477,10 +472,13 @@ class PipelineConfig(BaseModel):
     node_size:            NodeSize = NodeSize.MEDIUM
     high_availability:    bool     = False            # multi-AZ, min 3 replicas, PDB
     use_managed_services: bool     = True             # redis→ElastiCache/Azure Cache, postgres→RDS/Azure SQL etc.
-    # If True, pipeline pauses after architecture_proposer so the user
-    # can review and override the proposed deployment architecture before
-    # IaC synthesis.  Defaults False so automated runs flow through.
+    # NOTE: both approval gates below are now ALWAYS enforced structurally in
+    # the graph (the proposer/extraction nodes route unconditionally into the
+    # gate, which interrupts). These flags are retained for API compatibility
+    # and only seed the proposer's initial `architecture_approved` value; they
+    # no longer let a run skip a gate.
     require_architecture_approval: bool = False
+    require_extraction_approval: bool = False
 
 # ── Phase 0 — typed slots for the "what else is deployable" work ─────────────
 # These models carry signals the code_intelligence agent will start populating
@@ -1097,12 +1095,6 @@ class DeploymentArchitecture(BaseModel):
         return "\n".join(lines)
 
 
-class TransformationReport(BaseModel):
-    """Output of transformation Agent"""
-    service_boundaries: list[dict[str, Any]] = Field(default_factory=list)
-    api_contracts: list[dict[str, Any]] = Field(default_factory=list)
-    migration_notes: str = ""
-
 class IaCOutput(BaseModel):
     """Output of IaC Generator Agent"""
     # Per-service Dockerfiles {service_name: content} — a polyglot repo
@@ -1143,26 +1135,12 @@ class AuditReport(BaseModel):
     # is non-empty, so the user doesn't read "0 findings" as "clean repo."
     scanner_warnings: list[str] = Field(default_factory=list)
 
-class TestReport(BaseModel):
-    """Output of QA & Test Generation Agent"""
-    unit_tests: dict[str, str] = Field(default_factory=dict)
-    integration_tests: dict[str, str] = Field(default_factory=dict)
-    coverage_percent: float = 0.0
-    all_tests_passed: bool = False
-
 class CloudSelection(BaseModel):
     """Output of Cloud Selector Agent"""
     recommended: CloudProvider = CloudProvider.AZURE
     scores: dict[str, str] = Field(default_factory=dict)
     justification: str = ""
 
-class AgentLog(BaseModel):
-    """Single log entry written by each node"""
-    agent: str
-    status: str # started | completed | failed | skipped
-    message: str = ""
-    duration_s: float = 0.0
-# The AgentLog should be a reduced version of the full log and the full log should be persisted
 class PipelineState(BaseModel):
     """The state carried through every langggraph node"""
     #-----------Identity-----------
@@ -1174,12 +1152,13 @@ class PipelineState(BaseModel):
     #-----------Agent outputs-----------
     architecture_report: Optional[ArchitectureReport] = None
     source_security_report: Optional[AuditReport] = None
-    transformation_report: Optional[TransformationReport] = None
     iac_output: Optional[IaCOutput] = None
     audit_report: Optional[AuditReport] = None
-    test_report: Optional[TestReport] = None
     cloud_selection: Optional[CloudSelection] = None
     proposed_architecture: Optional[DeploymentArchitecture] = None
+    # User validated the extracted facts (code_intelligence) at the
+    # extraction-review gate.
+    extraction_approved: bool = False
     architecture_approved: bool = False
     # Pre-deployment Infracost estimate of the generated Terraform
     # (populated by the FinOps agent from `iac_output.terraform_files`).
@@ -1191,12 +1170,8 @@ class PipelineState(BaseModel):
     # Serialised FinOpsReport dicts.
     finops_reports: list[dict[str, Any]] = Field(default_factory=list)
     #-----------GitOps-----------
-    git_branch: str = ""
-    pr_url: str = ""
-    pr_id: str = ""
     pr_approved: bool = False
     #-----------Traceability-----------
-    logs: Annotated[list[AgentLog], add] = Field(default_factory=list)
     error: Optional[str] = None
     #-----------IaC generation retry tracking-----------
     iac_generation_attempts: int = 0
