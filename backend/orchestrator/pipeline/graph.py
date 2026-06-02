@@ -1,3 +1,6 @@
+import logging
+import os
+
 from langgraph.graph import END, StateGraph
 
 from backend.orchestrator.agents.code_intelligence.agent import CodeIntelligenceAgent
@@ -32,6 +35,8 @@ architecture_proposer = ArchitectureProposerAgent()
 observability       = ObservabilityAgent()
 finops              = FinOpsAgent()
 migration           = MigrationAgent()
+
+logger = logging.getLogger(__name__)
 
 # ── Sandbox lifecycle nodes ───────────────────────────────────────────────────
 
@@ -100,10 +105,16 @@ async def cleanup_sandbox(state: PipelineState) -> dict:
     return {"sandbox_created": False}
 
 
-# Passthrough nodes for optional agents
+# ── Approval gates ────────────────────────────────────────────────────────────
+# These are no-op passthroughs.  The pipeline is compiled with
+# `interrupt_before=[<gate>]`, so LangGraph's checkpointer pauses the run
+# BEFORE the gate node executes and persists the state.  The API resumes by
+# setting the decision flag (`architecture_approved` / `pr_approved`) via
+# `aupdate_state` and re-invoking `astream(None, cfg)`; the gate node then
+# runs (doing nothing) and the conditional edge routes on that flag.
 async def human_approval_gate(state: PipelineState) -> dict:
-    """Pipeline pauses here — resumes on PR merge webhook."""
-    return {"status": "awaiting_approval"}
+    """No-op — the deploy decision pause is the `interrupt_before` on this node."""
+    return {}
 
 
 async def set_blocked(state: PipelineState) -> dict:
@@ -115,9 +126,8 @@ async def set_rejected(state: PipelineState) -> dict:
 
 
 async def architecture_approval_gate(state: PipelineState) -> dict:
-    """Pause point — the frontend reviews `proposed_architecture` and either
-    flips `architecture_approved=True` (optionally with edits) or rejects."""
-    return {"status": "awaiting_approval"}
+    """No-op — the architecture review pause is the `interrupt_before` on this node."""
+    return {}
 
 
 async def use_existing_artifacts(state: PipelineState) -> dict:
@@ -189,67 +199,94 @@ async def increment_iac_attempt(state: PipelineState) -> dict:
     """Bumps the attempt counter before retrying IaC generation."""
     return {"iac_generation_attempts": state.iac_generation_attempts + 1}
 
-def build_tail_pipeline() -> StateGraph:
-    """The "post-architecture-approval" portion of the pipeline.
+# ── Checkpointer (enables one graph to pause at gates and resume) ─────────────
+# Node names the pipeline interrupts BEFORE.  Reaching either pauses the run
+# with its full state persisted in the checkpointer, so the API can resume the
+# SAME graph after the user decides — no separate "tail" / "post-approval"
+# graphs.
+GATE_NODES = ["architecture_approval", "human_approval"]
 
-    Starts at `artifact_generator` (the first node downstream of the
-    architecture gate) and runs through to `finops`.  Used by the
-    `/architecture-approval/{run_id}` endpoint to resume the wizard's
-    Step 3 → Step 4 transition after the user validates the proposed
-    architecture.
+_checkpointer = None  # process-wide singleton, shared across runs by thread_id
 
-    Why a separate graph: the main `build_pipeline` graph routes via
-    `architecture_approval` → END when `architecture_approved` is False.
-    To continue from there in vanilla LangGraph without checkpointing we
-    just invoke a graph whose entry point is `artifact_generator`,
-    passing the same `PipelineState` we paused on (with
-    `architecture_approved=True` set).
+
+async def get_checkpointer():
+    """Return the pipeline checkpointer (created once per process).
+
+    Default is an in-process `InMemorySaver` — the same durability as the
+    router's in-memory run store, with no external dependency.  Set
+    `PIPELINE_CHECKPOINTER=postgres` to persist checkpoints in Postgres
+    (survives restarts) via `langgraph-checkpoint-postgres`; any failure to
+    connect/setup falls back to in-memory so the pipeline still runs.
     """
-    graph = StateGraph(PipelineState)
+    global _checkpointer
+    if _checkpointer is not None:
+        return _checkpointer
 
-    graph.add_node("artifact_generator",     artifact_generator.run)
-    graph.add_node("use_existing_artifacts", use_existing_artifacts)
-    graph.add_node("iac_generator",          iac_generator.run)
-    graph.add_node("iac_security_scan",      security_compliance.run)
-    graph.add_node("human_approval",         human_approval_gate)
-    graph.add_node("observability",          observability.run)
-    graph.add_node("finops",                 finops.run)
+    # The checkpointer serialises our Pydantic state types, which langgraph's
+    # msgpack serde warns about (once per type) as "unregistered". They
+    # deserialize correctly in the current permissive mode; quiet the
+    # one-time deprecation burst rather than enumerate ~30 state classes.
+    logging.getLogger("langgraph.checkpoint.serde.jsonplus").setLevel(logging.ERROR)
 
-    # Conditional entry: same artifact gating as the main pipeline so a
-    # resumed run (post-approval) doesn't synthesize new Dockerfiles /
-    # manifests when the repo already ships them.
-    graph.set_conditional_entry_point(
-        route_artifact_step,
-        {
-            "synthesize":   "artifact_generator",
-            "use_existing": "use_existing_artifacts",
-        },
+    if os.getenv("PIPELINE_CHECKPOINTER", "memory").lower() == "postgres":
+        try:
+            from psycopg.rows import dict_row
+            from psycopg_pool import AsyncConnectionPool
+            from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+
+            pool = AsyncConnectionPool(
+                conn_string=_pg_conn_string(),
+                max_size=10, open=False,
+                kwargs={"autocommit": True, "row_factory": dict_row},
+            )
+            await pool.open()
+            saver = AsyncPostgresSaver(pool)
+            await saver.setup()          # idempotent: creates checkpoint tables
+            _checkpointer = saver
+            logger.info("[pipeline] checkpointer: postgres")
+            return _checkpointer
+        except Exception as exc:
+            logger.warning(
+                "[pipeline] postgres checkpointer unavailable (%s); "
+                "falling back to in-memory", exc,
+            )
+
+    from langgraph.checkpoint.memory import InMemorySaver
+    _checkpointer = InMemorySaver()
+    logger.info("[pipeline] checkpointer: in-memory")
+    return _checkpointer
+
+
+def _pg_conn_string() -> str:
+    """psycopg-v3 DSN for the checkpointer (no SQLAlchemy `+driver` suffix)."""
+    from backend.shared.config import settings
+    url = settings.DATABASE_URL or os.getenv("DATABASE_URL")
+    if url:
+        return url.replace("postgresql+psycopg2://", "postgresql://") \
+                  .replace("postgresql+psycopg://", "postgresql://")
+    return (
+        f"postgresql://{settings.POSTGRES_USER}:{settings.POSTGRES_PASSWORD}"
+        f"@{settings.POSTGRES_HOST}:{settings.POSTGRES_PORT}/{settings.POSTGRES_DB}"
     )
 
-    graph.add_edge("artifact_generator",     "iac_generator")
-    graph.add_edge("use_existing_artifacts", "iac_generator")
-    graph.add_conditional_edges(
-        "iac_generator",
-        should_continue_after_iac_generator,
-        {"continue": "iac_security_scan", "exhausted": END},
-    )
-    graph.add_conditional_edges(
-        "iac_security_scan",
-        should_continue_after_iac_security,
-        {"continue": "human_approval", "retry": "iac_generator", "exhausted": END},
-    )
-    graph.add_conditional_edges(
-        "human_approval",
-        route_after_approval,
-        {"approved": "observability", "rejected": END},
-    )
-    graph.add_edge("observability", "finops")
-    graph.add_edge("finops",        END)
 
-    return graph.compile()
+def pipeline_config(run_id: str) -> dict:
+    """LangGraph config that keys this run's checkpoint thread."""
+    return {"configurable": {"thread_id": run_id}}
 
 
-def build_pipeline() -> StateGraph:
+def build_pipeline(checkpointer=None):
+    """Compile the full pipeline as ONE checkpointed graph.
+
+    Pass the shared `checkpointer` (from `get_checkpointer()`) so the run can
+    pause at the approval gates and be resumed later via the same thread_id.
+    `checkpointer=None` (e.g. the `__main__` diagram path) compiles with a
+    throwaway in-memory saver.
+    """
+    if checkpointer is None:
+        from langgraph.checkpoint.memory import InMemorySaver
+        checkpointer = InMemorySaver()
+
     graph = StateGraph(PipelineState)
 
     # ── Nodes ─────────────────────────────────────────────────────────────────
@@ -339,25 +376,30 @@ def build_pipeline() -> StateGraph:
         {"continue": "iac_security_scan", "exhausted": END},
     )
 
-    # ── iac_security_scan → blocked or human approval ────────────────────────
+    # ── iac_security_scan → blocked, retry, or FinOps ────────────────────────
     graph.add_conditional_edges(
         "iac_security_scan",
         should_continue_after_iac_security,
-        {"continue": "human_approval", "retry": "iac_generator", "exhausted": END},
+        {"continue": "finops", "retry": "iac_generator", "exhausted": END},
     )
 
-    # ── human_approval → approved or rejected ────────────────────────────────
+    # ── FinOps (cost estimate) runs BEFORE the gate so the developer can make
+    #    an informed deploy decision from the projected cost ──────────────────
+    graph.add_edge("finops", "human_approval")
+
+    # ── human_approval → approved (deploy) or rejected ───────────────────────
     graph.add_conditional_edges(
         "human_approval",
         route_after_approval,
         {"approved": "observability", "rejected": END},
     )
 
-    # ── post-deployment ───────────────────────────────────────────────────────
-    graph.add_edge("observability", "finops")
-    graph.add_edge("finops",        END)
+    # ── post-approval: observability applies the Terraform + observes ────────
+    graph.add_edge("observability", END)
 
-    return graph.compile()
+    # Compile with the checkpointer + interrupts so the SAME graph pauses at
+    # the architecture-review and deploy-approval gates and resumes in place.
+    return graph.compile(checkpointer=checkpointer, interrupt_before=GATE_NODES)
 
 if __name__ == "__main__":
     graph = build_pipeline()

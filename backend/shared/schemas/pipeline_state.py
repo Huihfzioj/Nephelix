@@ -4,6 +4,8 @@ from pydantic import BaseModel, Field, model_validator
 from enum import Enum
 from operator import add
 
+from backend.shared.schemas.finops import IaCCostEstimate
+
 #-----------Enums-----------
 class ArchitectureType(str, Enum):
     MONOLITH = "monolith"
@@ -464,6 +466,9 @@ class PipelineConfig(BaseModel):
     enable_deep_security_scan : bool = False  # Joern moved to separate CodeBadger integration
     enable_finops : bool = True
     enable_qa : bool = True
+    # Optional monthly budget (USD) for the generated infrastructure. When
+    # set, the FinOps agent flags the Infracost estimate as over/under budget.
+    monthly_budget_usd : Optional[float] = None
     preferred_cloud : Optional[CloudProvider] = None
     policy_profile : str = "standard" # strict | standard | minimal
     custom_policies:  list[str]        = Field(default_factory=list)
@@ -1176,6 +1181,15 @@ class PipelineState(BaseModel):
     cloud_selection: Optional[CloudSelection] = None
     proposed_architecture: Optional[DeploymentArchitecture] = None
     architecture_approved: bool = False
+    # Pre-deployment Infracost estimate of the generated Terraform
+    # (populated by the FinOps agent from `iac_output.terraform_files`).
+    # Surfaced at the human-approval gate so the developer can make an
+    # informed deploy decision.
+    iac_cost_estimate: Optional["IaCCostEstimate"] = None
+    # Post-deployment cost reports for the user's connected cloud accounts
+    # (best-effort context; empty when no accounts / not yet deployed).
+    # Serialised FinOpsReport dicts.
+    finops_reports: list[dict[str, Any]] = Field(default_factory=list)
     #-----------GitOps-----------
     git_branch: str = ""
     pr_url: str = ""

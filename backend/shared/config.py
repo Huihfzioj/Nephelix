@@ -27,6 +27,19 @@ class Settings(BaseSettings):
     DATABASE_URL: Optional[str] = None
     NVIDIA_API_KEY: Optional[str] = None
 
+    # Infracost — pre-deployment cost estimation of generated Terraform.
+    # INFRACOST_BINARY_PATH overrides the PATH lookup for the `infracost`
+    # executable; INFRACOST_API_KEY is the free Cloud Pricing API key
+    # (`infracost auth login`); INFRACOST_PRICING_API_ENDPOINT points at a
+    # self-hosted pricing API instead. All optional — estimation is skipped
+    # gracefully when unset.
+    INFRACOST_BINARY_PATH: Optional[str] = None
+    INFRACOST_API_KEY: Optional[str] = None
+    INFRACOST_PRICING_API_ENDPOINT: Optional[str] = None
+    # Directory where per-repo cost baselines are cached for run-over-run
+    # diffs. Defaults to a temp subdir when unset.
+    INFRACOST_BASELINE_DIR: Optional[str] = None
+
     class Config:
         env_file = str(ENV_FILE)
         extra = "allow"
