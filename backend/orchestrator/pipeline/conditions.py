@@ -17,6 +17,20 @@ def should_continue_after_source_security(state: PipelineState) -> str:
     return "continue"
 
 
+def route_after_cleanup(state: PipelineState) -> str:
+    """Decide what happens AFTER the sandbox is torn down.
+
+    The `blocked` outcome of the source-security scan now routes THROUGH
+    `cleanup_sandbox` (so the sandbox is always destroyed) before terminating
+    here — rather than jumping straight to END and leaking the container.
+
+    Returns:
+        "blocked" → critical security findings: terminate the run
+        "proceed" → continue to the extraction-review gate
+    """
+    return "blocked" if should_continue_after_source_security(state) == "blocked" else "proceed"
+
+
 def route_cloud_selector(state: PipelineState) -> str:
     """Decide whether the cloud_selector node needs to run at all.
 
@@ -90,23 +104,6 @@ def route_artifact_step(state: PipelineState) -> str:
     if _has_dockerfile and (_has_k8s or _has_helm):
         return "use_existing"
     return "synthesize"
-
-
-def route_after_architecture_proposer(state: PipelineState) -> str:
-    """Three-way routing:
-      - "await_approval" when the operator hasn't yet validated the
-        proposed architecture
-      - "use_existing"   when the repo already ships Dockerfile+K8s/Helm
-        (artifact_generator is skipped entirely)
-      - "synthesize"     when at least one artifact is missing and the
-        artifact_generator needs to produce it
-    """
-    if state.proposed_architecture is None:
-        # Proposer fallback ran; don't block on missing artifact.
-        return route_artifact_step(state)
-    if state.architecture_approved:
-        return route_artifact_step(state)
-    return "await_approval"
 
 
 def route_after_architecture_approval(state: PipelineState) -> str:

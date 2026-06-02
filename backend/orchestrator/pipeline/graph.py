@@ -14,14 +14,13 @@ from backend.orchestrator.agents.observability.agent import ObservabilityAgent
 from backend.orchestrator.agents.finops.agent import FinOpsAgent
 from backend.orchestrator.agents.migration.agent import MigrationAgent
 from backend.shared.schemas.pipeline_state import PipelineState
-from backend.shared.schemas.pipeline_state import AgentLog
 from backend.orchestrator.pipeline.conditions import (
     should_continue_after_source_security,
+    route_after_cleanup,
     route_cloud_selector,
     should_continue_after_iac_generator,
     should_continue_after_iac_security,
     route_after_approval,
-    route_after_architecture_proposer,
     route_after_architecture_approval,
     route_artifact_step,
 )
@@ -130,6 +129,13 @@ async def architecture_approval_gate(state: PipelineState) -> dict:
     return {}
 
 
+async def extraction_approval_gate(state: PipelineState) -> dict:
+    """No-op — the extraction review pause (verify code_intelligence facts) is
+    the `interrupt_before` on this node. Runs BEFORE cloud selection / proposal
+    so nothing builds on unverified facts."""
+    return {}
+
+
 async def use_existing_artifacts(state: PipelineState) -> dict:
     """Adopt deployable artifacts the repo already ships, bypassing the
     artifact_generator entirely.
@@ -204,7 +210,7 @@ async def increment_iac_attempt(state: PipelineState) -> dict:
 # with its full state persisted in the checkpointer, so the API can resume the
 # SAME graph after the user decides — no separate "tail" / "post-approval"
 # graphs.
-GATE_NODES = ["architecture_approval", "human_approval"]
+GATE_NODES = ["extraction_approval", "architecture_approval", "human_approval"]
 
 _checkpointer = None  # process-wide singleton, shared across runs by thread_id
 
@@ -294,10 +300,12 @@ def build_pipeline(checkpointer=None):
     graph.add_node("code_intelligence",    code_intelligence.run)
     graph.add_node("source_security_scan", source_security_scan.run)
     graph.add_node("cleanup_sandbox",      cleanup_sandbox)
+    graph.add_node("set_blocked",          set_blocked)
     graph.add_node("artifact_generator",   artifact_generator.run)
     graph.add_node("use_existing_artifacts", use_existing_artifacts)
     graph.add_node("iac_generator",        iac_generator.run)
     graph.add_node("iac_security_scan",    security_compliance.run)
+    graph.add_node("extraction_approval", extraction_approval_gate)
     graph.add_node("cloud_selector",       cloud_selector.run)
     graph.add_node("architecture_proposer", architecture_proposer.run)
     graph.add_node("architecture_approval", architecture_approval_gate)
@@ -315,11 +323,14 @@ def build_pipeline(checkpointer=None):
     # Branch 2: Source security scan (parallel with code analysis)
     graph.add_edge("setup_sandbox", "source_security_scan")
 
-    # ── Source security scan → convergence at cleanup_sandbox ─────────────────
+    # ── Source security scan → ALWAYS converge at cleanup_sandbox ─────────────
+    # Even when the scan blocks the run, route through cleanup_sandbox so the
+    # sandbox container is always destroyed (no leaked fixture); the blocked
+    # decision is then enforced AFTER teardown by `route_after_cleanup`.
     graph.add_conditional_edges(
         "source_security_scan",
         should_continue_after_source_security,
-        {"continue": "cleanup_sandbox", "skip": "cleanup_sandbox", "blocked": END},
+        {"continue": "cleanup_sandbox", "skip": "cleanup_sandbox", "blocked": "cleanup_sandbox"},
     )
 
     # ── Cleanup sandbox → (cloud selector | skip) → architecture proposer ─────
@@ -331,8 +342,20 @@ def build_pipeline(checkpointer=None):
     # infer the cloud from the code's detected SDK usage.  Both paths
     # converge on architecture_proposer (which requires cloud_selection —
     # satisfied either by the seed or by the selector).
+    # After teardown: terminate if the security scan blocked the run, otherwise
+    # proceed. The EXTRACTION-REVIEW gate is MANDATORY on the proceed path —
+    # always pause so the user verifies the extracted facts before anything
+    # (cloud selection, proposal) builds on them.
     graph.add_conditional_edges(
         "cleanup_sandbox",
+        route_after_cleanup,
+        {"blocked": "set_blocked", "proceed": "extraction_approval"},
+    )
+    graph.add_edge("set_blocked", END)
+    # After the gate resumes, run or skip cloud_selector. NOTE: this skip is an
+    # optimization (a cloud was already pinned), NOT an approval bypass.
+    graph.add_conditional_edges(
+        "extraction_approval",
         route_cloud_selector,
         {"run": "cloud_selector", "skip": "architecture_proposer"},
     )
@@ -346,15 +369,12 @@ def build_pipeline(checkpointer=None):
     # Skipping artifact_generator when the repo already ships Dockerfile
     # + (K8s manifests OR Helm chart) saves a slow LLM round-trip and
     # preserves the operator's hand-written artifacts verbatim.
-    graph.add_conditional_edges(
-        "architecture_proposer",
-        route_after_architecture_proposer,
-        {
-            "synthesize":     "artifact_generator",
-            "use_existing":   "use_existing_artifacts",
-            "await_approval": "architecture_approval",
-        },
-    )
+    # The ARCHITECTURE-REVIEW gate is MANDATORY — always pause after the
+    # proposer so the user approves the proposed design before synthesis.
+    # Unconditional edge = it cannot be skipped.
+    graph.add_edge("architecture_proposer", "architecture_approval")
+    # On resume the gate routes to synthesis vs. adopting existing artifacts
+    # (or END on rejection).
     graph.add_conditional_edges(
         "architecture_approval",
         route_after_architecture_approval,

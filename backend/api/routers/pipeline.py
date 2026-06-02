@@ -48,6 +48,11 @@ class PipelineRequest(BaseModel):
     # because that is the wizard's intended flow; automated / CLI-driven
     # runs that want to skip the gate can pass False.
     require_architecture_approval: bool = True
+    # Whether the pipeline should pause after code_intelligence so the user can
+    # verify/correct the EXTRACTED facts (services, deps, env vars, external
+    # services) before cloud selection + architecture proposal build on them.
+    # Defaults True (the wizard's intended flow); CLI/automated runs can skip.
+    require_extraction_approval: bool = True
 
 
 class PipelineRunResponse(BaseModel):
@@ -64,6 +69,8 @@ class RunStatusResponse(BaseModel):
     repo_url: str | None = None
     # status vocabulary:
     #   pending / running / completed / failed / blocked
+    #   awaiting_extraction_approval   — paused after code_intelligence (verify
+    #                                     extracted facts) BEFORE cloud/proposal
     #   awaiting_architecture_approval — paused after architecture_proposer
     #   awaiting_approval               — paused at human_approval gate (post-IaC)
     status: str
@@ -308,6 +315,12 @@ async def _drive_pipeline(run_id: str, stream_input) -> None:
         def _v(key):
             return vals.get(key) if isinstance(vals, dict) else getattr(vals, key, None)
 
+        if "extraction_approval" in nxt:
+            _runs[run_id]["status"] = "awaiting_extraction_approval"
+            update_pipeline_run(run_id, status="awaiting_extraction_approval")
+            logger.info("[pipeline] run %s — PAUSED at extraction review gate", run_id)
+            return
+
         if "architecture_approval" in nxt:
             _runs[run_id]["status"] = "awaiting_architecture_approval"
             update_pipeline_run(run_id, status="awaiting_architecture_approval")
@@ -351,6 +364,7 @@ async def _drive_pipeline(run_id: str, stream_input) -> None:
         # still reviewing, and a resume will need the workspace.
         if _runs[run_id]["status"] not in (
             "awaiting_approval", "awaiting_architecture_approval",
+            "awaiting_extraction_approval",
         ):
             cleanup_workspace(run_id)
 
@@ -398,6 +412,7 @@ async def start_pipeline(
     config = PipelineConfig(
         policy_profile=request.policy_profile,
         require_architecture_approval=request.require_architecture_approval,
+        require_extraction_approval=request.require_extraction_approval,
         preferred_cloud=preferred_cloud,
     )
 
@@ -658,6 +673,118 @@ def _apply_report_edits(report, edits: "ReportEdits") -> dict[str, int]:
             counts["scaling"] += 1
 
     return counts
+
+
+@router.post("/extraction-approval/{run_id}")
+async def approve_or_reject_extraction(
+    run_id: str,
+    request: ApprovalRequest,
+    background_tasks: BackgroundTasks,
+):
+    """Approve or reject a pipeline paused at the EXTRACTION-review gate.
+
+    This is the verify-the-extracted-facts step that runs BEFORE cloud
+    selection + architecture proposal. On approval we apply the operator's
+    edits + confirmed-SaaS to the checkpointed `architecture_report`, set
+    `extraction_approved=True`, and resume — so cloud_selector and
+    architecture_proposer build on the user-validated facts. Rejection
+    terminates the run.
+    """
+    if run_id not in _runs:
+        raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
+
+    run = _runs[run_id]
+    if run["status"] != "awaiting_extraction_approval":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Cannot approve/reject extraction for run with status "
+                f"'{run['status']}'. Run must be in "
+                "'awaiting_extraction_approval' status."
+            ),
+        )
+
+    run["extraction_decision_comment"]   = request.comment
+    run["extraction_decision_timestamp"] = (
+        __import__("datetime").datetime.utcnow().isoformat()
+    )
+
+    from backend.orchestrator.pipeline.graph import (
+        build_pipeline, get_checkpointer, pipeline_config,
+    )
+    cp    = await get_checkpointer()
+    graph = build_pipeline(cp)
+    cfg   = pipeline_config(run_id)
+    snap  = await graph.aget_state(cfg)
+    vals  = snap.values or {}
+    report = vals.get("architecture_report") if isinstance(vals, dict) \
+        else getattr(vals, "architecture_report", None)
+
+    if not request.approved:
+        run["status"] = "failed"
+        run["error"]  = f"Extracted analysis rejected by user. Comment: {request.comment}"
+        update_pipeline_run(run_id, status="failed", error=run["error"])
+        cleanup_workspace(run_id)
+        logger.info("[pipeline] run %s — extraction rejected. Comment: %s",
+                    run_id, request.comment or "(none)")
+        return {
+            "run_id": run_id,
+            "status": "rejected",
+            "message": "Extracted analysis rejected. Pipeline cancelled.",
+        }
+
+    # ── Approved — apply edits + confirmed SaaS to the extracted report ────
+    if report is not None and request.report_edits is not None:
+        try:
+            _ec = _apply_report_edits(report, request.report_edits)
+            logger.info("[pipeline] run %s — applied report edits at extraction: %s",
+                        run_id, _ec)
+        except Exception as _exc:
+            logger.warning("[pipeline] run %s — report-edit apply failed "
+                           "(proceeding with unedited report): %r", run_id, _exc)
+
+    if report is not None and request.confirmed_saas:
+        _confirm = {str(rv).strip() for rv in request.confirmed_saas if str(rv).strip()}
+        _existing_keys = {
+            (e.type.value, (e.subtype or e.name or "").lower())
+            for e in (report.external_services or [])
+        }
+        _promoted = 0
+        for _saas in (report.inferred_saas or []):
+            if _saas.raw_value not in _confirm:
+                continue
+            _es = _saas.to_external_service()
+            _key = (_es.type.value, (_es.subtype or _es.name or "").lower())
+            if _key in _existing_keys:
+                continue
+            _existing_keys.add(_key)
+            report.external_services.append(_es)
+            _promoted += 1
+        if _promoted:
+            logger.info("[pipeline] run %s — promoted %d confirmed SaaS into "
+                        "external_services", run_id, _promoted)
+
+    update_values: dict = {"extraction_approved": True}
+    if report is not None:
+        update_values["architecture_report"] = report
+    await graph.aupdate_state(cfg, update_values)
+
+    # Refresh the surfaced report so the frontend reflects the user's edits.
+    if report is not None:
+        try:
+            _runs[run_id]["architecture_report"] = report.model_dump(mode="json")
+        except Exception:
+            pass
+
+    run["status"] = "resuming"
+    update_pipeline_run(run_id, status="resuming")
+    logger.info("[pipeline] run %s — extraction approved, resuming pipeline", run_id)
+    background_tasks.add_task(resume_pipeline, run_id, False)
+    return {
+        "run_id": run_id,
+        "status": "approved",
+        "message": "Extracted analysis approved. Resuming with cloud selection + architecture proposal.",
+    }
 
 
 @router.post("/architecture-approval/{run_id}")

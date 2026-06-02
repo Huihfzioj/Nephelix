@@ -567,10 +567,7 @@ async def main():
                 vcs_adapter=adapter,
                 config=PipelineConfig(
                     policy_profile="standard",
-                    enable_transformation=False,
-                    enable_migration=False,
                     enable_finops=False,
-                    enable_qa=False,
                 )
             )
 

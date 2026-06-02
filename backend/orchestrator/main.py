@@ -20,12 +20,6 @@ def print_result(label: str, result: dict):
     print(f"  Status : {result.get('status', 'unknown')}")
     if result.get("error"):
         print(f"  Error  : {result['error']}")
-    print(f"  Logs:")
-    for log in result.get("logs", []):
-        icon = {"completed": "✓", "failed": "✗", "skipped": "~"}.get(log.status, "?")
-        print(f"    {icon} [{log.agent}] {log.status} ({log.duration_s}s)")
-        if log.message and log.status in ("failed", "skipped"):
-            print(f"        → {log.message}")
 
 
 async def save_graph_image(pipeline):
