@@ -12,6 +12,16 @@ import { useToast } from '@/hooks/use-toast';
 import { SandboxAnimation } from '@/components/shared/SandboxAnimation';
 import { usePipelineRun } from '@/hooks/usePipelineRun';
 import { apiClient } from '@/api/client';
+import type {
+  ReportEditsPayload, ServiceEditPayload, ExternalServiceEditPayload,
+} from '@/api/client';
+
+// Deployable ServiceKind values offered in the per-service "kind" selector.
+// Mirrors the relevant subset of ServiceKind in pipeline_state.py.
+const SERVICE_KIND_OPTIONS = [
+  'service', 'static_site', 'ssr_app', 'function', 'cron_job',
+  'batch_job', 'websocket', 'grpc', 'ml_inference', 'worker',
+] as const;
 
 const PipelineStep3: React.FC = () => {
   const navigate = useNavigate();
@@ -30,6 +40,32 @@ const PipelineStep3: React.FC = () => {
   // repo; we render it at the bottom and only show one page at a time.
   const DEPS_PAGE_SIZE = 30;
   const [depPage, setDepPage] = useState(0);
+  // Operator-confirmed inferred SaaS (raw_value anchors).  Pre-selected to
+  // every detected entry — the operator unticks any false positive before
+  // approving; confirmed entries are promoted to external_services.
+  const [confirmedSaas, setConfirmedSaas] = useState<Set<string>>(new Set());
+
+  // ── Editable deployment settings (save-on-approve) ───────────────────────
+  // The operator can alter the report's key generation fields before
+  // approving.  Edits live here until Approve, which sends the minimal diff
+  // (report_edits) alongside the approval.  Seeded ONCE from the report so
+  // background polling refetches never clobber in-progress edits.
+  type SvcEditState = {
+    exposed_ports: string;   // comma-separated for input ease
+    start_command: string;
+    build_command: string;
+    kind: string;
+  };
+  type ScalingState = {
+    min_cpu: string; min_memory: string; min_replicas: string;
+    enable_hpa: boolean; hpa_min_replicas: string; hpa_max_replicas: string;
+    hpa_target_cpu_percent: string; hpa_target_memory_percent: string;
+  };
+  const [svcEdits, setSvcEdits] = useState<Record<string, SvcEditState>>({});
+  const [envBucket, setEnvBucket] = useState<Record<string, 'secret' | 'config'>>({});
+  const [extSvcEdits, setExtSvcEdits] = useState<ExternalServiceEditPayload[]>([]);
+  const [scaling, setScaling] = useState<ScalingState | null>(null);
+  const editSeededRef = React.useRef(false);
 
   useEffect(() => { window.scrollTo(0, 0); }, []);
 
@@ -39,6 +75,60 @@ const PipelineStep3: React.FC = () => {
   // available we render an explicit waiting/error state instead of
   // showing fake data.
   const report = (runData?.architecture_report ?? null);
+
+  // Pre-select every inferred SaaS once the report arrives (operator
+  // unticks false positives).  Keyed off the raw_value set so it only
+  // re-seeds when the detected list actually changes.
+  const inferredSaas = report?.inferred_saas ?? [];
+  const inferredSaasKey = inferredSaas.map((s) => s.raw_value).join('|');
+  useEffect(() => {
+    if (inferredSaas.length > 0) {
+      setConfirmedSaas(new Set(inferredSaas.map((s) => s.raw_value)));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inferredSaasKey]);
+
+  // Seed the edit state ONCE, the first time a report is available.  We
+  // intentionally do NOT re-seed on subsequent report changes so that
+  // polling refetches don't wipe the operator's in-progress edits (the
+  // report is paused/stable at the approval gate anyway).
+  useEffect(() => {
+    if (!report || editSeededRef.current) return;
+    editSeededRef.current = true;
+    const seedSvc: Record<string, SvcEditState> = {};
+    for (const s of report.services ?? []) {
+      seedSvc[s.name] = {
+        exposed_ports: (s.exposed_ports ?? []).join(', '),
+        start_command: s.start_command ?? '',
+        build_command: s.build_command ?? '',
+        kind: s.kind ?? 'service',
+      };
+    }
+    setSvcEdits(seedSvc);
+    const seedBucket: Record<string, 'secret' | 'config'> = {};
+    for (const v of report.secret_env_vars ?? []) seedBucket[v] = 'secret';
+    for (const v of report.config_env_vars ?? []) seedBucket[v] = 'config';
+    // Ambiguous "review" vars default to secret (matches the backend's
+    // fail-safe) until the operator decides.
+    for (const v of report.review_env_vars ?? []) {
+      if (!(v in seedBucket)) seedBucket[v] = 'secret';
+    }
+    setEnvBucket(seedBucket);
+    setExtSvcEdits((report.external_services ?? []).map((e) => ({
+      type: String(e.type), name: e.name, subtype: e.subtype ?? '',
+    })));
+    setScaling({
+      min_cpu: report.min_cpu ?? '',
+      min_memory: report.min_memory ?? '',
+      min_replicas: report.min_replicas != null ? String(report.min_replicas) : '',
+      enable_hpa: Boolean(report.enable_hpa),
+      hpa_min_replicas: report.hpa_min_replicas != null ? String(report.hpa_min_replicas) : '',
+      hpa_max_replicas: report.hpa_max_replicas != null ? String(report.hpa_max_replicas) : '',
+      hpa_target_cpu_percent: report.hpa_target_cpu_percent != null ? String(report.hpa_target_cpu_percent) : '',
+      hpa_target_memory_percent: report.hpa_target_memory_percent != null ? String(report.hpa_target_memory_percent) : '',
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [report]);
 
   const analysis = useMemo(() => {
     if (!report) return null;
@@ -178,12 +268,105 @@ const PipelineStep3: React.FC = () => {
   const atGate = runData?.status === 'awaiting_architecture_approval'
     && decision === 'pending';
 
+  // Diff the edit state against the original report → minimal report_edits
+  // patch.  Only fields the operator actually changed are included, so
+  // untouched deterministic values are never overridden (and keep their
+  // provenance).  Returns undefined when nothing changed.
+  const buildReportEdits = (): ReportEditsPayload | undefined => {
+    if (!report) return undefined;
+    const edits: ReportEditsPayload = {};
+
+    // Per-service diffs.
+    const svcPatch: ServiceEditPayload[] = [];
+    for (const s of report.services ?? []) {
+      const e = svcEdits[s.name];
+      if (!e) continue;
+      const patch: ServiceEditPayload = { name: s.name };
+      let dirty = false;
+      const portsArr = e.exposed_ports
+        .split(',').map((x) => parseInt(x.trim(), 10))
+        .filter((n) => !Number.isNaN(n) && n > 0);
+      if (JSON.stringify(portsArr) !== JSON.stringify(s.exposed_ports ?? [])) {
+        patch.exposed_ports = portsArr; dirty = true;
+      }
+      if (e.start_command !== (s.start_command ?? '')) {
+        patch.start_command = e.start_command; dirty = true;
+      }
+      if (e.build_command !== (s.build_command ?? '')) {
+        patch.build_command = e.build_command; dirty = true;
+      }
+      if (e.kind !== (s.kind ?? 'service')) {
+        patch.kind = e.kind; dirty = true;
+      }
+      if (dirty) svcPatch.push(patch);
+    }
+    if (svcPatch.length) edits.services = svcPatch;
+
+    // Env-var classification diff (resolved secret/config lists).
+    const newSecret = Object.entries(envBucket)
+      .filter(([, b]) => b === 'secret').map(([k]) => k).sort();
+    const newConfig = Object.entries(envBucket)
+      .filter(([, b]) => b === 'config').map(([k]) => k).sort();
+    const origSecret = [...(report.secret_env_vars ?? [])].sort();
+    const origConfig = [...(report.config_env_vars ?? [])].sort();
+    if (JSON.stringify(newSecret) !== JSON.stringify(origSecret)
+        || JSON.stringify(newConfig) !== JSON.stringify(origConfig)) {
+      edits.secret_env_vars = newSecret;
+      edits.config_env_vars = newConfig;
+    }
+
+    // External services diff (full replacement).
+    const origExt = (report.external_services ?? []).map((e) => ({
+      type: String(e.type), name: e.name, subtype: e.subtype ?? '',
+    }));
+    if (JSON.stringify(extSvcEdits) !== JSON.stringify(origExt)) {
+      edits.external_services = extSvcEdits;
+    }
+
+    // Scaling diffs.
+    if (scaling) {
+      if (scaling.min_cpu !== (report.min_cpu ?? '')) edits.min_cpu = scaling.min_cpu;
+      if (scaling.min_memory !== (report.min_memory ?? '')) edits.min_memory = scaling.min_memory;
+      const origMinRep = report.min_replicas != null ? String(report.min_replicas) : '';
+      if (scaling.min_replicas !== origMinRep && scaling.min_replicas !== '') {
+        edits.min_replicas = parseInt(scaling.min_replicas, 10);
+      }
+      if (scaling.enable_hpa !== Boolean(report.enable_hpa)) edits.enable_hpa = scaling.enable_hpa;
+      const numField = (cur: string, orig: number | undefined): number | undefined => {
+        const o = orig != null ? String(orig) : '';
+        if (cur !== o && cur !== '') {
+          const n = parseInt(cur, 10);
+          return Number.isNaN(n) ? undefined : n;
+        }
+        return undefined;
+      };
+      const hMin = numField(scaling.hpa_min_replicas, report.hpa_min_replicas);
+      if (hMin !== undefined) edits.hpa_min_replicas = hMin;
+      const hMax = numField(scaling.hpa_max_replicas, report.hpa_max_replicas);
+      if (hMax !== undefined) edits.hpa_max_replicas = hMax;
+      const hCpu = numField(scaling.hpa_target_cpu_percent, report.hpa_target_cpu_percent);
+      if (hCpu !== undefined) edits.hpa_target_cpu_percent = hCpu;
+      const hMem = numField(scaling.hpa_target_memory_percent, report.hpa_target_memory_percent);
+      if (hMem !== undefined) edits.hpa_target_memory_percent = hMem;
+    }
+
+    return Object.keys(edits).length ? edits : undefined;
+  };
+
   const submitDecision = async (approved: boolean) => {
     if (!runId) return;
     setApprovalError(null);
     setApproving(true);
     try {
-      await apiClient.approveArchitecture(runId, { approved, comment: '' });
+      await apiClient.approveArchitecture(runId, {
+        approved,
+        comment: '',
+        // Only meaningful on approval — the backend promotes these
+        // confirmed SaaS into external_services before resuming.
+        confirmed_saas: approved ? Array.from(confirmedSaas) : [],
+        // Operator edits to key generation fields (save-on-approve).
+        report_edits: approved ? buildReportEdits() : undefined,
+      });
       setDecision(approved ? 'approved' : 'rejected');
       await refetch();
       if (approved) {
@@ -370,6 +553,169 @@ const PipelineStep3: React.FC = () => {
               </table>
             </div>
           </div>
+
+          {/* ── Deployment Settings (EDITABLE — saved on Approve) ───────── */}
+          {scaling && (
+            <div className="nephele-card border-accent/30">
+              <h2 className="text-lg font-semibold text-foreground mb-1 flex items-center gap-2">
+                <Box className="w-5 h-5 text-accent" /> Deployment Settings
+                <span className="text-xs font-normal text-muted-foreground ml-1">
+                  editable — changes are applied when you Approve
+                </span>
+              </h2>
+
+              {/* Per-service overrides */}
+              {(report.services ?? []).length > 0 && (
+                <div className="mt-4">
+                  <h3 className="text-sm font-semibold text-foreground mb-2">Services</h3>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm">
+                      <thead>
+                        <tr className="border-b border-gray-200">
+                          <Th>Service</Th><Th>Ports</Th><Th>Start command</Th>
+                          <Th>Build command</Th><Th>Kind</Th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(report.services ?? []).map((s) => {
+                          const e = svcEdits[s.name];
+                          if (!e) return null;
+                          const upd = (patch: Partial<SvcEditState>) =>
+                            setSvcEdits((prev) => ({ ...prev, [s.name]: { ...prev[s.name], ...patch } }));
+                          return (
+                            <tr key={s.name} className="border-b border-gray-100">
+                              <Td className="font-medium">{s.name}</Td>
+                              <Td>
+                                <EditInput value={e.exposed_ports} placeholder="8080, 9090"
+                                  onChange={(v) => upd({ exposed_ports: v })} className="w-24" />
+                              </Td>
+                              <Td>
+                                <EditInput value={e.start_command} placeholder="—"
+                                  onChange={(v) => upd({ start_command: v })} className="w-40" mono />
+                              </Td>
+                              <Td>
+                                <EditInput value={e.build_command} placeholder="—"
+                                  onChange={(v) => upd({ build_command: v })} className="w-40" mono />
+                              </Td>
+                              <Td>
+                                <select value={e.kind}
+                                  onChange={(ev) => upd({ kind: ev.target.value })}
+                                  className="text-sm border border-gray-200 rounded px-2 py-1 bg-white">
+                                  {SERVICE_KIND_OPTIONS.map((k) => (
+                                    <option key={k} value={k}>{k}</option>
+                                  ))}
+                                </select>
+                              </Td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {/* Scaling */}
+              <div className="mt-5">
+                <h3 className="text-sm font-semibold text-foreground mb-2">Scaling</h3>
+                <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+                  <LabeledInput label="Min CPU" value={scaling.min_cpu}
+                    onChange={(v) => setScaling({ ...scaling, min_cpu: v })} placeholder="0.25" />
+                  <LabeledInput label="Min memory" value={scaling.min_memory}
+                    onChange={(v) => setScaling({ ...scaling, min_memory: v })} placeholder="256Mi" />
+                  <LabeledInput label="Min replicas" value={scaling.min_replicas}
+                    onChange={(v) => setScaling({ ...scaling, min_replicas: v })} placeholder="1" />
+                </div>
+                <label className="flex items-center gap-2 mt-3 text-sm text-foreground cursor-pointer">
+                  <input type="checkbox" checked={scaling.enable_hpa}
+                    onChange={(ev) => setScaling({ ...scaling, enable_hpa: ev.target.checked })} />
+                  Enable autoscaling (HPA)
+                </label>
+                {scaling.enable_hpa && (
+                  <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mt-3">
+                    <LabeledInput label="HPA min" value={scaling.hpa_min_replicas}
+                      onChange={(v) => setScaling({ ...scaling, hpa_min_replicas: v })} placeholder="1" />
+                    <LabeledInput label="HPA max" value={scaling.hpa_max_replicas}
+                      onChange={(v) => setScaling({ ...scaling, hpa_max_replicas: v })} placeholder="10" />
+                    <LabeledInput label="Target CPU %" value={scaling.hpa_target_cpu_percent}
+                      onChange={(v) => setScaling({ ...scaling, hpa_target_cpu_percent: v })} placeholder="80" />
+                    <LabeledInput label="Target mem %" value={scaling.hpa_target_memory_percent}
+                      onChange={(v) => setScaling({ ...scaling, hpa_target_memory_percent: v })} placeholder="70" />
+                  </div>
+                )}
+              </div>
+
+              {/* Env-var classification */}
+              {Object.keys(envBucket).length > 0 && (
+                <div className="mt-5">
+                  <h3 className="text-sm font-semibold text-foreground mb-1">Environment variables</h3>
+                  <p className="text-xs text-muted-foreground mb-2">
+                    Classify each variable — Secret → K8s Secret + secret store; Config → ConfigMap.
+                  </p>
+                  <div className="flex flex-col gap-1.5 max-h-72 overflow-y-auto">
+                    {Object.keys(envBucket).sort().map((name) => (
+                      <div key={name} className="flex items-center justify-between gap-3 px-3 py-1.5 rounded bg-gray-50 border border-gray-100">
+                        <span className="text-sm font-mono text-foreground truncate">{name}</span>
+                        <div className="flex rounded overflow-hidden border border-gray-200 shrink-0">
+                          {(['secret', 'config'] as const).map((b) => (
+                            <button key={b} type="button"
+                              onClick={() => setEnvBucket((prev) => ({ ...prev, [name]: b }))}
+                              className={`px-3 py-1 text-xs ${
+                                envBucket[name] === b
+                                  ? (b === 'secret' ? 'bg-red-100 text-red-700' : 'bg-blue-100 text-blue-700')
+                                  : 'bg-white text-muted-foreground'
+                              }`}>
+                              {b}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* External services (add / remove) */}
+              <div className="mt-5">
+                <div className="flex items-center justify-between mb-2">
+                  <h3 className="text-sm font-semibold text-foreground">External services</h3>
+                  <button type="button"
+                    onClick={() => setExtSvcEdits((prev) => [...prev, { type: 'database', name: '', subtype: '' }])}
+                    className="text-xs px-2 py-1 rounded bg-accent/10 text-accent hover:bg-accent/20">
+                    + Add
+                  </button>
+                </div>
+                {extSvcEdits.length === 0 && (
+                  <p className="text-xs text-muted-foreground">None.</p>
+                )}
+                <div className="flex flex-col gap-2">
+                  {extSvcEdits.map((es, i) => (
+                    <div key={i} className="flex items-center gap-2">
+                      <select value={es.type}
+                        onChange={(ev) => setExtSvcEdits((prev) => prev.map((x, j) => j === i ? { ...x, type: ev.target.value } : x))}
+                        className="text-sm border border-gray-200 rounded px-2 py-1 bg-white">
+                        {['database', 'cache', 'queue', 'storage', 'email', 'search',
+                          'monitoring', 'tracing', 'external_api'].map((t) => (
+                          <option key={t} value={t}>{t}</option>
+                        ))}
+                      </select>
+                      <EditInput value={es.name} placeholder="name (e.g. postgres)"
+                        onChange={(v) => setExtSvcEdits((prev) => prev.map((x, j) => j === i ? { ...x, name: v } : x))}
+                        className="w-36" />
+                      <EditInput value={es.subtype ?? ''} placeholder="subtype (e.g. postgres)"
+                        onChange={(v) => setExtSvcEdits((prev) => prev.map((x, j) => j === i ? { ...x, subtype: v } : x))}
+                        className="w-36" />
+                      <button type="button"
+                        onClick={() => setExtSvcEdits((prev) => prev.filter((_, j) => j !== i))}
+                        className="p-1 text-muted-foreground hover:text-red-600" title="Remove">
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* ── Container & Build ──────────────────────────────────────── */}
           {(report.has_dockerfile || report.dockerfile_path || report.base_image
@@ -584,6 +930,69 @@ const PipelineStep3: React.FC = () => {
                     </p>
                   </div>
                 ))}
+              </div>
+            </div>
+          )}
+
+          {/* ── Inferred third-party SaaS (operator confirmation) ──────── */}
+          {inferredSaas.length > 0 && (
+            <div className="nephele-card">
+              <h2 className="text-lg font-semibold text-foreground mb-1 flex items-center gap-2">
+                <Cloud className="w-5 h-5 text-accent" /> Detected Third-Party SaaS
+              </h2>
+              <p className="text-xs text-muted-foreground mb-4">
+                Outbound calls we couldn&apos;t map to an internal service, inferred as
+                managed SaaS. Confirm the real ones — they&apos;ll be added to external
+                services (API-key wiring only, nothing is self-hosted). Untick any
+                false positive before approving.
+              </p>
+              <div className="flex flex-col gap-2">
+                {inferredSaas.map((s) => {
+                  const checked = confirmedSaas.has(s.raw_value);
+                  return (
+                    <button
+                      type="button"
+                      key={s.raw_value}
+                      onClick={() => setConfirmedSaas((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(s.raw_value)) next.delete(s.raw_value);
+                        else next.add(s.raw_value);
+                        return next;
+                      })}
+                      className={`flex items-center gap-3 px-3 py-2 rounded-lg border text-left transition-colors ${
+                        checked
+                          ? 'bg-accent/5 border-accent/40'
+                          : 'bg-gray-50 border-gray-100 opacity-70'
+                      }`}
+                    >
+                      <span className={`w-4 h-4 rounded flex items-center justify-center border ${
+                        checked ? 'bg-accent border-accent' : 'border-gray-300'
+                      }`}>
+                        {checked && <Check className="w-3 h-3 text-white" />}
+                      </span>
+                      <span className="flex-1">
+                        <span className="text-sm font-medium text-foreground capitalize">
+                          {s.provider || 'unknown'}
+                        </span>
+                        {s.category && s.category !== 'unknown' && (
+                          <span className="text-xs text-muted-foreground"> · {s.category}</span>
+                        )}
+                        <span className="block text-xs text-muted-foreground font-mono truncate">
+                          {s.raw_value}
+                        </span>
+                      </span>
+                      {s.confidence && (
+                        <span className={`text-xs px-2 py-0.5 rounded ${
+                          s.confidence === 'high' ? 'bg-green-100 text-green-700'
+                            : s.confidence === 'medium' ? 'bg-yellow-100 text-yellow-700'
+                            : 'bg-gray-100 text-gray-600'
+                        }`}>
+                          {s.confidence}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -871,6 +1280,48 @@ function Th({ children }: { children: React.ReactNode }) {
 
 function Td({ children, className }: { children: React.ReactNode; className?: string }) {
   return <td className={`py-2 px-3 text-muted-foreground ${className || ''}`}>{children}</td>;
+}
+
+// Compact inline text input used across the editable Deployment Settings.
+function EditInput({ value, onChange, placeholder, className, mono }: {
+  value: string;
+  onChange: (v: string) => void;
+  placeholder?: string;
+  className?: string;
+  mono?: boolean;
+}) {
+  return (
+    <input
+      type="text"
+      value={value}
+      placeholder={placeholder}
+      onChange={(e) => onChange(e.target.value)}
+      className={`text-sm border border-gray-200 rounded px-2 py-1 bg-white focus:outline-none focus:border-accent ${
+        mono ? 'font-mono' : ''
+      } ${className || ''}`}
+    />
+  );
+}
+
+// Labeled input for the scaling grid.
+function LabeledInput({ label, value, onChange, placeholder }: {
+  label: string;
+  value: string;
+  onChange: (v: string) => void;
+  placeholder?: string;
+}) {
+  return (
+    <label className="flex flex-col gap-1">
+      <span className="text-xs text-muted-foreground">{label}</span>
+      <input
+        type="text"
+        value={value}
+        placeholder={placeholder}
+        onChange={(e) => onChange(e.target.value)}
+        className="text-sm border border-gray-200 rounded px-2 py-1 bg-white focus:outline-none focus:border-accent"
+      />
+    </label>
+  );
 }
 
 function EnvVarRow({ icon, label, tone, vars }: {

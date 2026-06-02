@@ -52,6 +52,44 @@ ANALYSIS_PREFETCH_TOOLS = {
 DETERMINISTIC_PREFETCH_TOOLS = STRUCTURAL_PREFETCH_TOOLS | ANALYSIS_PREFETCH_TOOLS
 
 
+# Dev/build/lint/test/type tooling that routinely shows up in `dead_deps`
+# (declared but never imported by app code) yet is irrelevant to the
+# runtime image and the later Dockerfile/K8s/Terraform stages.  Stripping
+# it keeps `dead_deps` a lean, meaningful image-slimming signal instead of
+# a list dominated by toolchain noise.  Matched by exact name or prefix.
+_DEAD_DEP_TOOLING_EXACT = {
+    "eslint", "eslint-config-next", "prettier", "postcss", "autoprefixer",
+    "tailwindcss", "typescript", "ts-node", "tsx", "nodemon", "concurrently",
+    "rimraf", "husky", "lint-staged", "webpack", "vite", "rollup", "esbuild",
+    "babel", "jest", "vitest", "mocha", "chai", "cypress", "playwright",
+    "@playwright/test", "supertest", "ava", "karma", "jasmine", "nyc",
+    "aws-cdk", "constructs", "@aws-amplify/backend-cli",
+    "react-dom",  # false-positive: used internally by frameworks
+}
+_DEAD_DEP_TOOLING_PREFIXES = (
+    "@types/", "@testing-library/", "@babel/", "@eslint/",
+    "eslint-plugin-", "eslint-config-", "@typescript-eslint/",
+    "jest-", "babel-", "@jest/", "@vitest/",
+)
+
+
+def _filter_dead_deps(deps: "list | tuple | set") -> list[str]:
+    """Drop dev/build/lint/test tooling from a `dead_deps` list.  Pure,
+    deterministic, order-preserving."""
+    out: list[str] = []
+    for d in deps or []:
+        name = str(d).strip()
+        if not name:
+            continue
+        nl = name.lower()
+        if nl in _DEAD_DEP_TOOLING_EXACT:
+            continue
+        if any(nl.startswith(p) for p in _DEAD_DEP_TOOLING_PREFIXES):
+            continue
+        out.append(name)
+    return out
+
+
 async def _find_existing_files(
     vcs: Any,
     repo_url: str,
@@ -1692,6 +1730,7 @@ class CodeIntelligenceAgent(BaseAgent):
             kompose_unresolved: list[str] = []
             kubernetes_manifests: dict[str, str] = {}
             manifest_source = "synthesise"
+            iac_bundle = None  # set by the IaC-intelligence pre-pass below
             cloned = bool(getattr(vcs, "clone_succeeded", False))
             logger.warning(
                 "[code_intelligence] manifest gate: clone_succeeded=%s has_compose=%s has_helm=%s has_k8s=%s",
@@ -1762,6 +1801,30 @@ class CodeIntelligenceAgent(BaseAgent):
                             len(kompose_unresolved), kompose_unresolved,
                         )
 
+            # ── IaC intelligence pre-pass (Module B readers + existing-IaC gate) ──
+            # MUST run INSIDE the sandbox `async with` — the Module B readers
+            # call vcs.read_file / vcs.find_files, which only work while the
+            # clone / resource group is alive.  A placement past the sandbox
+            # exit silently returns empty files, so Module B produces nothing
+            # and only Module A (in-memory dep map) contributes — exactly the
+            # gotcha documented for the data-platform probe above.  The bundle
+            # is consumed later in _assemble_report (host-side); Module A runs
+            # there too, against the authoritative aggregated `dependencies`.
+            try:
+                from backend.orchestrator.agents.code_intelligence import iac_intelligence
+                iac_bundle = await iac_intelligence.run(vcs, repo_url)
+                logger.info(
+                    "[code_intelligence] iac_intelligence: counts=%s existing_iac=%s systems=%s",
+                    iac_bundle.counts, iac_bundle.has_existing_iac,
+                    iac_bundle.existing_iac_systems,
+                )
+            except Exception as _e:
+                logger.warning("[code_intelligence] iac_intelligence failed: %r", _e)
+                from backend.orchestrator.agents.code_intelligence.iac_intelligence import (
+                    IacIntelligenceBundle,
+                )
+                iac_bundle = IacIntelligenceBundle()
+
         report = self._assemble_report(
             prefetched_meta, tool_artifacts, parsed_service_data, cicd_data, iac_flags,
             ast_facts=ast_facts,
@@ -1771,6 +1834,7 @@ class CodeIntelligenceAgent(BaseAgent):
             route_facts=route_facts,
             storage_facts=storage_facts,
             cloud_sdk_grep_lines=cloud_sdk_grep_lines,
+            iac_bundle=iac_bundle,
             frontend_configs=frontend_configs,
             workload_grep_lines=workload_grep_lines,
             workload_configs=workload_configs,
@@ -1791,6 +1855,13 @@ class CodeIntelligenceAgent(BaseAgent):
             updates["kompose_unresolved"] = kompose_unresolved
         if kubernetes_manifests:
             updates["kubernetes_manifests"] = kubernetes_manifests
+        # Project the existing-IaC detection onto the report so the
+        # iac_generator can gate on `has_existing_iac` the same way it
+        # already gates on Dockerfile/K8s presence.
+        if iac_bundle and getattr(iac_bundle, "has_existing_iac", False):
+            updates["has_existing_iac"]    = True
+            updates["existing_iac_paths"]  = list(iac_bundle.existing_iac_paths)
+            updates["existing_iac_systems"]= list(iac_bundle.existing_iac_systems)
         report = report.model_copy(update=updates)
 
         # ── LLM enrichment of Layer-1 residuals (best-effort) ────────────────
@@ -2992,6 +3063,7 @@ class CodeIntelligenceAgent(BaseAgent):
         route_facts: "dict[str, Any] | None" = None,
         storage_facts: "dict[str, Any] | None" = None,
         cloud_sdk_grep_lines: "list[str] | None" = None,
+        iac_bundle: "Any | None" = None,    # iac_intelligence.IacIntelligenceBundle
         frontend_configs: "dict[str, tuple[str, str]] | None" = None,
         workload_grep_lines: "list[str] | None" = None,
         workload_configs: "dict[str, dict[str, str]] | None" = None,
@@ -3169,6 +3241,30 @@ class CodeIntelligenceAgent(BaseAgent):
                 )
         if _kept:
             new_services = _kept
+        else:
+            # The filter would drop EVERY service — usually because the
+            # runnable signals (build/start commands, ports) haven't been
+            # backfilled yet at this stage.  Rather than blindly keeping
+            # everyone (which re-admits IaC-definition directories), drop
+            # the known app-level IaC dirs that are CONSUMED by the
+            # Module B readers and never containerized — chiefly the
+            # Amplify Gen 2 `amplify/` backend (defineBackend / aws-cdk-lib).
+            # Keep the rest so we never emit zero services.
+            _iac_def_dir_names = {"amplify"}
+            _non_iac = [
+                s for s in new_services
+                if (s.path or s.name).rstrip("/").rsplit("/", 1)[-1].lower()
+                not in _iac_def_dir_names
+            ]
+            if _non_iac and len(_non_iac) < len(new_services):
+                for s in new_services:
+                    if s not in _non_iac:
+                        logger.info(
+                            "[code_intelligence] dropped IaC-definition dir: "
+                            "%s (%s) — Amplify/CDK backend, consumed by IaC "
+                            "readers, not a container", s.name, s.path,
+                        )
+                new_services = _non_iac
 
         # ── 1c. Job-vs-Service classifier (evidential) ────────────────────────
         # A compose roster includes one-shot containers (migrations, seed,
@@ -4509,11 +4605,31 @@ class CodeIntelligenceAgent(BaseAgent):
                 _rpc_refs = _facts.get("rpc_client_refs") or {}
                 _rpc_classes = sorted(_rpc_refs.keys()) if isinstance(_rpc_refs, dict) else []
                 # Shape-B/D: package → [class_names], already serialised
-                # as a plain dict from the sandbox.
+                # as a plain dict from the sandbox.  Filter out packages
+                # that can NEVER resolve to a sibling service and only add
+                # noise to the report + waste Shape-B/D resolver cycles:
+                #   * language-builtin pseudo-packages (the SCIP indexer
+                #     emits `typescript`/`python`/`go`/`java` buckets for
+                #     stdlib types like JSON / Object / String / FormData),
+                #   * type-only declaration packages (`@types/*`),
+                #   * framework asset/styling helpers that ship no callable
+                #     service surface (`@next/font`, `next/font`).
+                # These are exactly the kind of analysis byproducts that
+                # don't help any later (Dockerfile/K8s/Terraform) stage.
+                _FOREIGN_NOISE_PKGS = {
+                    "typescript", "javascript", "python", "go", "golang",
+                    "java", "ruby", "rust", "stdlib", "builtins", "node",
+                }
+                def _is_noise_pkg(p: str) -> bool:
+                    pl = p.lower()
+                    return (pl in _FOREIGN_NOISE_PKGS
+                            or pl.startswith("@types/")
+                            or pl in ("@next/font", "next/font"))
                 _foreign = _facts.get("foreign_class_refs") or {}
                 _foreign = (
                     {str(p): sorted(cs) for p, cs in _foreign.items()
-                     if isinstance(cs, (list, set, tuple))}
+                     if isinstance(cs, (list, set, tuple))
+                     and not _is_noise_pkg(str(p))}
                     if isinstance(_foreign, dict) else {}
                 )
                 # Shape-E: topic_constants is {topic: {role, file, line}}.
@@ -4532,7 +4648,13 @@ class CodeIntelligenceAgent(BaseAgent):
                     primary_entry_module   = _primary,
                     entry_modules          = list(_facts.get("entry_modules") or []),
                     external_packages      = list(_facts.get("external_packages") or []),
-                    dead_deps              = list(_facts.get("dead_deps") or []),
+                    # `dead_deps` (declared-but-unimported packages) is kept
+                    # as a potential image-slimming signal, but we strip the
+                    # dev/build/lint/test tooling that dominates it and is
+                    # both unreliable (e.g. react-dom flagged "dead" though
+                    # Next.js uses it internally) and useless to the runtime
+                    # image (these never ship in production anyway).
+                    dead_deps              = _filter_dead_deps(_facts.get("dead_deps") or []),
                     import_edge_count      = _facts.get("import_edge_count", 0),
                     cloud_sdk_call_count   = len(_facts.get("cloud_sdk_call_sites") or []),
                     call_graph_edges       = _facts.get("call_graph_edge_count", 0),
@@ -5860,7 +5982,6 @@ class CodeIntelligenceAgent(BaseAgent):
             ("envoy", "envoy"), ("traefik", "traefik"), ("kong", "kong"),
             ("istio", "istio"), ("nginx", "nginx"),
         ]
-        api_gateway_enabled = False
         api_gateway_type    = ""
         for svc in new_services:
             _name_lc  = svc.name.lower()
@@ -5870,10 +5991,9 @@ class CodeIntelligenceAgent(BaseAgent):
                 _haystack += " " + parsed_service_data[svc.name].get("dockerfile", "").lower()
             for _kw, _gw in _GW_KEYWORDS:
                 if _kw in _name_lc or (_is_proxy and _kw in _haystack):
-                    api_gateway_enabled = True
                     api_gateway_type    = _gw
                     break
-            if api_gateway_enabled:
+            if api_gateway_type:
                 break
 
         # ── 16. Node affinity specs ────────────────────────────────────────────
@@ -6901,7 +7021,6 @@ class CodeIntelligenceAgent(BaseAgent):
                 health_port = 0
                 health_endpoint = ""
                 ingress_routes = []
-                api_gateway_enabled = False
                 api_gateway_type = ""
                 enable_hpa = False
         except Exception as _exc:
@@ -7043,20 +7162,70 @@ class CodeIntelligenceAgent(BaseAgent):
         try:
             from backend.orchestrator.agents.code_intelligence.cloud_sdk_resolver import (
                 scan_grep_lines, resolve, make_file_to_service,
+                finalise_provider_any,
             )
             grep_lines = cloud_sdk_grep_lines or []
-            if grep_lines:
-                _hits = scan_grep_lines(grep_lines)
+            _hits = scan_grep_lines(grep_lines) if grep_lines else []
+            # Module A — dependency-manifest detection.  Run HERE (not in
+            # the pre-pass) so it sees the authoritative aggregated
+            # `dependencies` map built earlier in this method, which is
+            # lockfile-resolved and richer than per-service parsed deps.
+            try:
+                from backend.orchestrator.agents.code_intelligence.dependency_cloud_resolver import (
+                    resolve_dependencies as _resolve_deps,
+                )
+                _dep_hits = _resolve_deps(dependencies or {}, new_services)
+                if _dep_hits:
+                    _hits.extend(_dep_hits)
+                    logger.info(
+                        "[code_intelligence] dependency_cloud_resolver (Module A): "
+                        "%d hit(s) from %d dep(s)",
+                        len(_dep_hits),
+                        sum(len(v) for v in (dependencies or {}).values()
+                            if isinstance(v, dict)) or len(dependencies or {}),
+                    )
+            except Exception as _exc_a:
+                logger.warning(
+                    "[code_intelligence] dependency_cloud_resolver failed: %r", _exc_a,
+                )
+            # Fold in Module B (declarative readers) hits from the pre-pass.
+            if iac_bundle and getattr(iac_bundle, "extra_hits", None):
+                _hits.extend(iac_bundle.extra_hits)
+            if _hits:
                 _resolved = resolve(_hits, make_file_to_service(new_services))
                 required_cloud_resources_out = _resolved.resources
+                # Module B's properties bag merges in by (kind, provider, name).
+                # Reader-supplied props (region, sku, indexes, …) augment the
+                # `provider` / `sdk` keys that resolve() already populated.
+                _extra_props = getattr(iac_bundle, "extra_properties", {}) or {}
+                if _extra_props:
+                    for _r in required_cloud_resources_out:
+                        _k = (_r.kind, _r.properties.get("provider", ""), _r.name)
+                        _add = _extra_props.get(_k) or {}
+                        if _add:
+                            _r.properties.update({k: str(v) for k, v in _add.items()})
+                # Lift provider="any" entries when env hostnames or sibling
+                # AWS/Azure/GCP confirmations make the cloud unambiguous.
+                _env_values: dict[str, str] = {}
+                for _svc in new_services:
+                    if getattr(_svc, "env_vars", None):
+                        for _k_e, _v_e in _svc.env_vars.items():
+                            if isinstance(_k_e, str) and isinstance(_v_e, str):
+                                _env_values.setdefault(_k_e, _v_e)
+                _lifted = finalise_provider_any(
+                    required_cloud_resources_out,
+                    env_values=_env_values,
+                    target_cloud="",
+                )
                 for _svc in new_services:
                     _iam = _resolved.iam_by_service.get(_svc.name) or []
                     if _iam:
                         _svc.iam_actions = sorted(set(_svc.iam_actions) | set(_iam))
                 logger.info(
-                    "[code_intelligence] cloud_sdk_resolver: %d resource(s), iam by svc=%s",
+                    "[code_intelligence] cloud_sdk_resolver: %d resource(s), iam by svc=%s, lifted_any=%d",
                     len(required_cloud_resources_out),
                     {s: len(a) for s, a in _resolved.iam_by_service.items()},
+                    _lifted,
                 )
         except Exception as _exc:
             logger.warning(
@@ -7175,7 +7344,6 @@ class CodeIntelligenceAgent(BaseAgent):
             unresolved_edges          = report_unresolved_edges,
             route_table               = report_route_table,
             required_env_vars         = sorted(required_env_vars),
-            Optional_env_vars         = sorted(optional_env_vars),
             secret_env_vars           = _cls["secret"],
             config_env_vars           = _cls["config"],
             review_env_vars           = _cls["review"],
@@ -7187,8 +7355,6 @@ class CodeIntelligenceAgent(BaseAgent):
             build_output_dir          = build_output_dir,
             health_endpoint           = health_endpoint,
             health_port               = health_port,
-            test_command              = None,
-            test_framework            = None,
             has_dockerfile            = has_dockerfile,
             has_compose               = has_compose,
             has_helm_chart            = (iac_flags or {}).get("has_helm_chart", False),
@@ -7213,9 +7379,7 @@ class CodeIntelligenceAgent(BaseAgent):
             node_affinity_specs       = node_affinity_specs,
             container_registry        = "nephelixacr.azurecr.io",
             image_pull_policy         = "IfNotPresent",
-            api_gateway_enabled       = api_gateway_enabled,
             api_gateway_type          = api_gateway_type,
-            api_gateway_domain        = "",
             enable_hpa                = enable_hpa,
             hpa_target_cpu_percent    = 80,
             hpa_target_memory_percent = 70,
@@ -7237,7 +7401,7 @@ if __name__ == "__main__":
         agent = CodeIntelligenceAgent()
 
         state = PipelineState(
-            repo_url="https://github.com/GoogleCloudPlatform/microservices-demo",
+            repo_url="https://github.com/aws-samples/recipe-ai",
             run_id=str(uuid4()),
             user_id="test_user"
         )

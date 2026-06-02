@@ -60,6 +60,15 @@ class ScanHit:
     line:         int
     snippet:      str
     sdk_label:    str
+    # How this hit was detected.  "callsite" = source-code SDK call
+    # (this module's `scan`); "dependency" = Module A manifest match;
+    # "declarative" = Module B IaC reader.  The cloud_sdk_resolver uses
+    # this to decide whether anonymous (name-less, env-less) resources
+    # may be consolidated: pure call-site anonymous hits in different
+    # files stay separate (could be distinct un-named resources), but a
+    # dependency/declarative anonymous hit represents a singular
+    # service-kind the app uses and merges with its peers.
+    detection_source: str = "callsite"
 
 
 # ── Helper regex fragments ───────────────────────────────────────────────────
@@ -197,6 +206,22 @@ SDK_PATTERNS: dict[str, ResourcePattern] = {
         ResourcePattern("eventbridge_rule", "aws", ("events:PutRule",),
                         arg_keyword="Name", sdk_label="boto3.EventBridge"),
 
+    # Bedrock (GenAI) — boto3
+    r"\.invoke_model(?:_with_response_stream)?\s*\(":
+        ResourcePattern("bedrock_model", "aws", ("bedrock:InvokeModel",),
+                        sdk_label="boto3.Bedrock"),
+    r"\.converse(?:_stream)?\s*\(":
+        ResourcePattern("bedrock_model", "aws", ("bedrock:InvokeModel",),
+                        sdk_label="boto3.Bedrock"),
+    # Bedrock (GenAI) — AppSync JS resolver over an HTTP data source.
+    # Amplify GenAI samples back a custom resolver with an HTTP data
+    # source to the Bedrock runtime endpoint; the resolver code does
+    # `resourcePath: "/model/<modelId>/invoke"` instead of an SDK call.
+    # AppSync's service role still needs bedrock:InvokeModel.
+    r"/model/[\w.\-:]+/invoke(?:-with-response-stream)?\b":
+        ResourcePattern("bedrock_model", "aws", ("bedrock:InvokeModel",),
+                        sdk_label="appsync.bedrock.http"),
+
     # ─────────────────────────────────────────────────────────────────
     # AWS / @aws-sdk/client-* — JS/TS
     # ─────────────────────────────────────────────────────────────────
@@ -237,6 +262,13 @@ SDK_PATTERNS: dict[str, ResourcePattern] = {
     r"new\s+PutEventsCommand\s*\(\s*\{":
         ResourcePattern("eventbridge_bus", "aws", ("events:PutEvents",),
                         sdk_label="@aws-sdk.EventBridge"),
+    # Bedrock (GenAI) — @aws-sdk/client-bedrock-runtime
+    r"new\s+(?:InvokeModel|InvokeModelWithResponseStream|Converse|ConverseStream)Command\s*\(":
+        ResourcePattern("bedrock_model", "aws", ("bedrock:InvokeModel",),
+                        sdk_label="@aws-sdk.Bedrock"),
+    r"new\s+BedrockRuntimeClient\s*\(":
+        ResourcePattern("bedrock_model", "aws", ("bedrock:InvokeModel",),
+                        sdk_label="@aws-sdk.Bedrock"),
 
     # ─────────────────────────────────────────────────────────────────
     # Azure SDKs (azure-* for Python, @azure/* for JS)
@@ -380,6 +412,19 @@ RESOURCE_KIND_TO_TF: dict[tuple[str, str], str] = {
     ("ssm_parameter",          "aws"): "aws_ssm_parameter",
     ("kms_key",                "aws"): "aws_kms_key",
     ("ecr_repository",         "aws"): "aws_ecr_repository",
+    # AWS — extended (Amplify Gen 2 / SAM / Serverless Framework targets)
+    ("cognito_user_pool",        "aws"): "aws_cognito_user_pool",
+    ("appsync_api",              "aws"): "aws_appsync_graphql_api",
+    ("lambda_function",          "aws"): "aws_lambda_function",
+    ("bedrock_model",            "aws"): "aws_bedrock_model_invocation_logging_configuration",
+    ("pinpoint_app",             "aws"): "aws_pinpoint_app",
+    ("rds_instance",             "aws"): "aws_db_instance",
+    ("elasticache_cluster",      "aws"): "aws_elasticache_cluster",
+    ("apigateway_rest_api",      "aws"): "aws_api_gateway_rest_api",
+    ("apigateway_http_api",      "aws"): "aws_apigatewayv2_api",
+    ("cloudfront_distribution",  "aws"): "aws_cloudfront_distribution",
+    ("cloudwatch_log_group",     "aws"): "aws_cloudwatch_log_group",
+    ("iam_role",                 "aws"): "aws_iam_role",
     # ── Azure ──
     ("blob_container",         "azure"): "azurerm_storage_container",
     ("servicebus_queue",       "azure"): "azurerm_servicebus_queue",
@@ -388,6 +433,18 @@ RESOURCE_KIND_TO_TF: dict[tuple[str, str], str] = {
     ("key_vault_secret",       "azure"): "azurerm_key_vault_secret",
     ("cosmos_container",       "azure"): "azurerm_cosmosdb_sql_container",
     ("acr_repository",         "azure"): "azurerm_container_registry",
+    # Azure — extended
+    ("function_app",                "azure"): "azurerm_linux_function_app",
+    ("cosmos_account",              "azure"): "azurerm_cosmosdb_account",
+    ("cognitive_services_account",  "azure"): "azurerm_cognitive_account",
+    ("event_hub_namespace",         "azure"): "azurerm_eventhub_namespace",
+    ("app_configuration",           "azure"): "azurerm_app_configuration",
+    ("managed_identity",            "azure"): "azurerm_user_assigned_identity",
+    ("azure_sql_database",          "azure"): "azurerm_mssql_database",
+    ("azure_redis_cache",           "azure"): "azurerm_redis_cache",
+    ("app_service",                 "azure"): "azurerm_linux_web_app",
+    ("storage_account",             "azure"): "azurerm_storage_account",
+    ("application_insights",        "azure"): "azurerm_application_insights",
     # ── GCP ──
     ("gcs_bucket",             "gcp"): "google_storage_bucket",
     ("pubsub_topic",           "gcp"): "google_pubsub_topic",
@@ -396,6 +453,40 @@ RESOURCE_KIND_TO_TF: dict[tuple[str, str], str] = {
     ("secret_manager_secret",  "gcp"): "google_secret_manager_secret",
     ("firestore_collection",   "gcp"): "google_firestore_database",  # collection is a path under one DB
     ("gar_repository",         "gcp"): "google_artifact_registry_repository",
+    # GCP — extended
+    ("cloud_run_service",      "gcp"): "google_cloud_run_v2_service",
+    ("cloud_function",         "gcp"): "google_cloudfunctions2_function",
+    ("bigquery_dataset",       "gcp"): "google_bigquery_dataset",
+    ("vertex_ai_endpoint",     "gcp"): "google_vertex_ai_endpoint",
+    ("cloud_sql_instance",     "gcp"): "google_sql_database_instance",
+    ("firestore_database",     "gcp"): "google_firestore_database",
+    ("memorystore_redis",      "gcp"): "google_redis_instance",
+    # ── Provider-agnostic kinds ──────────────────────────────────────
+    # Empty TF type — the iac_generator must pick a concrete (kind,
+    # provider) before rendering.  Re-resolution happens after the
+    # wizard's target_cloud is known (env-var connection-string parsing
+    # may also lift `any` to a specific provider before that).
+    ("sql_database",      "any"): "",
+    ("nosql_database",    "any"): "",
+    ("kv_cache",          "any"): "",
+    ("search_engine",     "any"): "",
+    ("object_store",      "any"): "",
+    ("cdn",               "any"): "",
+    # External-SaaS kinds — no Terraform resource (the SaaS lives
+    # outside the user's cloud), but recorded so iac_generator can emit
+    # the env-var/secret wiring and the IAM-equivalent (e.g. API key
+    # rotation, webhook registration).
+    ("ai_model_endpoint", "openai"):    "",
+    ("ai_model_endpoint", "anthropic"): "",
+    ("ai_model_endpoint", "cohere"):    "",
+    ("ai_model_endpoint", "mistral"):   "",
+    ("payment_provider",  "stripe"):    "",
+    ("email_provider",    "sendgrid"):  "",
+    ("email_provider",    "resend"):    "",
+    ("email_provider",    "postmark"):  "",
+    ("identity_provider", "auth0"):     "",
+    ("identity_provider", "clerk"):     "",
+    ("identity_provider", "oauth_generic"): "",
 }
 
 

@@ -1,6 +1,6 @@
 from __future__ import annotations
 from typing import Any, Optional, Annotated
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from enum import Enum
 from operator import add
 
@@ -35,6 +35,11 @@ class ExternalServiceType(str, Enum):
     SEARCH = "search"
     MONITORING = "monitoring"
     TRACING = "tracing"
+    # Managed third-party API (Stripe, OpenAI, Twilio, …).  Distinct from
+    # the self-hostable categories above: it is NEVER self-hosted as a
+    # StatefulSet — it only needs API-key/secret wiring.  Produced when an
+    # operator confirms an `InferredExternalSaaS` in the wizard.
+    EXTERNAL_API = "external_api"
 
 class WorkloadType(str, Enum):
     """Classification of service workload characteristics"""
@@ -271,6 +276,20 @@ class UnresolvedEdge(BaseModel):
     closest_match:      Optional[str] = None  # best non-confident fuzzy candidate
 
 
+# category → ExternalServiceType for operator-confirmed SaaS promotion.
+# Categories with a provisionable analogue map to it (so the iac generator
+# wires them like any other external dep); everything else maps to
+# EXTERNAL_API — a managed API that is never self-hosted, only secret-wired.
+_SAAS_CATEGORY_TO_TYPE: dict[str, ExternalServiceType] = {
+    "email":         ExternalServiceType.EMAIL,
+    "storage":       ExternalServiceType.STORAGE,
+    "search":        ExternalServiceType.SEARCH,
+    "queue":         ExternalServiceType.QUEUE,
+    "database":      ExternalServiceType.DATABASE,
+    "observability": ExternalServiceType.MONITORING,
+}
+
+
 class InferredExternalSaaS(BaseModel):
     """LLM annotation of an EXISTING UnresolvedEdge — strictly inferred,
     NOT a deterministic fact.  Kept in a separate field so the
@@ -287,6 +306,21 @@ class InferredExternalSaaS(BaseModel):
     managed:      bool = True               # SaaS => managed, nothing to provision
     confidence:   str = "low"               # low|medium|high (advisory only)
     source:       str = "llm-inferred"
+
+    def to_external_service(self) -> "ExternalService":
+        """Convert an operator-CONFIRMED inference into a deterministic
+        `ExternalService`.  Provenance is preserved via
+        `source='llm-confirmed'` so downstream can distinguish promoted
+        entries from purely deterministic ones."""
+        svc_type = _SAAS_CATEGORY_TO_TYPE.get(
+            (self.category or "").lower(), ExternalServiceType.EXTERNAL_API,
+        )
+        return ExternalService(
+            type=svc_type,
+            name=self.provider or (self.raw_value[:60] or "external-api"),
+            subtype=(self.provider or "").lower(),
+            source="llm-confirmed",
+        )
 
 
 class ReviewEnvVarSuggestion(BaseModel):
@@ -485,13 +519,41 @@ _ALLOWED_RESOURCE_KINDS = frozenset({
     "eventbridge_bus", "dynamodb_table", "ses_domain", "ses_identity",
     "secrets_manager_secret", "ssm_parameter", "kms_key",
     "ecr_repository",
+    # AWS — extended (Amplify Gen 2, SAM, Serverless Framework targets,
+    # ORM-resolved data tier, AI services).  These are needed by the
+    # dependency_cloud_resolver and the declarative-IaC readers.
+    "cognito_user_pool", "appsync_api", "lambda_function",
+    "bedrock_model", "pinpoint_app", "rds_instance",
+    "elasticache_cluster", "apigateway_rest_api", "apigateway_http_api",
+    "cloudfront_distribution", "cloudwatch_log_group", "iam_role",
     # ── Azure ──
     "blob_container", "servicebus_queue", "servicebus_topic",
     "eventgrid_topic", "key_vault_secret", "cosmos_container",
     "acr_repository",
+    # Azure — extended (Functions, Cosmos at account level, Cognitive
+    # Services / OpenAI, Event Hubs, App Configuration, Managed Identity,
+    # SQL DB, Redis, App Service, Storage Account).
+    "function_app", "cosmos_account", "cognitive_services_account",
+    "event_hub_namespace", "app_configuration", "managed_identity",
+    "azure_sql_database", "azure_redis_cache", "app_service",
+    "storage_account", "application_insights",
     # ── GCP ──
     "gcs_bucket", "pubsub_topic", "pubsub_subscription", "spanner_db",
     "secret_manager_secret", "firestore_collection", "gar_repository",
+    # GCP — extended (Cloud Run, Cloud Functions, BigQuery, Vertex AI,
+    # Cloud SQL, Firestore at DB level, Memorystore Redis).
+    "cloud_run_service", "cloud_function", "bigquery_dataset",
+    "vertex_ai_endpoint", "cloud_sql_instance", "firestore_database",
+    "memorystore_redis",
+    # ── Provider-agnostic / external SaaS ────────────────────────────
+    # Used when the dependency itself doesn't reveal the cloud (e.g.
+    # `prisma`, `mongoose`, `ioredis`) — provider is left "any" and
+    # resolved later from env-var connection strings or wizard choice.
+    # External SaaS providers (`provider="stripe"`, `"openai"`, etc.)
+    # use these neutral kinds with the SaaS name in `provider`.
+    "sql_database", "nosql_database", "kv_cache", "search_engine",
+    "ai_model_endpoint", "payment_provider", "email_provider",
+    "identity_provider", "cdn", "object_store",
 })
 
 
@@ -616,7 +678,6 @@ class ArchitectureReport(BaseModel):
     # guesses).  Source of truth for Ingress paths + probe endpoints.
     route_table: list[RouteInfo] = Field(default_factory=list)
     required_env_vars: list[str] = Field(default_factory=list)
-    Optional_env_vars: list[str] = Field(default_factory=list)
     # Phase 5 — sensitivity classification of every detected env var.
     # Drives the K8s ConfigMap-vs-Secret split and the Terraform
     # Secret-Manager / Key-Vault entry list.  Each var appears in exactly
@@ -634,13 +695,20 @@ class ArchitectureReport(BaseModel):
     # Health check (k8s)
     health_endpoint: Optional[str] = None
     health_port: int = 0 # 0 = same as first exposed port
-    test_command: Optional[str] = None
-    test_framework: Optional[str] = None
     # Existing IaC hints
     has_dockerfile: bool = False
     has_compose: bool = False
     has_helm_chart: bool = False
     has_terraform: bool = False
+    # `has_existing_iac` is broader than `has_terraform` — covers any
+    # operations-level IaC system (CDK, CDKTF, Pulumi, Bicep, ARM,
+    # standalone CloudFormation) whose presence means the repo manages
+    # its own infrastructure pipeline.  Set by `existing_iac_detector`
+    # (Module B gate) and used by the iac_generator to skip generation
+    # rather than compete with the user's existing state.
+    has_existing_iac: bool      = False
+    existing_iac_paths: list[str] = Field(default_factory=list)
+    existing_iac_systems: list[str] = Field(default_factory=list)
     build_tool:        str       = ""
     min_replicas:      int       = 1
     min_cpu:           str       = "0.25"
@@ -665,10 +733,12 @@ class ArchitectureReport(BaseModel):
     container_registry: str = ""  # e.g., nephelixacr.azurecr.io
     image_pull_policy: str = "IfNotPresent"  # IfNotPresent, Always, Never
 
-    # API Gateway / Ingress configuration
-    api_gateway_enabled: bool = False
+    # API Gateway / Ingress configuration.  Only `api_gateway_type` is
+    # consumed downstream (artifact_generator sets the K8s
+    # ingressClassName from it).  The host comes from
+    # `domain_requirements` and the ingress is emitted from
+    # `ingress_routes` presence — so no enabled/domain fields here.
     api_gateway_type: str = ""  # "nginx", "istio", "kong", "aws-alb"
-    api_gateway_domain: str = ""
 
     # Auto-scaling configuration
     enable_hpa: bool = False  # Horizontal Pod Autoscaling
@@ -741,8 +811,8 @@ class ArchitectureReport(BaseModel):
             lines.append(f"- CI/CD: {self.ci_cd_platform}")
         if self.container_registry:
             lines.append(f"- Container registry: {self.container_registry}")
-        if self.api_gateway_enabled:
-            lines.append(f"- API gateway: {self.api_gateway_type or 'enabled'}")
+        if self.api_gateway_type:
+            lines.append(f"- API gateway: {self.api_gateway_type}")
 
         # ── Services ──────────────────────────────────────────────────────────
         if self.services:
@@ -1123,3 +1193,29 @@ class PipelineState(BaseModel):
     sandbox_created: bool = False
     class Config:
         use_enum_values = True
+
+    @model_validator(mode="after")
+    def _seed_cloud_selection_from_preference(self) -> "PipelineState":
+        """When the user pinned a cloud in the wizard (`config.preferred_
+        cloud`) but `cloud_selection` isn't set yet, seed it from the
+        preference.  This holds the invariant "preferred_cloud set ⇒
+        cloud_selection populated" for EVERY entry point, so the pipeline
+        can skip the cloud_selector node entirely when a preference exists
+        (it has nothing to add) without tripping the downstream
+        `architecture_proposer` precondition that requires cloud_selection.
+
+        Only seeds when `cloud_selection is None`, so an inferred selection
+        (the no-preference path, set by the cloud_selector) is never
+        clobbered on subsequent state reconstructions.
+        """
+        if self.cloud_selection is None and self.config is not None:
+            preferred = getattr(self.config, "preferred_cloud", None)
+            if preferred is not None:
+                self.cloud_selection = CloudSelection(
+                    recommended=preferred,
+                    justification=(
+                        f"User-selected provider from pipeline config: "
+                        f"{getattr(preferred, 'value', preferred)}"
+                    ),
+                )
+        return self

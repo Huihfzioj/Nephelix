@@ -5,13 +5,17 @@ import logging
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, BackgroundTasks, Depends, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from backend.api.db.session import get_db
 from backend.api.db.models import PipelineRun
 
-from backend.shared.schemas.pipeline_state import PipelineState, PipelineConfig
+from backend.shared.schemas.pipeline_state import (
+    PipelineState, PipelineConfig, ExternalService, ExternalServiceType,
+    ServiceKind,
+)
+from typing import Optional
 from backend.shared.workspace import cleanup_workspace
 from backend.api.services.pipeline_persistence import (
     create_pipeline_run,
@@ -86,10 +90,63 @@ class RunStatusResponse(BaseModel):
     error: str | None
 
 
+class ServiceEditPayload(BaseModel):
+    """Operator edits to a single service's generation-driving fields.
+    `name` selects the service; every other field is optional — None
+    means "leave the deterministic value untouched"."""
+    name: str
+    exposed_ports: Optional[list[int]] = None
+    start_command: Optional[str] = None
+    build_command: Optional[str] = None
+    kind: Optional[str] = None          # ServiceKind value, validated on apply
+
+
+class ExternalServiceEditPayload(BaseModel):
+    """Operator-supplied external service (add) — the full desired list
+    replaces the report's `external_services` when provided."""
+    type: str
+    name: str
+    subtype: str = ""
+
+
+class ReportEdits(BaseModel):
+    """Operator edits to the KEY generation-driving fields of the
+    architecture report, applied at the approval gate before the tail
+    pipeline resumes.  Every field is optional; only provided fields are
+    applied (None = unchanged).  See `_apply_report_edits`."""
+    # Per-service edits, keyed by service name.
+    services: list[ServiceEditPayload] = Field(default_factory=list)
+    # Env-var classification — the operator's resolved secret/config
+    # split.  When provided, replaces the report lists wholesale; any var
+    # now classified is removed from `review_env_vars`.
+    secret_env_vars: Optional[list[str]] = None
+    config_env_vars: Optional[list[str]] = None
+    # External services — full replacement when provided (add/remove).
+    external_services: Optional[list[ExternalServiceEditPayload]] = None
+    # Report-level scaling knobs.
+    min_cpu: Optional[str] = None
+    min_memory: Optional[str] = None
+    min_replicas: Optional[int] = None
+    enable_hpa: Optional[bool] = None
+    hpa_min_replicas: Optional[int] = None
+    hpa_max_replicas: Optional[int] = None
+    hpa_target_cpu_percent: Optional[int] = None
+    hpa_target_memory_percent: Optional[int] = None
+
+
 class ApprovalRequest(BaseModel):
     """Model for approving or rejecting a pipeline at human approval gate."""
     approved: bool
     comment: str = ""
+    # raw_value anchors of the `inferred_saas` entries the operator
+    # CONFIRMED in the wizard.  On approval these are promoted from the
+    # advisory `inferred_saas` list into the deterministic
+    # `external_services` list (as managed EXTERNAL_API deps) so the
+    # tail pipeline wires their secrets/IAM.  Empty = confirm nothing.
+    confirmed_saas: list[str] = Field(default_factory=list)
+    # Operator edits to the report's key generation fields, applied on
+    # approval (save-on-approve).  None = no edits.
+    report_edits: Optional[ReportEdits] = None
 
 
 # ── Background pipeline runner ────────────────────────────────────────────────
@@ -721,6 +778,89 @@ async def run_tail_pipeline(run_id: str, state: PipelineState):
             cleanup_workspace(run_id)
 
 
+def _apply_report_edits(report, edits: "ReportEdits") -> dict[str, int]:
+    """Apply operator edits to the architecture report IN PLACE.
+
+    Only provided (non-None) fields are touched — deterministic values
+    are otherwise preserved.  Returns a small dict of counts for logging.
+    Defensive throughout: a bad value for one field never aborts the
+    rest (the operator can still approve a mostly-valid report).
+    """
+    counts = {"services": 0, "env": 0, "external": 0, "scaling": 0}
+    if report is None or edits is None:
+        return counts
+
+    # ── Per-service edits (match by name) ────────────────────────────
+    if edits.services:
+        by_name = {s.name: s for s in (report.services or [])}
+        for se in edits.services:
+            svc = by_name.get(se.name)
+            if svc is None:
+                continue
+            touched = False
+            if se.exposed_ports is not None:
+                svc.exposed_ports = [int(p) for p in se.exposed_ports if int(p) > 0]
+                touched = True
+            if se.start_command is not None:
+                svc.start_command = se.start_command
+                touched = True
+            if se.build_command is not None:
+                svc.build_command = se.build_command
+                touched = True
+            if se.kind is not None:
+                try:
+                    svc.kind = ServiceKind(se.kind)
+                    touched = True
+                except ValueError:
+                    logger.warning("[pipeline] ignoring invalid ServiceKind %r "
+                                   "for service %s", se.kind, se.name)
+            if touched:
+                counts["services"] += 1
+
+    # ── Env-var classification (secret / config split) ───────────────
+    if edits.secret_env_vars is not None or edits.config_env_vars is not None:
+        new_secret = list(edits.secret_env_vars) if edits.secret_env_vars is not None \
+            else list(report.secret_env_vars or [])
+        new_config = list(edits.config_env_vars) if edits.config_env_vars is not None \
+            else list(report.config_env_vars or [])
+        report.secret_env_vars = sorted(set(new_secret))
+        report.config_env_vars = sorted(set(new_config))
+        # Drop now-classified vars from the ambiguous review bucket.
+        _classified = set(report.secret_env_vars) | set(report.config_env_vars)
+        report.review_env_vars = [
+            v for v in (report.review_env_vars or []) if v not in _classified
+        ]
+        counts["env"] = len(_classified)
+
+    # ── External services (full replacement) ─────────────────────────
+    if edits.external_services is not None:
+        rebuilt: list[ExternalService] = []
+        for es in edits.external_services:
+            try:
+                svc_type = ExternalServiceType(es.type)
+            except ValueError:
+                svc_type = ExternalServiceType.EXTERNAL_API
+            rebuilt.append(ExternalService(
+                type=svc_type,
+                name=es.name,
+                subtype=(es.subtype or "").lower(),
+                source="operator-edited",
+            ))
+        report.external_services = rebuilt
+        counts["external"] = len(rebuilt)
+
+    # ── Report-level scaling knobs ───────────────────────────────────
+    for fld in ("min_cpu", "min_memory", "min_replicas", "enable_hpa",
+                "hpa_min_replicas", "hpa_max_replicas",
+                "hpa_target_cpu_percent", "hpa_target_memory_percent"):
+        val = getattr(edits, fld, None)
+        if val is not None:
+            setattr(report, fld, val)
+            counts["scaling"] += 1
+
+    return counts
+
+
 @router.post("/architecture-approval/{run_id}")
 async def approve_or_reject_architecture(
     run_id: str,
@@ -761,6 +901,52 @@ async def approve_or_reject_architecture(
     )
 
     if request.approved:
+        # Apply operator edits to the report's key generation fields FIRST
+        # (save-on-approve), so the SaaS promotion below and the tail
+        # pipeline both see the edited report.
+        if request.report_edits is not None and saved_state.architecture_report is not None:
+            try:
+                _ec = _apply_report_edits(
+                    saved_state.architecture_report, request.report_edits,
+                )
+                logger.info(
+                    "[pipeline] run %s — applied report edits: %s", run_id, _ec,
+                )
+            except Exception as _exc:
+                logger.warning(
+                    "[pipeline] run %s — report-edit apply failed (proceeding "
+                    "with unedited report): %r", run_id, _exc,
+                )
+
+        # Promote any operator-CONFIRMED inferred-SaaS into the
+        # deterministic external_services list, so the tail pipeline wires
+        # their secrets/IAM.  Anchored by raw_value; only entries the user
+        # ticked in the wizard are promoted, deduped against existing
+        # services (by subtype/name) so a re-approval can't double-add.
+        if request.confirmed_saas and saved_state.architecture_report is not None:
+            _report = saved_state.architecture_report
+            _confirm = {str(rv).strip() for rv in request.confirmed_saas if str(rv).strip()}
+            _existing_keys = {
+                (e.type.value, (e.subtype or e.name or "").lower())
+                for e in (_report.external_services or [])
+            }
+            _promoted = 0
+            for _saas in (_report.inferred_saas or []):
+                if _saas.raw_value not in _confirm:
+                    continue
+                _es = _saas.to_external_service()
+                _key = (_es.type.value, (_es.subtype or _es.name or "").lower())
+                if _key in _existing_keys:
+                    continue
+                _existing_keys.add(_key)
+                _report.external_services.append(_es)
+                _promoted += 1
+            if _promoted:
+                logger.info(
+                    "[pipeline] run %s — promoted %d confirmed SaaS into "
+                    "external_services", run_id, _promoted,
+                )
+
         # Build the resumed state with the user's decision applied.
         # `vcs_adapter` is cleared because the sandbox was already destroyed
         # by `cleanup_sandbox` during the main run; carrying a stale handle

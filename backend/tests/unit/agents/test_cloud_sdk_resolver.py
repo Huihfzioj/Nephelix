@@ -105,6 +105,45 @@ def test_anonymous_hits_in_different_files_do_not_collapse():
     assert len(out.resources) == 2
 
 
+def test_anonymous_declarative_and_dependency_hits_merge():
+    """A name-less appsync from a declarative reader (Module B) and one
+    from a dependency match (Module A) describe the SAME singular API —
+    they must collapse to one resource even though their files differ."""
+    h_dep = ScanHit(
+        kind="appsync_api", provider="aws", iam_actions=("appsync:GraphQL",),
+        resource_name="", env_var_ref="", file="package.json", line=0,
+        snippet="@aws-amplify/api-graphql", sdk_label="amplify.api-graphql",
+        detection_source="dependency",
+    )
+    h_decl = ScanHit(
+        kind="appsync_api", provider="aws", iam_actions=("appsync:GraphQL",),
+        resource_name="", env_var_ref="", file="amplify/data/resource.ts", line=3,
+        snippet="defineData", sdk_label="amplify.data",
+        detection_source="declarative",
+    )
+    out = resolve([h_dep, h_decl], lambda h: "amplify" if "amplify" in h.file else "root")
+    appsync = [r for r in out.resources if r.kind == "appsync_api"]
+    assert len(appsync) == 1
+    # Merged resource carries both sdk labels and both owning services.
+    assert set(appsync[0].used_by_services) == {"amplify", "root"}
+    assert "amplify.api-graphql" in appsync[0].properties["sdk"]
+    assert "amplify.data" in appsync[0].properties["sdk"]
+
+
+def test_callsite_anonymous_not_merged_with_declarative_of_different_kind():
+    """A call-site anonymous s3 and a declarative anonymous dynamodb are
+    different kinds — they never group together regardless of source."""
+    h_cs = _hit(kind="s3_bucket", file="api/a.py")  # callsite (default)
+    h_decl = ScanHit(
+        kind="dynamodb_table", provider="aws", iam_actions=("dynamodb:GetItem",),
+        resource_name="", env_var_ref="", file="package.json", line=0,
+        snippet="@aws-amplify/datastore", sdk_label="amplify.datastore",
+        detection_source="dependency",
+    )
+    out = resolve([h_cs, h_decl], lambda _: "svc")
+    assert len(out.resources) == 2
+
+
 def test_sdk_labels_collected_into_properties():
     hits = [
         _hit(name="uploads", label="boto3.S3"),
