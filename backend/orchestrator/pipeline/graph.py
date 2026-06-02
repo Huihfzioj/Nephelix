@@ -14,7 +14,7 @@ from backend.shared.schemas.pipeline_state import PipelineState
 from backend.shared.schemas.pipeline_state import AgentLog
 from backend.orchestrator.pipeline.conditions import (
     should_continue_after_source_security,
-    should_continue_after_cloud_selector,
+    route_cloud_selector,
     should_continue_after_iac_generator,
     should_continue_after_iac_security,
     route_after_approval,
@@ -285,18 +285,21 @@ def build_pipeline() -> StateGraph:
         {"continue": "cleanup_sandbox", "skip": "cleanup_sandbox", "blocked": END},
     )
 
-    # ── Cleanup sandbox → cloud selector ──────────────────────────────────────
-    graph.add_edge("cleanup_sandbox", "cloud_selector")
-
-    # ── Cloud selector → artifact generation (Dockerfile + K8s) ───────────────
-    # (skip = preferred cloud already set; both paths still need artifacts.
-    #  Edge/SaaS + review-env-var LLM enrichment runs INSIDE
-    #  code_intelligence, not as a graph node.)
+    # ── Cleanup sandbox → (cloud selector | skip) → architecture proposer ─────
+    # The cloud_selector node is SKIPPED entirely when the user pinned a
+    # cloud in the wizard: `cloud_selection` is already seeded from
+    # `config.preferred_cloud` (PipelineState validator), so the selector
+    # would only echo it.  Skipping saves a node hop and any future
+    # selector cost.  When no preference is set, the selector RUNS to
+    # infer the cloud from the code's detected SDK usage.  Both paths
+    # converge on architecture_proposer (which requires cloud_selection —
+    # satisfied either by the seed or by the selector).
     graph.add_conditional_edges(
-        "cloud_selector",
-        should_continue_after_cloud_selector,
-        {"continue": "architecture_proposer", "skip": "architecture_proposer"},
+        "cleanup_sandbox",
+        route_cloud_selector,
+        {"run": "cloud_selector", "skip": "architecture_proposer"},
     )
+    graph.add_edge("cloud_selector", "architecture_proposer")
 
     # ── Architecture proposer → optional approval → artifact generator ────────
     # Proposer freezes the deployment decisions BEFORE any synthesis runs,

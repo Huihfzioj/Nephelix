@@ -9,6 +9,7 @@ import {
   Lock,
   RefreshCw,
   User,
+  Wand2,
 } from 'lucide-react';
 import type { OrganizationPolicy, UserPolicy } from '@/types/pipeline-ui';
 import {
@@ -74,7 +75,10 @@ const PipelineStep1: React.FC = () => {
   const { userId, orgId } = getAuthIds();
 
   const [repoUrl, setRepoUrl] = useState('');
-  const [cloudPref, setCloudPref] = useState<'aws' | 'gcp' | 'azure'>('aws');
+  // 'auto' = let the pipeline infer the cloud from the code's detected SDK
+  // usage (no preferred_cloud sent → backend leaves it None → cloud_selector
+  // infers).  A concrete value pins the cloud explicitly.
+  const [cloudPref, setCloudPref] = useState<'aws' | 'gcp' | 'azure' | 'auto'>('auto');
   const [orgName, setOrgName] = useState('Organization');
   const [obligatoryPolicies, setObligatoryPolicies] = useState<OrganizationPolicy[]>([]);
   const [optionalPolicies, setOptionalPolicies] = useState<OrganizationPolicy[]>([]);
@@ -106,8 +110,13 @@ const PipelineStep1: React.FC = () => {
     setPoliciesLoading(true);
     setPoliciesError(null);
     try {
+      // With auto-select the cloud is unknown until detection, so fetch
+      // policies across all providers (no provider filter).
       const requests: Promise<PolicyResponse[]>[] = [
-        listPolicies({ provider: cloudPref, enabledOnly: false }),
+        listPolicies({
+          provider: cloudPref === 'auto' ? undefined : cloudPref,
+          enabledOnly: false,
+        }),
       ];
       if (userId) {
         requests.push(listPolicies({ createdBy: userId, enabledOnly: false }));
@@ -129,7 +138,9 @@ const PipelineStep1: React.FC = () => {
         }
       }
 
-      const providerPolicies = policies.filter((policy) => policy.provider === cloudPref);
+      const providerPolicies = cloudPref === 'auto'
+        ? policies
+        : policies.filter((policy) => policy.provider === cloudPref);
       const orgPolicies = providerPolicies.filter(isOrgPolicy);
       const personalPolicies = providerPolicies.filter((policy) => !isOrgPolicy(policy));
 
@@ -190,6 +201,14 @@ const PipelineStep1: React.FC = () => {
           <div>
             <label className="text-sm font-medium text-foreground block mb-1.5">Cloud Provider</label>
             <div className="flex gap-2 flex-wrap">
+              <button
+                onClick={() => setCloudPref('auto')}
+                className={`px-4 py-2 rounded-lg text-sm font-medium transition-all flex items-center gap-1.5 ${
+                  cloudPref === 'auto' ? 'nephele-gradient-cta text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+                }`}
+              >
+                <Wand2 className="w-4 h-4" /> Auto-select
+              </button>
               {(['aws', 'gcp', 'azure'] as const).map((cp) => (
                 <button
                   key={cp}
@@ -202,6 +221,11 @@ const PipelineStep1: React.FC = () => {
                 </button>
               ))}
             </div>
+            <p className="text-xs text-muted-foreground mt-1.5">
+              {cloudPref === 'auto'
+                ? 'The pipeline will infer the cloud from the SDKs detected in your code (falls back to Azure if none).'
+                : 'The pipeline will target this cloud.'}
+            </p>
           </div>
         </div>
       </div>

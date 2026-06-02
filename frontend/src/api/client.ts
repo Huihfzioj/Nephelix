@@ -85,6 +85,12 @@ export interface ArchitectureReportPayload {
   external_services?: ArchitectureExternalServicePayload[];
   messaging_topology?: Array<Record<string, unknown>>;
 
+  // Advisory: outbound calls a static analyzer couldn't map to an
+  // internal service, LLM-classified as managed third-party SaaS
+  // (Stripe/OpenAI/…).  Surfaced for operator confirmation in the
+  // review step; confirmed entries are promoted to external_services.
+  inferred_saas?: ArchitectureInferredSaaSPayload[];
+
   // Dependencies — backend serialises EITHER:
   //   * nested by ecosystem: { python: { flask: "1.0" }, javascript: { react: "18" } }
   //   * flat fallback:       { flask: "1.0", react: "18", … }
@@ -92,7 +98,6 @@ export interface ArchitectureReportPayload {
 
   // Env vars
   required_env_vars?: string[];
-  Optional_env_vars?: string[];
   secret_env_vars?: string[];
   config_env_vars?: string[];
   review_env_vars?: string[];
@@ -132,7 +137,11 @@ export interface ArchitectureReportPayload {
   enable_hpa?: boolean;
   hpa_min_replicas?: number;
   hpa_max_replicas?: number;
+  hpa_target_cpu_percent?: number;
+  hpa_target_memory_percent?: number;
   min_replicas?: number;
+  min_cpu?: string;
+  min_memory?: string;
 
   // Phase-2 detections (every resolver's output)
   required_cloud_resources?: ArchitectureCloudResourcePayload[];
@@ -281,6 +290,18 @@ export interface ArchitectureExternalServicePayload {
   [key: string]: unknown;
 }
 
+/** Mirrors `InferredExternalSaaS` in pipeline_state.py — an advisory,
+ *  LLM-inferred third-party SaaS the operator can confirm in the wizard. */
+export interface ArchitectureInferredSaaSPayload {
+  raw_value: string;          // anchor — sent back as a confirmed id
+  from_service?: string | null;
+  provider?: string;          // stripe, openai, sendgrid, …
+  category?: string;          // payment|ai|email|…
+  managed?: boolean;
+  confidence?: string;        // low|medium|high
+  source?: string;
+}
+
 /**
  * Server-side shape of `audit_report` exposed by /pipeline/status.
  * Schema mirrors `AuditReport` in pipeline_state.py.  `findings` arrays
@@ -306,9 +327,46 @@ export interface TerraformResponse {
   terraform: string;
 }
 
+/** Per-service edits — undefined fields are left unchanged on the backend. */
+export interface ServiceEditPayload {
+  name: string;
+  exposed_ports?: number[];
+  start_command?: string;
+  build_command?: string;
+  kind?: string;
+}
+
+/** Operator-supplied external service (the full list replaces the report's). */
+export interface ExternalServiceEditPayload {
+  type: string;
+  name: string;
+  subtype?: string;
+}
+
+/** Operator edits to the report's key generation fields, applied on approval. */
+export interface ReportEditsPayload {
+  services?: ServiceEditPayload[];
+  secret_env_vars?: string[];
+  config_env_vars?: string[];
+  external_services?: ExternalServiceEditPayload[];
+  min_cpu?: string;
+  min_memory?: string;
+  min_replicas?: number;
+  enable_hpa?: boolean;
+  hpa_min_replicas?: number;
+  hpa_max_replicas?: number;
+  hpa_target_cpu_percent?: number;
+  hpa_target_memory_percent?: number;
+}
+
 export interface ApprovalPayload {
   approved: boolean;
   comment: string;
+  /** raw_value anchors of inferred_saas entries the operator confirmed;
+   *  promoted to external_services on the backend when approving. */
+  confirmed_saas?: string[];
+  /** Operator edits to key generation fields, applied on approval. */
+  report_edits?: ReportEditsPayload;
 }
 
 // ── Security scan ────────────────────────────────────────────────────────────

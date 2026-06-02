@@ -111,8 +111,10 @@ def resolve(hits: Iterable[ScanHit],
                 "used_by_services": set(),
                 "iam_actions":      set(),
                 "_sdk_labels":      set(),
+                "_sources":         set(),
             }
             by_key[key] = entry
+        entry["_sources"].add(getattr(hit, "detection_source", "callsite") or "callsite")
         entry["iam_actions"].update(hit.iam_actions)
         entry["references"].append(CodeReference(
             service_name=svc or "(unknown)",
@@ -135,20 +137,87 @@ def resolve(hits: Iterable[ScanHit],
             entry["env_var"] = hit.env_var_ref
 
     resources: list[CloudResourceRef] = []
+    # Parallel set of resource ids that came purely from call-site
+    # detection — these are NOT eligible for the anonymous-merge below
+    # (two un-named call-site resources in different files may be
+    # genuinely distinct).  Dependency/declarative anonymous resources
+    # ARE eligible (they denote a singular service-kind the app uses).
+    _callsite_only_ids: set[int] = set()
     for entry in by_key.values():
         properties: dict[str, str] = {"provider": entry["provider"]}
         if entry["env_var"]:
             properties["env_var"] = entry["env_var"]
         if entry["_sdk_labels"]:
             properties["sdk"] = ",".join(sorted(entry["_sdk_labels"]))
-        resources.append(CloudResourceRef(
+        _r = CloudResourceRef(
             kind=entry["kind"],
             name=entry["name"],
             references=entry["references"],
             used_by_services=sorted(entry["used_by_services"]),
             iam_actions=sorted(entry["iam_actions"]),
             properties=properties,
+        )
+        if entry.get("_sources", set()) <= {"callsite"}:
+            _callsite_only_ids.add(id(_r))
+        resources.append(_r)
+
+    # ── Consolidate anonymous resources by (kind, provider) ──────────
+    # `_dedup_key` buckets name-less, env-less hits BY FILE so two
+    # unrelated anonymous call sites don't conflate.  But when the same
+    # conceptual resource is detected by multiple sources — e.g. a
+    # declarative reader (file=amplify/data/resource.ts) AND a
+    # dependency hit (file=package.json) both yield an anonymous
+    # `appsync_api/aws` — that file-bucketing leaves duplicates the app
+    # doesn't actually have (there's one AppSync API, not two).  A hit
+    # with NO name AND NO env-var is fundamentally un-instanceable: you
+    # cannot tell two of them apart, so collapsing them to a single
+    # "this kind of resource is used by services X, Y" entry is both
+    # safe and what the operator expects.  Resources WITH a name or an
+    # env-var are untouched (those ARE distinguishable instances).
+    _anon_groups: dict[tuple[str, str], list[CloudResourceRef]] = {}
+    _kept: list[CloudResourceRef] = []
+    for r in resources:
+        is_anon = (not r.name) and (not r.properties.get("env_var"))
+        # Only declarative/dependency anonymous resources are merge-
+        # eligible.  Pure call-site anonymous resources pass through
+        # untouched (preserves "different files → distinct resources").
+        if is_anon and id(r) not in _callsite_only_ids:
+            _anon_groups.setdefault((r.kind, r.properties.get("provider", "")), []).append(r)
+        else:
+            _kept.append(r)
+    for (_kind, _prov), group in _anon_groups.items():
+        if len(group) == 1:
+            _kept.append(group[0])
+            continue
+        # Merge the group into one resource.
+        merged_refs: list = []
+        merged_used: set[str] = set()
+        merged_iam: set[str] = set()
+        merged_sdk: set[str] = set()
+        merged_props: dict[str, str] = {"provider": _prov}
+        for g in group:
+            merged_refs.extend(g.references)
+            merged_used.update(g.used_by_services)
+            merged_iam.update(g.iam_actions)
+            for _lbl in (g.properties.get("sdk", "") or "").split(","):
+                if _lbl:
+                    merged_sdk.add(_lbl)
+            # Preserve any reader-supplied scalar props (region, sku, …)
+            # except the bookkeeping keys we recompute.
+            for _k, _v in g.properties.items():
+                if _k not in ("provider", "sdk", "env_var"):
+                    merged_props.setdefault(_k, _v)
+        if merged_sdk:
+            merged_props["sdk"] = ",".join(sorted(merged_sdk))
+        _kept.append(CloudResourceRef(
+            kind=_kind,
+            name="",
+            references=merged_refs,
+            used_by_services=sorted(merged_used),
+            iam_actions=sorted(merged_iam),
+            properties=merged_props,
         ))
+    resources = _kept
 
     # Stable ordering — same input → same output.  Kind first, then
     # name (or env-var fallback), so diff-friendly when the report is
@@ -249,6 +318,147 @@ def build_grep_megapattern() -> str:
 
 
 # ── Grep-output → ScanHit adapter ────────────────────────────────────────────
+
+# ── Module B fusion ──────────────────────────────────────────────────────────
+# `DeclaredResource` from the declarative-IaC readers carries the same
+# logical fields as `ScanHit` plus a `properties` bag we drop into the
+# eventual `CloudResourceRef.properties`.  Converting up-front lets the
+# existing `resolve()` dedup+aggregation handle the entire pipeline in
+# one pass: Module A (manifest deps) + Module B (Amplify/SAM/Serverless/
+# Firebase) + call-site scanner all flow through identical machinery.
+
+def declared_resources_to_hits(declared: Iterable) -> list[ScanHit]:
+    """Adapter — DeclaredResource → ScanHit.
+
+    Accepts anything with the fields we need (duck-typed) so this module
+    doesn't import from `declarative_iac_common` (keeps the dependency
+    arrow pointing only one way: callers import THIS module to fuse).
+    """
+    out: list[ScanHit] = []
+    for d in declared:
+        kind = getattr(d, "kind", "")
+        if not kind:
+            continue
+        out.append(ScanHit(
+            kind=kind,
+            provider=getattr(d, "provider", "") or "",
+            iam_actions=tuple(getattr(d, "iam_actions", ()) or ()),
+            resource_name=getattr(d, "resource_name", "") or "",
+            env_var_ref=getattr(d, "env_var_ref", "") or "",
+            file=getattr(d, "file", "") or "",
+            line=int(getattr(d, "line", 0) or 0),
+            snippet=getattr(d, "snippet", "") or "",
+            sdk_label=getattr(d, "sdk_label", "") or "",
+            detection_source="declarative",
+        ))
+    return out
+
+
+def declared_properties_by_key(declared: Iterable) -> dict[tuple[str, str, str], dict]:
+    """Index DeclaredResource.properties by (kind, provider, resource_name)
+    so the caller can merge them onto `CloudResourceRef.properties` after
+    `resolve()` runs.  Keeps `resolve()` itself oblivious to the props
+    bag (which is reader-shaped and may carry arbitrary scalar config).
+    """
+    out: dict[tuple[str, str, str], dict] = {}
+    for d in declared:
+        kind = getattr(d, "kind", "")
+        if not kind:
+            continue
+        props = getattr(d, "properties", None) or {}
+        if not isinstance(props, dict) or not props:
+            continue
+        key = (kind, getattr(d, "provider", "") or "", getattr(d, "resource_name", "") or "")
+        # Last-write-wins by reader order (Module B readers are called
+        # sequentially; if Amplify and SAM both declared the same name
+        # the later one supplements the earlier).
+        existing = out.get(key) or {}
+        existing.update({str(k): str(v) for k, v in props.items()})
+        out[key] = existing
+    return out
+
+
+# ── Provider-resolution post-pass for provider="any" ────────────────────────
+# Cloud-agnostic deps (prisma, mongoose, ioredis, …) emit provider="any".
+# Once `resolve()` has produced `CloudResourceRef`s, this pass lifts the
+# provider when (a) an env-var reference points to a known managed-cloud
+# hostname pattern (rds.amazonaws.com, postgres.database.azure.com,
+# cloudsql.googleapis.com), or (b) any sibling resource already revealed
+# the cloud (e.g. a confirmed @aws-sdk/* hit means "aws" wins ties).
+
+_HOSTNAME_HINTS: tuple[tuple[str, str], ...] = (
+    # (substring, provider)
+    (".rds.amazonaws.com",            "aws"),
+    (".cache.amazonaws.com",          "aws"),
+    (".s3.amazonaws.com",             "aws"),
+    (".dynamodb.",                    "aws"),
+    (".redshift.amazonaws.com",       "aws"),
+    (".aws.com",                      "aws"),
+    (".database.azure.com",           "azure"),
+    (".database.windows.net",         "azure"),
+    (".redis.cache.windows.net",      "azure"),
+    (".blob.core.windows.net",        "azure"),
+    (".cosmos.azure.com",             "azure"),
+    (".servicebus.windows.net",       "azure"),
+    (".cloudsql.googleapis.com",      "gcp"),
+    (".googleapis.com",               "gcp"),
+    (".firebaseio.com",               "gcp"),
+    (".run.app",                      "gcp"),
+)
+
+
+def finalise_provider_any(
+    resources: list,
+    *,
+    env_values: dict[str, str] | None = None,
+    target_cloud: str = "",
+) -> int:
+    """Mutate `resources` in place, lifting `provider="any"` to a
+    concrete provider when evidence is available.  Returns the number
+    of resources lifted.
+
+    Resolution order:
+      1. env-var connection-string hostname hint (highest signal)
+      2. siblings with already-resolved AWS/Azure/GCP provider
+      3. wizard's `target_cloud` (lowest-signal tie-breaker)
+    """
+    env_values = env_values or {}
+    # Collect siblings' confirmed providers as a hint for ties.
+    confirmed: list[str] = [getattr(r, "properties", {}).get("provider", "")
+                            for r in resources]
+    confirmed = [p for p in confirmed if p in ("aws", "azure", "gcp")]
+    sibling_hint = max(set(confirmed), key=confirmed.count) if confirmed else ""
+
+    lifted = 0
+    for r in resources:
+        props = getattr(r, "properties", None) or {}
+        if props.get("provider") != "any":
+            continue
+        # 1. env-var hostname hint
+        env_var = props.get("env_var", "")
+        host_value = env_values.get(env_var, "") if env_var else ""
+        new_provider = ""
+        if host_value:
+            for needle, prov in _HOSTNAME_HINTS:
+                if needle in host_value:
+                    new_provider = prov
+                    break
+        # 2. sibling hint
+        if not new_provider and sibling_hint:
+            new_provider = sibling_hint
+        # 3. wizard target cloud
+        if not new_provider and target_cloud in ("aws", "azure", "gcp"):
+            new_provider = target_cloud
+        if new_provider and new_provider != "any":
+            props["provider"] = new_provider
+            props["provider_resolved_via"] = (
+                "env_hostname" if host_value else
+                "sibling"      if sibling_hint else
+                "target_cloud"
+            )
+            lifted += 1
+    return lifted
+
 
 def scan_grep_lines(lines: Iterable[str]) -> list[ScanHit]:
     """Re-scan each `filepath:lineno:content` line from `vcs.grep_repo`

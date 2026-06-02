@@ -11,21 +11,29 @@ def should_continue_after_source_security(state: PipelineState) -> str:
     if not report.compliance_passed:
         return "blocked"
 
-    # Both "continue" and "skip" route to cleanup_sandbox in parallel architecture
-    # The skip decision (if preferred_cloud is set) will be checked at cloud_selector
+    # Both "continue" and "skip" route to cleanup_sandbox; the
+    # cloud_selector skip (when preferred_cloud is set) is decided on the
+    # cleanup_sandbox → cloud_selector edge by `route_cloud_selector`.
     return "continue"
 
 
-def should_continue_after_cloud_selector(state: PipelineState) -> str:
-    """Check if cloud selection completed or should be skipped.
-    
+def route_cloud_selector(state: PipelineState) -> str:
+    """Decide whether the cloud_selector node needs to run at all.
+
+    When the user pinned a cloud in the wizard (`config.preferred_cloud`),
+    `cloud_selection` is already seeded from it (see
+    `PipelineState._seed_cloud_selection_from_preference`), so running the
+    selector would only echo the preference — a pointless node hop.  Skip
+    straight to the next stage in that case.  Only run the selector when no
+    preference is set, so it can INFER the cloud from the code's SDK usage.
+
     Returns:
-        "continue": Cloud selected, proceed to IaC generator
-        "skip": User has preferred cloud, skip to IaC generator directly
+        "skip":  preference set → bypass cloud_selector
+        "run":   no preference → run cloud_selector to infer the cloud
     """
-    if state.config.preferred_cloud is not None:
+    if getattr(state.config, "preferred_cloud", None) is not None:
         return "skip"
-    return "continue"
+    return "run"
 
 
 def should_continue_after_iac_generator(state: PipelineState) -> str:
