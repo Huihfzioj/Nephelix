@@ -120,10 +120,6 @@ async def set_blocked(state: PipelineState) -> dict:
     return {"status": "failed", "error": "Blocked by critical security findings."}
 
 
-async def set_rejected(state: PipelineState) -> dict:
-    return {"status": "failed", "error": "Pull request rejected."}
-
-
 async def architecture_approval_gate(state: PipelineState) -> dict:
     """No-op — the architecture review pause is the `interrupt_before` on this node."""
     return {}
