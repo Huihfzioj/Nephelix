@@ -30,7 +30,6 @@ def make_state(
         user_id = "user-test",
         repo_url= "https://github.com/example/test",
         config  = PipelineConfig(
-            policy_profile  = profile,
             custom_policies = custom_policies or [],
         ),
         cloud_selection = CloudSelection(

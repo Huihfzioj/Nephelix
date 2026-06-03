@@ -114,16 +114,22 @@ class SecurityAndComplianceAgent(BaseAgent):
                 logger.info(f"[iac_security] skipping trivy")
 
             if self.opa_available and iac.terraform_script:
-                opa_findings = self.run_opa_builtin(tmp_dir, provider, state.config.policy_profile)
+                opa_findings = self.run_opa_builtin(tmp_dir, provider)
                 all_findings.extend(opa_findings)
                 logger.info(f"[iac_security] opa built-in: {len(opa_findings)} findings")
             
-            # Load and evaluate custom policies from database
+            # Load and evaluate the org's custom OPA policies the user selected
+            # for this run (config.custom_policies). Scoped to the run's org so
+            # one org can't pull another's policies.
             if self.opa_available and iac.terraform_script:
-                org_id = getattr(state, "org_id", "default-org")
-                findings = await self.run_opa_custom(tmp_dir, org_id, provider)
-                all_findings.extend(findings)
-                logger.info(f"[iac_security] opa custom: {len(findings)} findings")
+                org_id   = (getattr(state, "org_id", "") or "").strip()
+                selected = list(getattr(state.config, "custom_policies", []) or [])
+                if org_id:
+                    findings = await self.run_opa_custom(tmp_dir, org_id, provider, selected)
+                    all_findings.extend(findings)
+                    logger.info(f"[iac_security] opa custom: {len(findings)} findings")
+                else:
+                    logger.info("[iac_security] no org_id on run — skipping custom OPA policies")
             if not self.opa_available:
                 logger.info("[iac_security] skipping opa")
 
@@ -396,22 +402,18 @@ class SecurityAndComplianceAgent(BaseAgent):
 
         return findings
         
-    def run_opa_builtin(self, tmp_dir: str, provider:str, policy_profile: str) -> list[dict]:
-        policy_dir = self.get_policy_dir(provider, policy_profile)
-        if not policy_dir  or not os.path.isdir(policy_dir):
-            logger.info(f"[opa] no built in policies for provider={provider} profile={policy_profile}")
+    def run_opa_builtin(self, tmp_dir: str, provider: str) -> list[dict]:
+        policy_dir = self.get_policy_dir(provider)
+        if not policy_dir or not os.path.isdir(policy_dir):
+            logger.info(f"[opa] no built-in policies for provider={provider}")
             return []
         return self._eval_opa(tmp_dir, policy_dir)
-        
-    def get_policy_dir(self, provider: str, profile: str) -> str | None:
+
+    def get_policy_dir(self, provider: str) -> str | None:
         base = Path(__file__).parent / "policies"
-        for p in [profile, "standard"]:
-            d = base / provider / p
+        for d in (base / provider / "standard", base / "global" / "standard"):
             if d.is_dir() and any(d.rglob("*.rego")):
                 return str(d)
-        global_dir = base / "global" / profile
-        if global_dir.is_dir():
-            return str(global_dir)
         return None
     
     async def run_opa_custom(
@@ -419,40 +421,60 @@ class SecurityAndComplianceAgent(BaseAgent):
         tmp_dir: str,
         org_id: str,
         provider: str,
+        selected_policy_ids: list[str] | None = None,
     ) -> list[dict]:
         """
-        Load enabled custom policies from MySQL + Blob Storage and evaluate IaC against them.
-        
+        Load the org's custom Rego policies from DB + Blob Storage and evaluate
+        the generated IaC against them.
+
         Args:
             tmp_dir: Directory with IaC files to scan
-            org_id: Organization ID to filter policies
-            provider: Cloud provider (aws, azure, gcp)
-            
+            org_id: Organization that owns the run — scopes the policy query so
+                one org can never load another's policies
+            provider: Cloud provider (aws, azure, gcp) — only matching policies
+                are evaluated (the Terraform targets a single cloud)
+            selected_policy_ids: Policy IDs the user picked for THIS run. When
+                provided, evaluate exactly those; when empty/None, fall back to
+                the org's enabled-by-default policies.
+
         Returns:
-            List of OPA findings from custom policies
+            List of OPA findings from the custom policies
         """
         all_findings = []
         custom_dir = Path(tmp_dir) / "custom_policies"
         custom_dir.mkdir(exist_ok=True)
 
         try:
-            # Load enabled policies from MySQL for this org
+            # Load policies from the DB for this org (+ provider), narrowed to
+            # the user's selection when one was made.
             from backend.api.db.session import SessionLocal
             from backend.api.db.models import Policy
             from backend.api.services.azure_blob_service import blob_service
 
             db = SessionLocal()
-            policies = db.query(Policy).filter(
-                Policy.org_id == org_id,
-                Policy.enabled == True,
+            query = db.query(Policy).filter(
+                Policy.org_id   == org_id,
                 Policy.provider == provider,
-            ).all()
+            )
+            if selected_policy_ids:
+                # `in_` is already org-scoped above, so a selected ID that
+                # belongs to another org simply matches nothing.
+                query = query.filter(Policy.id.in_(selected_policy_ids))
+            else:
+                query = query.filter(Policy.enabled == True)
+            policies = query.all()
 
             if not policies:
-                logger.info(f"[opa] no enabled custom policies for org={org_id} provider={provider}")
+                logger.info(
+                    f"[opa] no custom policies to evaluate for org={org_id} "
+                    f"provider={provider} (selected={len(selected_policy_ids or [])})"
+                )
                 return []
 
-            logger.info(f"[opa] found {len(policies)} enabled custom policies for org={org_id}")
+            logger.info(
+                f"[opa] evaluating {len(policies)} custom policies for org={org_id} "
+                f"({'user-selected' if selected_policy_ids else 'org-default'})"
+            )
 
             # Download and write each policy to disk
             for i, policy in enumerate(policies):
