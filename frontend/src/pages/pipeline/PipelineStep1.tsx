@@ -363,11 +363,25 @@ const PipelineStep1: React.FC = () => {
             setStartError(null);
             setStarting(true);
             try {
+              // The policies the iac_security agent will enforce on this run:
+              // every obligatory org policy + the optional org/user policies
+              // the user left enabled. Sent as IDs (custom_policies) so the
+              // backend evaluates exactly these, scoped to the org.
+              const selectedPolicies = [
+                ...obligatoryPolicies.map((p) => p.id),
+                ...optionalPolicies.filter((p) => p.enabled).map((p) => p.id),
+                ...userPolicies.filter((p) => p.enabled).map((p) => p.id),
+              ];
               // Backend kicks off the full LangGraph pipeline run; we get
               // back the run_id and switch the wizard into "tracking a
               // live run" mode by routing every subsequent step under
               // /pipeline/:runId/...
-              const res = await apiClient.startPipeline(url, cloudPref);
+              const res = await apiClient.startPipeline(url, {
+                cloudProvider: cloudPref,
+                customPolicies: selectedPolicies,
+                orgId,
+                userId,
+              });
               window.scrollTo(0, 0);
               navigate(`/pipeline/${res.run_id}/source-analysis`);
             } catch (err) {

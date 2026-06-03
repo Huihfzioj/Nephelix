@@ -20,6 +20,7 @@ class DeploymentStatus(str, Enum):
     DEPLOYING = "deploying"
     LIVE = "live"
     FAILED = "failed"
+    BLOCKED = "blocked"          # terminated by a security policy decision
     ROLLED_BACK = "rolled_back"
 
 class CloudProvider(str, Enum):
@@ -694,6 +695,11 @@ class ArchitectureReport(BaseModel):
     review_env_vars: list[str] = Field(default_factory=list)
     exposed_ports: list[int] = Field(default_factory=list)
     external_services: list[ExternalService] = Field(default_factory=list)
+    # Operator choice (extraction gate) per data dependency name:
+    #   "managed"  → the pipeline provisions a managed cloud DB for it
+    #   "external" → it stays an EXTERNAL dependency (wire credentials only,
+    #                do NOT provision). Absent ⇒ default (managed).
+    data_service_modes: dict[str, str] = Field(default_factory=dict)
     entry_point: str = ""
     start_command: str = ""
     build_command: str = ""
@@ -841,12 +847,26 @@ class ArchitectureReport(BaseModel):
                 )
 
         # ── External services ─────────────────────────────────────────────────
+        # Split by the operator's managed/external choice: "external"
+        # dependencies must NOT be provisioned — only their credentials wired.
         if self.external_services:
-            lines.append("\n## External Services (provision as managed resources)")
-            lines.append("| name | type |")
-            lines.append("|------|------|")
-            for ext in self.external_services:
-                lines.append(f"| {ext.name} | {getattr(ext.type, 'value', ext.type)} |")
+            modes = self.data_service_modes or {}
+            provision = [e for e in self.external_services
+                         if modes.get(e.name, "managed") != "external"]
+            external = [e for e in self.external_services
+                        if modes.get(e.name, "managed") == "external"]
+            if provision:
+                lines.append("\n## External Services (provision as managed resources)")
+                lines.append("| name | type |")
+                lines.append("|------|------|")
+                for ext in provision:
+                    lines.append(f"| {ext.name} | {getattr(ext.type, 'value', ext.type)} |")
+            if external:
+                lines.append("\n## External Dependencies (DO NOT provision — wire credentials only)")
+                lines.append("| name | type |")
+                lines.append("|------|------|")
+                for ext in external:
+                    lines.append(f"| {ext.name} | {getattr(ext.type, 'value', ext.type)} |")
 
         # ── Service dependencies ───────────────────────────────────────────────
         if self.services_edges:
@@ -1162,6 +1182,9 @@ class PipelineState(BaseModel):
     audit_report: Optional[AuditReport] = None
     cloud_selection: Optional[CloudSelection] = None
     proposed_architecture: Optional[DeploymentArchitecture] = None
+    # User chose to override a FAILED source-security compliance check at the
+    # security-review gate (continue despite unfixable HIGH/CRITICAL findings).
+    security_override: bool = False
     # User validated the extracted facts (code_intelligence) at the
     # extraction-review gate.
     extraction_approved: bool = False
@@ -1184,7 +1207,10 @@ class PipelineState(BaseModel):
     iac_max_attempts: int = 3
     iac_exhausted: bool = False
     #-----------Sandbox lifecycle-----------
-    vcs_adapter: Optional[Any] = None  # Active sandbox context for parallel branch access
+    # NOTE: the live sandbox handle (GitHubAdapter) is NOT stored here — it
+    # isn't serialisable and would break the checkpointer. It lives in
+    # backend.shared.sandbox_registry, keyed by run_id. Only this flag is
+    # carried in state.
     sandbox_created: bool = False
     class Config:
         use_enum_values = True

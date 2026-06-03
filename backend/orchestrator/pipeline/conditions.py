@@ -31,6 +31,17 @@ def route_after_cleanup(state: PipelineState) -> str:
     return "blocked" if should_continue_after_source_security(state) == "blocked" else "proceed"
 
 
+def route_after_security(state: PipelineState) -> str:
+    """After the human security-review gate, either override (continue despite
+    the failed compliance check) or block the run.
+
+    Returns:
+        "override" → user accepted the risk: continue to the extraction gate
+        "block"    → user followed the recommendation: terminate the run
+    """
+    return "override" if state.security_override else "block"
+
+
 def route_cloud_selector(state: PipelineState) -> str:
     """Decide whether the cloud_selector node needs to run at all.
 

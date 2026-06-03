@@ -47,21 +47,12 @@ class SecurityAndComplianceAgent(BaseAgent):
     required_state_keys = ["iac_output"]
 
     def __init__(self):
-        try:
-            result = subprocess.run(
-                [_CHECKOV_PYTHON, "-m", "checkov.main", "--version"],
-                capture_output=True, text=True, timeout=10,
-            )
-            self.checkov_available = result.returncode == 0
-            if not self.checkov_available:
-                logger.warning(
-                    f"[iac_security] checkov not available "
-                    f"(returncode={result.returncode}, "
-                    f"stderr={result.stderr[:100]})"
-                )
-        except Exception as e:
-            self.checkov_available = False
-            logger.warning(f"[iac_security] checkov init error: {e}")
+        # NOTE: checkov 3.x has a heavy import tree — a cold first run (with
+        # Windows Defender scanning the dependency wheels) can take well over
+        # 10s. A too-tight probe timeout here used to silently and PERMANENTLY
+        # disable checkov for the life of the server process. We use a generous
+        # timeout and, in `_execute`, lazily re-probe if this cold check failed.
+        self.checkov_available = self._probe_checkov(timeout=60)
         self.trivy_available = shutil.which("trivy") is not None
         self.opa_bin = _OPA_BINARY
         self.opa_available = self.opa_bin is not None
@@ -72,6 +63,34 @@ class SecurityAndComplianceAgent(BaseAgent):
             logger.warning("[iac_security] trivy not found")
         if not self.opa_available:
             logger.warning("[iac_security] opa not found")
+
+    def _probe_checkov(self, timeout: int = 60) -> bool:
+        """Return True if checkov can run. Resilient to the heavy/slow cold
+        import: a TimeoutExpired here means 'too slow to confirm now', not
+        'broken' — but we still report it so a genuinely-missing checkov is
+        visible in the logs."""
+        try:
+            result = subprocess.run(
+                [_CHECKOV_PYTHON, "-m", "checkov.main", "--version"],
+                capture_output=True, text=True, timeout=timeout,
+            )
+            ok = result.returncode == 0
+            if not ok:
+                logger.warning(
+                    f"[iac_security] checkov probe failed "
+                    f"(python={_CHECKOV_PYTHON}, returncode={result.returncode}, "
+                    f"stderr={result.stderr[:200]})"
+                )
+            return ok
+        except subprocess.TimeoutExpired:
+            logger.warning(
+                f"[iac_security] checkov --version probe timed out after {timeout}s "
+                f"(python={_CHECKOV_PYTHON}) — will retry lazily at scan time"
+            )
+            return False
+        except Exception as e:
+            logger.warning(f"[iac_security] checkov probe error: {e}")
+            return False
 
     async def _execute(self, state: PipelineState) -> dict[str, Any]:
         iac = state.iac_output
@@ -84,16 +103,31 @@ class SecurityAndComplianceAgent(BaseAgent):
 
         workspace = get_workspace(state.run_id)
         tmp_dir = tempfile.mkdtemp(prefix="nephelix_sec_")
+        # Scanner unavailability is surfaced to the wizard (Step 5) so a
+        # "0 findings" result driven by a missing scanner doesn't read as
+        # "clean IaC". Populated below, attached to the report at the end.
+        scanner_warnings: list[str] = []
         try:
             self.write_iac_files(iac, tmp_dir, provider)
             all_findings = []
-            
+
+            # Lazily re-probe checkov: the cold-start import may have been too
+            # slow at server boot (permanently disabling it); by scan time the
+            # OS file cache is warm, so retry once before giving up.
+            if not self.checkov_available:
+                logger.info("[iac_security] checkov was unavailable — re-probing")
+                self.checkov_available = self._probe_checkov(timeout=90)
+
             if self.checkov_available:
                 checkov_findings = self.run_checkov(tmp_dir)
                 all_findings.extend(checkov_findings)
                 logger.info(f"[iac_security] checkov: {len(checkov_findings)} findings")
             else :
-                logger.warning("[iac_security] skipping checkov - not installed")
+                logger.warning("[iac_security] skipping checkov - not available")
+                scanner_warnings.append(
+                    "Checkov (IaC misconfiguration scanner) was unavailable — "
+                    "Terraform/Kubernetes/Dockerfile misconfig results are incomplete."
+                )
 
             if iac.terraform_script:
                 workspace_plan = workspace / "plan.json"
@@ -110,6 +144,12 @@ class SecurityAndComplianceAgent(BaseAgent):
                 trivy_findings = self.run_trivy(tmp_dir)
                 all_findings.extend(trivy_findings)
                 logger.info(f"[iac_security] trivy: {len(trivy_findings)} findings")
+            elif (iac.dockerfiles or iac.dockerfile) and not self.trivy_available:
+                logger.warning("[iac_security] skipping trivy - not available")
+                scanner_warnings.append(
+                    "Trivy (container image scanner) was unavailable — "
+                    "Dockerfile vulnerability/misconfig results are incomplete."
+                )
             else :
                 logger.info(f"[iac_security] skipping trivy")
 
@@ -137,12 +177,15 @@ class SecurityAndComplianceAgent(BaseAgent):
             # this agent and the source_security_scan agent agree on what
             # "fixable" means and on the compliance gate.
             report = build_audit_report(all_findings)
+            if scanner_warnings:
+                report.scanner_warnings = list(scanner_warnings)
             logger.info(
                 f"[iac_security] total={len(all_findings)} "
                 f"fixable={len(report.fixable_findings)} "
                 f"unfixable={len(report.unfixable_findings)} "
                 f"critical={report.critical_count} "
-                f"passed={report.compliance_passed}"
+                f"passed={report.compliance_passed} "
+                f"warnings={len(scanner_warnings)}"
             )
             return {"audit_report": report}
         finally:

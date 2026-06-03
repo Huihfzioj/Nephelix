@@ -2,7 +2,7 @@ import React from 'react';
 import { useNavigate } from 'react-router-dom';
 import { usePipelineStore } from '../store/pipelineStore';
 import { apiClient, type PipelineRunSummary } from '../api/client';
-import { mockPipelineRuns, type DemoPipelineRun, type DemoPipelineStatus } from '../data/mockData';
+import { type DemoPipelineRun, type DemoPipelineStatus } from '../data/mockData';
 import {
   Play,
   CheckCircle,
@@ -239,8 +239,8 @@ const DashboardPage: React.FC = () => {
     };
   }, []);
 
-  // Prefer persisted runs from the backend; then any in-memory store runs;
-  // fall back to demo data so the page is never blank on first load.
+  // Prefer persisted runs from the backend; then any in-memory store runs.
+  // When there are none, the list renders its empty state (no demo data).
   const storeRuns = getAllRuns();
   const runs: DemoPipelineRun[] =
     persistedRuns && persistedRuns.length > 0
@@ -256,7 +256,7 @@ const DashboardPage: React.FC = () => {
           progress: r.status === 'completed' ? 100 : r.status === 'failed' ? 0 : 50,
           cloudProvider: 'AWS',
         }))
-      : mockPipelineRuns;
+      : [];
 
   const stats = {
     total: runs.length,

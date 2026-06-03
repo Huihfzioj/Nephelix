@@ -31,12 +31,14 @@ class SourceSecurityScanAgent(BaseAgent):
     name = "source_security_scan"
     description = "Runs source security scans (Trivy, Semgrep, optional Joern)."
 
-    required_state_keys = ["vcs_adapter"]
-
     async def _execute(self, state: PipelineState) -> dict[str, Any]:
-        vcs_adapter = state.vcs_adapter
+        # The sandbox handle lives in the process-local registry (NOT in the
+        # checkpointed state — it isn't serialisable). setup_sandbox stashed it
+        # keyed by run_id.
+        from backend.shared.sandbox_registry import get_sandbox
+        vcs_adapter = get_sandbox(state.run_id)
         if not vcs_adapter:
-            raise ValueError("vcs_adapter is required")
+            raise ValueError("sandbox adapter not found for this run")
 
         # Joern deep analysis is disabled (it was previously gated by the now
         # removed `policy_profile == "strict"`). Re-enable via a dedicated flag
@@ -563,11 +565,12 @@ async def main():
         async with adapter.sandbox(test_repo_url, settings.GITHUB_TOKEN) as _:
             logger_main.info("[setup] ✓ Sandbox created")
 
+            from backend.shared.sandbox_registry import set_sandbox
+            set_sandbox("test-scan-001", adapter)
             state = PipelineState(
                 run_id="test-scan-001",
                 user_id="test-user",
                 repo_url=test_repo_url,
-                vcs_adapter=adapter,
                 config=PipelineConfig(
                     enable_finops=False,
                 )

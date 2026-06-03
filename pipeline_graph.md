@@ -10,6 +10,7 @@ graph TD;
 	code_intelligence(code_intelligence)
 	source_security_scan(source_security_scan)
 	cleanup_sandbox(cleanup_sandbox)
+	security_approval(security_approval<hr/><small><em>__interrupt = before</em></small>)
 	set_blocked(set_blocked)
 	artifact_generator(artifact_generator)
 	use_existing_artifacts(use_existing_artifacts)
@@ -30,7 +31,7 @@ graph TD;
 	architecture_proposer --> architecture_approval;
 	artifact_generator --> iac_generator;
 	cleanup_sandbox -. &nbsp;proceed&nbsp; .-> extraction_approval;
-	cleanup_sandbox -. &nbsp;blocked&nbsp; .-> set_blocked;
+	cleanup_sandbox -. &nbsp;blocked&nbsp; .-> security_approval;
 	cloud_selector --> architecture_proposer;
 	code_intelligence --> cleanup_sandbox;
 	extraction_approval -. &nbsp;skip&nbsp; .-> architecture_proposer;
@@ -43,6 +44,8 @@ graph TD;
 	iac_security_scan -. &nbsp;exhausted&nbsp; .-> __end__;
 	iac_security_scan -. &nbsp;continue&nbsp; .-> finops;
 	iac_security_scan -. &nbsp;retry&nbsp; .-> iac_generator;
+	security_approval -. &nbsp;override&nbsp; .-> extraction_approval;
+	security_approval -. &nbsp;block&nbsp; .-> set_blocked;
 	setup_sandbox --> code_intelligence;
 	setup_sandbox --> source_security_scan;
 	source_security_scan -. &nbsp;blocked&nbsp; .-> cleanup_sandbox;

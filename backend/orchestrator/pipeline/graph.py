@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 
@@ -17,6 +18,7 @@ from backend.shared.schemas.pipeline_state import PipelineState
 from backend.orchestrator.pipeline.conditions import (
     should_continue_after_source_security,
     route_after_cleanup,
+    route_after_security,
     route_cloud_selector,
     should_continue_after_iac_generator,
     should_continue_after_iac_security,
@@ -36,6 +38,27 @@ finops              = FinOpsAgent()
 migration           = MigrationAgent()
 
 logger = logging.getLogger(__name__)
+
+
+def _threaded(agent):
+    """Run an agent's `run()` in its OWN thread + event loop.
+
+    The two branches that fan out from `setup_sandbox` (code_intelligence and
+    source_security_scan) both do synchronous Azure SDK / subprocess work (open
+    a sandbox, clone, container `exec`) *directly* on the event loop. On a
+    single shared loop, whenever one is inside such a blocking call the other
+    can't progress — so they serialise despite the parallel edges.
+
+    Giving each branch a dedicated worker thread (each with its own loop via
+    `asyncio.run`) lets the blocking sections overlap: threads release the GIL
+    during the underlying I/O (HTTP to Azure, subprocess), so the two agents
+    truly run at the same time. They write disjoint state keys
+    (architecture_report vs source_security_report), so there's no contention.
+    """
+    async def _node(state):
+        return await asyncio.to_thread(lambda: asyncio.run(agent.run(state)))
+    _node.__name__ = f"threaded_{agent.name}"
+    return _node
 
 # ── Sandbox lifecycle nodes ───────────────────────────────────────────────────
 
@@ -59,6 +82,7 @@ async def setup_sandbox(state: PipelineState) -> dict:
     import logging
     from backend.vcs_adapter.github import GitHubAdapter
     from backend.shared.config import settings
+    from backend.shared.sandbox_registry import set_sandbox
 
     log = logging.getLogger(__name__)
     vcs = GitHubAdapter(settings.GITHUB_TOKEN)
@@ -75,28 +99,31 @@ async def setup_sandbox(state: PipelineState) -> dict:
         raise RuntimeError("Sandbox verification failed after clone")
 
     log.info("[pipeline] sandbox ready (container=%s)", vcs.container_name)
-    return {
-        "vcs_adapter": vcs,
-        "sandbox_created": True,
-    }
+    # The live adapter is NOT serialisable, so it MUST NOT go into the
+    # checkpointed state. Stash it in the process-local registry keyed by
+    # run_id; the parallel branches + cleanup look it up from there.
+    set_sandbox(state.run_id, vcs)
+    return {"sandbox_created": True}
 
 
 async def cleanup_sandbox(state: PipelineState) -> dict:
     """Destroy sandbox after both parallel branches complete.
 
-    Calls `vcs.destroy()` directly — pairs with the inline lifecycle
-    setup in `setup_sandbox`.  Failures are logged but swallowed so a
-    teardown blip doesn't fail the whole pipeline.
+    Pops the handle from the registry and calls `vcs.destroy()` — pairs with
+    the inline lifecycle setup in `setup_sandbox`.  Failures are logged but
+    swallowed so a teardown blip doesn't fail the whole pipeline.
     """
     import logging
+    from backend.shared.sandbox_registry import pop_sandbox
     log = logging.getLogger(__name__)
 
-    if state.vcs_adapter:
+    vcs = pop_sandbox(state.run_id)
+    if vcs:
         try:
-            state.vcs_adapter.destroy()
+            vcs.destroy()
             log.info(
                 "[pipeline] sandbox destroyed (container=%s)",
-                getattr(state.vcs_adapter, "container_name", "?"),
+                getattr(vcs, "container_name", "?"),
             )
         except Exception as e:
             log.error("[pipeline] sandbox cleanup error: %s", e, exc_info=True)
@@ -117,7 +144,14 @@ async def human_approval_gate(state: PipelineState) -> dict:
 
 
 async def set_blocked(state: PipelineState) -> dict:
-    return {"status": "failed", "error": "Blocked by critical security findings."}
+    # Terminal node for the security-BLOCK path. Sets a distinct 'blocked'
+    # status; the human error/reason is set on the state by the caller
+    # (security-approval endpoint) BEFORE resuming, so we don't overwrite it
+    # here — only fall back to a generic reason when none was provided.
+    return {
+        "status": "blocked",
+        "error": state.error or "Blocked by critical security findings.",
+    }
 
 
 async def set_rejected(state: PipelineState) -> dict:
@@ -133,6 +167,14 @@ async def extraction_approval_gate(state: PipelineState) -> dict:
     """No-op — the extraction review pause (verify code_intelligence facts) is
     the `interrupt_before` on this node. Runs BEFORE cloud selection / proposal
     so nothing builds on unverified facts."""
+    return {}
+
+
+async def security_approval_gate(state: PipelineState) -> dict:
+    """No-op — the security review pause is the `interrupt_before` on this node.
+    Reached ONLY when the source-security compliance check FAILED (unfixable
+    HIGH/CRITICAL findings); the user then chooses to override (continue) or
+    block via `security_override`."""
     return {}
 
 
@@ -210,7 +252,7 @@ async def increment_iac_attempt(state: PipelineState) -> dict:
 # with its full state persisted in the checkpointer, so the API can resume the
 # SAME graph after the user decides — no separate "tail" / "post-approval"
 # graphs.
-GATE_NODES = ["extraction_approval", "architecture_approval", "human_approval"]
+GATE_NODES = ["security_approval", "extraction_approval", "architecture_approval", "human_approval"]
 
 _checkpointer = None  # process-wide singleton, shared across runs by thread_id
 
@@ -297,9 +339,12 @@ def build_pipeline(checkpointer=None):
 
     # ── Nodes ─────────────────────────────────────────────────────────────────
     graph.add_node("setup_sandbox",        setup_sandbox)
-    graph.add_node("code_intelligence",    code_intelligence.run)
-    graph.add_node("source_security_scan", source_security_scan.run)
+    # These two fan out in parallel — run each in its own thread so their
+    # blocking sandbox/Azure calls actually overlap (see _threaded).
+    graph.add_node("code_intelligence",    _threaded(code_intelligence))
+    graph.add_node("source_security_scan", _threaded(source_security_scan))
     graph.add_node("cleanup_sandbox",      cleanup_sandbox)
+    graph.add_node("security_approval",    security_approval_gate)
     graph.add_node("set_blocked",          set_blocked)
     graph.add_node("artifact_generator",   artifact_generator.run)
     graph.add_node("use_existing_artifacts", use_existing_artifacts)
@@ -342,14 +387,20 @@ def build_pipeline(checkpointer=None):
     # infer the cloud from the code's detected SDK usage.  Both paths
     # converge on architecture_proposer (which requires cloud_selection —
     # satisfied either by the seed or by the selector).
-    # After teardown: terminate if the security scan blocked the run, otherwise
-    # proceed. The EXTRACTION-REVIEW gate is MANDATORY on the proceed path —
-    # always pause so the user verifies the extracted facts before anything
-    # (cloud selection, proposal) builds on them.
+    # After teardown: if the source-security compliance check FAILED, pause at
+    # the SECURITY-REVIEW gate so the user decides (override & continue, or
+    # follow the recommendation and block) — instead of auto-terminating.
+    # Otherwise proceed straight to the mandatory EXTRACTION-REVIEW gate.
     graph.add_conditional_edges(
         "cleanup_sandbox",
         route_after_cleanup,
-        {"blocked": "set_blocked", "proceed": "extraction_approval"},
+        {"blocked": "security_approval", "proceed": "extraction_approval"},
+    )
+    # The security gate resumes into either path based on the user's decision.
+    graph.add_conditional_edges(
+        "security_approval",
+        route_after_security,
+        {"override": "extraction_approval", "block": "set_blocked"},
     )
     graph.add_edge("set_blocked", END)
     # After the gate resumes, run or skip cloud_selector. NOTE: this skip is an

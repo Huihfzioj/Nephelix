@@ -93,7 +93,7 @@ const OrgTab: React.FC<{ onOrgChange: (org: Organization | null) => void }> = ({
   const [selectedOrg, setSelectedOrg] = useState<Organization | null>(null);
   const [members, setMembers]         = useState<OrgMember[]>([]);
 
-  const { data: orgs, loading: orgsLoading, error: orgsError, refresh: refreshOrgs } =
+  const { data: orgs, loading: orgsLoading, refresh: refreshOrgs } =
     useAsync(() => api.listMyOrgs(), []);
 
   const [createForm, setCreateForm] = useState({ name: '', slug: '' });

@@ -22,8 +22,10 @@ import type {
 } from '@/api/client';
 
 // Shared security-findings UI — used by both the Security Analysis page
-// (read-only) and the pipeline's Source Code Analysis step (interactive:
-// pass the action props to enable Approve / Decline / Acknowledge).
+// (read-only) and the pipeline's Source Code Analysis step. Fixable findings
+// are interactive (Approve / Decline via the action props); unfixable findings
+// are informational only — the continue/block decision is made at the security
+// gate, not per finding.
 
 // A finding plus a stable per-render key (filtering/sorting/paging shuffle
 // order, so React keys and the expanded-row id must not depend on position).
@@ -195,10 +197,9 @@ export const FindingsSection: React.FC<{
   actionState?: Record<string, FindingAction>;
   onApprove?: (key: string) => void;
   onDecline?: (key: string) => void;
-  onAcknowledge?: (key: string) => void;
 }> = ({
   title, kind, findings, expandedId, setExpandedId,
-  actionState, onApprove, onDecline, onAcknowledge,
+  actionState, onApprove, onDecline,
 }) => {
   const [tool, setTool] = useState('');
   const [severity, setSeverity] = useState('');
@@ -305,8 +306,6 @@ export const FindingsSection: React.FC<{
                 finding={f}
                 expanded={expanded}
                 onToggle={toggle}
-                action={action}
-                onAcknowledge={onAcknowledge ? () => onAcknowledge(f.__key) : undefined}
               />
             ) : (
               <FixableCard
@@ -467,16 +466,11 @@ const UnfixableCard: React.FC<{
   finding: SecurityScanFinding;
   expanded: boolean;
   onToggle: () => void;
-  action?: FindingAction;
-  onAcknowledge?: () => void;
-}> = ({ finding, expanded, onToggle, action = 'pending', onAcknowledge }) => {
-  const interactive = !!onAcknowledge;
-  const acknowledged = action === 'acknowledged';
-
+}> = ({ finding, expanded, onToggle }) => {
+  // Unfixable findings are informational only — there's no per-finding action.
+  // The decision (continue vs block) is made once at the security gate.
   return (
-    <div className={`rounded-xl border p-4 transition-all ${
-      acknowledged ? 'border-gray-200 bg-gray-50' : 'border-gray-200'
-    }`}>
+    <div className="rounded-xl border border-gray-200 p-4 transition-all">
       <div className="flex items-center justify-between cursor-pointer" onClick={onToggle}>
         <div className="flex items-center gap-3">
           <span className={`px-2 py-0.5 rounded-full text-xs font-semibold border ${severityColor[finding.severity]}`}>
@@ -490,14 +484,9 @@ const UnfixableCard: React.FC<{
             </p>
           </div>
         </div>
-        <div className="flex items-center gap-2">
-          {interactive && acknowledged && (
-            <span className="text-xs font-medium text-gray-500">✓ Acknowledged</span>
-          )}
-          {expanded
-            ? <ChevronUp className="w-4 h-4 text-gray-400" />
-            : <ChevronDown className="w-4 h-4 text-gray-400" />}
-        </div>
+        {expanded
+          ? <ChevronUp className="w-4 h-4 text-gray-400" />
+          : <ChevronDown className="w-4 h-4 text-gray-400" />}
       </div>
 
       {expanded && (
@@ -517,16 +506,6 @@ const UnfixableCard: React.FC<{
             <p className="text-xs text-muted-foreground">
               Location: {finding.file}{finding.line ? `:${finding.line}` : ''}
             </p>
-          )}
-
-          {interactive && !acknowledged && (
-            <button
-              onClick={(e) => { e.stopPropagation(); onAcknowledge?.(); }}
-              className="mt-1 px-4 py-2 rounded-lg text-sm font-medium bg-gray-100
-                text-foreground hover:bg-gray-200"
-            >
-              Acknowledge
-            </button>
           )}
         </div>
       )}

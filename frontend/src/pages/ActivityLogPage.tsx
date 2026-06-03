@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { History, RefreshCw } from 'lucide-react';
 import { listAuditLog, AuditLogEntry } from '../api/auditLogApi';
 

@@ -16,8 +16,10 @@ import { apiClient, PipelineStatusResponse } from '@/api/client';
 export type PipelineUiStage =
   | 'queued'
   | 'analyzing'                       // code_intelligence / source_security_scan / cleanup / cloud_selector
+  | 'awaiting_security_approval'      // source-security compliance failed (Step 2 gate)
+  | 'awaiting_extraction_approval'    // paused at the extraction-review gate (Step 3, phase 1)
   | 'proposing_architecture'          // architecture_proposer running
-  | 'awaiting_architecture_approval'  // paused at Step-3 gate
+  | 'awaiting_architecture_approval'  // paused at the architecture gate (Step 3, phase 2)
   | 'generating_iac'                  // iac_generator
   | 'iac_audit'                       // iac_security_scan
   | 'awaiting_approval'               // human_approval gate (Step 6)
@@ -31,6 +33,8 @@ export type PipelineUiStage =
  */
 function uiStageFromBackend(status: string, stage: string): PipelineUiStage {
   if (status === 'failed') return 'failed';
+  if (status === 'awaiting_security_approval') return 'awaiting_security_approval';
+  if (status === 'awaiting_extraction_approval') return 'awaiting_extraction_approval';
   if (status === 'awaiting_architecture_approval') return 'awaiting_architecture_approval';
   if (status === 'awaiting_approval') return 'awaiting_approval';
   if (status === 'completed') return 'completed';
@@ -73,15 +77,12 @@ export function usePipelineRun(runId: string | null | undefined): PipelineRunSna
       const next = await apiClient.getPipelineStatus(runId);
       setData(next);
       setError(null);
-      if (
-        next.status === 'completed' ||
-        next.status === 'failed' ||
-        next.status === 'awaiting_approval' ||
-        // Polling can stop at the architecture gate too — until the user
-        // submits a decision the state won't change, and Step 3 calls
-        // refetch() after POSTing to the approval endpoint.
-        next.status === 'awaiting_architecture_approval'
-      ) {
+      // Stop polling ONLY at truly terminal states. We deliberately keep
+      // polling at the approval gates: a single run can move gate → running
+      // → next gate within the same mounted step (e.g. Step 3 goes from the
+      // extraction gate to the architecture gate after the user validates),
+      // and stopping at the first gate would freeze the UI on the next one.
+      if (next.status === 'completed' || next.status === 'failed') {
         if (pollingRef.current) {
           window.clearInterval(pollingRef.current);
           pollingRef.current = null;

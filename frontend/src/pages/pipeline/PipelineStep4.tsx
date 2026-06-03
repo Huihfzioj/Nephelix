@@ -11,8 +11,48 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { AlertCircle, Check, ChevronRight, Loader2 } from 'lucide-react';
 import { CodeBlock } from '@/components/shared/CodeBlock';
-import { apiClient, TerraformResponse } from '@/api/client';
+import { apiClient, TerraformResponse, IacArtifactsResponse } from '@/api/client';
 import { usePipelineRun } from '@/hooks/usePipelineRun';
+
+/** A titled group of generated files with a tab per file. `language` and the
+ *  tab labels adapt to the artifact kind. Renders nothing when empty. */
+const FileGroup: React.FC<{
+  title: string;
+  files: Record<string, string>;
+  language: string;
+  /** Map a record key to the tab label (e.g. service → "service/Dockerfile"). */
+  labelFor?: (key: string) => string;
+}> = ({ title, files, language, labelFor }) => {
+  const names = Object.keys(files);
+  const [active, setActive] = useState<string>(names[0] ?? '');
+  if (names.length === 0) return null;
+  const current = files[active] !== undefined ? active : names[0];
+  return (
+    <div>
+      <h2 className="text-lg font-semibold text-foreground mb-4">{title}</h2>
+      <div className="flex gap-1 mb-4 flex-wrap">
+        {names.map((name) => (
+          <button
+            key={name}
+            onClick={() => setActive(name)}
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+              current === name
+                ? 'bg-accent/10 text-accent'
+                : 'text-muted-foreground hover:bg-gray-100'
+            }`}
+          >
+            {labelFor ? labelFor(name) : name}
+          </button>
+        ))}
+      </div>
+      <CodeBlock
+        code={files[current] || ''}
+        language={language}
+        fileName={labelFor ? labelFor(current) : current}
+      />
+    </div>
+  );
+};
 
 const PipelineStep4: React.FC = () => {
   const navigate = useNavigate();
@@ -22,48 +62,72 @@ const PipelineStep4: React.FC = () => {
   const [tfFiles, setTfFiles] = useState<Record<string, string> | null>(null);
   const [activeFile, setActiveFile] = useState<string>('main.tf');
   const [fetchError, setFetchError] = useState<string | null>(null);
-  const [fetching, setFetching] = useState(false);
+  // Container / orchestration artifacts (Dockerfiles, K8s manifests, Helm).
+  const [artifacts, setArtifacts] = useState<IacArtifactsResponse | null>(null);
+  // Guards against overlapping fetches across rapid poll ticks.
+  const fetchInFlight = React.useRef(false);
 
   useEffect(() => { window.scrollTo(0, 0); }, []);
 
-  // The terraform endpoint only returns once iac_generator has finished —
-  // the backend gates it on status in {completed, awaiting_approval, blocked}.
-  // We poll the status hook for the gating signal, then fetch ONCE on
-  // transition into a ready state.
+  // The IaC deliverables exist on disk the moment `iac_generator` finishes —
+  // which is BEFORE the run reaches the approval gate. So we treat them as
+  // ready once the pipeline stage has advanced to (or past) iac_security_scan,
+  // rather than waiting for a terminal/approval status. This keeps Step 4 from
+  // sitting on "Generating Terraform" through the slow iac_security_scan /
+  // finops stages. The backend serves the files whenever they exist.
+  const POST_IAC_STAGES = useMemo(
+    () => new Set(['iac_generator', 'iac_security_scan', 'finops', 'human_approval', 'observability', 'done']),
+    [],
+  );
   const tfReady = useMemo(() => {
     if (!runData) return false;
-    return ['completed', 'awaiting_approval', 'blocked', 'resuming'].includes(runData.status);
-  }, [runData]);
+    if (['completed', 'awaiting_approval', 'blocked', 'resuming'].includes(runData.status)) return true;
+    return POST_IAC_STAGES.has(runData.stage || '');
+  }, [runData, POST_IAC_STAGES]);
 
+  // Fetch on each poll tick (keyed on stage/status) until the files arrive.
+  // A 409 means "generated soon, not yet" — we keep polling without surfacing
+  // an error; any other failure is shown.
   useEffect(() => {
-    if (!runId || !tfReady || tfFiles || fetching) return;
-    setFetching(true);
+    if (!runId || !tfReady || tfFiles || fetchInFlight.current) return;
+    fetchInFlight.current = true;
     apiClient
       .getTerraform(runId)
       .then((res: TerraformResponse & { files?: Record<string, string> }) => {
-        // Backend returns `files: {filename: content}` AND a back-compat
-        // `terraform` concatenation.  Prefer the per-file map.
         if (res.files && Object.keys(res.files).length > 0) {
           setTfFiles(res.files);
-          setActiveFile(
-            res.files['main.tf'] ? 'main.tf' : Object.keys(res.files)[0],
-          );
+          setActiveFile(res.files['main.tf'] ? 'main.tf' : Object.keys(res.files)[0]);
+          setFetchError(null);
         } else if (res.terraform) {
           setTfFiles({ 'main.tf': res.terraform });
           setActiveFile('main.tf');
-        } else {
-          setFetchError('No Terraform files returned.');
+          setFetchError(null);
         }
       })
-      .catch((err) => {
-        setFetchError(
-          err instanceof Error
-            ? err.message
-            : 'Failed to fetch generated Terraform.',
-        );
+      .catch((err: unknown) => {
+        const status = (err as { response?: { status?: number } })?.response?.status;
+        if (status === 409) {
+          // Not generated yet — stay quiet and retry on the next poll.
+          setFetchError(null);
+        } else {
+          setFetchError(err instanceof Error ? err.message : 'Failed to fetch generated Terraform.');
+        }
       })
-      .finally(() => setFetching(false));
-  }, [runId, tfReady, tfFiles, fetching]);
+      .finally(() => { fetchInFlight.current = false; });
+
+    // Best-effort: the container/orchestration artifacts are independent of
+    // Terraform; a failure here never blocks the Terraform view.
+    apiClient
+      .getIacArtifacts(runId)
+      .then((res) => {
+        if (Object.keys(res.dockerfiles || {}).length
+            || Object.keys(res.k8s_manifests || {}).length
+            || Object.keys(res.helm_chart || {}).length) {
+          setArtifacts(res);
+        }
+      })
+      .catch(() => { /* non-fatal — section simply won't render */ });
+  }, [runId, tfReady, tfFiles, runData?.stage, runData?.status]);
 
   // ── Orphan / loading guards ───────────────────────────────────────────────
   if (!runId) {
@@ -106,9 +170,9 @@ const PipelineStep4: React.FC = () => {
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-bold text-foreground">Terraform Generation</h1>
+        <h1 className="text-2xl font-bold text-foreground">Infrastructure as Code</h1>
         <p className="text-sm text-muted-foreground mt-1">
-          Infrastructure as Code generated for run <span className="font-mono text-xs">{runId.slice(0, 8)}</span>
+          Terraform, Dockerfiles &amp; Kubernetes manifests generated for run <span className="font-mono text-xs">{runId.slice(0, 8)}</span>
         </p>
       </div>
 
@@ -157,6 +221,30 @@ const PipelineStep4: React.FC = () => {
             code={tfFiles[activeFile] || ''}
             language="hcl"
             fileName={activeFile}
+          />
+        </div>
+      )}
+
+      {showCode && artifacts &&
+        (Object.keys(artifacts.dockerfiles || {}).length > 0 ||
+         Object.keys(artifacts.k8s_manifests || {}).length > 0 ||
+         Object.keys(artifacts.helm_chart || {}).length > 0) && (
+        <div className="border-t border-gray-200 pt-6 space-y-8">
+          <FileGroup
+            title="Generated Dockerfiles"
+            files={artifacts.dockerfiles || {}}
+            language="dockerfile"
+            labelFor={(svc) => `${svc}/Dockerfile`}
+          />
+          <FileGroup
+            title="Generated Kubernetes Manifests"
+            files={artifacts.k8s_manifests || {}}
+            language="yaml"
+          />
+          <FileGroup
+            title="Generated Helm Chart"
+            files={artifacts.helm_chart || {}}
+            language="yaml"
           />
         </div>
       )}

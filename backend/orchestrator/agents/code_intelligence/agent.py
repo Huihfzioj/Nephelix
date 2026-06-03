@@ -1,4 +1,5 @@
 ﻿import base64
+import contextlib
 import gzip
 import zlib
 import os
@@ -1148,6 +1149,29 @@ class CodeIntelligenceAgent(BaseAgent):
         repo_url = state.repo_url
         vcs = GitHubAdapter(settings.GITHUB_TOKEN)
 
+        # Reuse the container `setup_sandbox` already cloned (stored in the
+        # registry by run_id) instead of opening a SECOND sandbox here — that
+        # redundant clone + container spin-up was the main reason this node was
+        # slow, which delayed the downstream security gate. We point THIS fresh
+        # adapter at the existing container (a separate object, so concurrent
+        # execs stay thread-safe — this node runs in parallel with
+        # source_security_scan); `cleanup_sandbox` still owns teardown, so we
+        # use a no-op context here instead of `vcs.sandbox(...)`.
+        from backend.shared.sandbox_registry import get_sandbox
+        _shared = get_sandbox(state.run_id)
+        if (_shared is not None
+                and getattr(_shared, "clone_succeeded", False)
+                and getattr(_shared, "container_name", None)):
+            vcs.container_name  = _shared.container_name
+            vcs.clone_succeeded = True
+            sandbox_cm = contextlib.nullcontext()
+            logger.info("[code_intelligence] reusing shared sandbox (container=%s) "
+                        "— skipping redundant clone", vcs.container_name)
+        else:
+            # No shared sandbox (e.g. standalone invocation) — fall back to
+            # opening (and tearing down) our own.
+            sandbox_cm = vcs.sandbox(repo_url, settings.GITHUB_TOKEN)
+
         # ── Repo metadata ─────────────────────────────────────────────────────
         prefetched_meta: dict[str, Any] = {
             "name": "", "description": "", "default_branch": "",
@@ -1175,7 +1199,7 @@ class CodeIntelligenceAgent(BaseAgent):
 
         all_tools = build_tools(repo_url, vcs)
 
-        async with vcs.sandbox(repo_url, settings.GITHUB_TOKEN) as _:
+        async with sandbox_cm:
             prefetched_deterministic = await self._prefetch_deterministic_inputs(all_tools)
 
             structural_skeleton = {
@@ -2116,14 +2140,30 @@ class CodeIntelligenceAgent(BaseAgent):
             # determinism.
 
             async def _find_any(args: list[str], timeout: int = 15) -> bool:
-                """True if `find ARGS` produces any stdout (i.e. matches)."""
+                """True if `find`/`ls ARGS` actually matched a path.
+
+                CRITICAL: ACI `exec` returns a COMBINED PTY stream (stdout+stderr)
+                and hardcodes exit_code=0, so a failed `ls`/`find` writes its error
+                ("ls: cannot access …: No such file or directory") into stdout —
+                which a naive `bool(stdout.strip())` would count as a match,
+                spuriously flipping has_compose / has_kubernetes_manifests / etc.
+                to True on repos that ship none of them.
+
+                A genuine hit emits an absolute path line under `/repo/`; error
+                lines start with the tool name (`ls:`, `find:`). So we only accept
+                a line that, after stripping ANSI, starts with `/repo/`.
+                """
                 try:
                     res = await loop.run_in_executor(
                         None, lambda: vcs.exec(args, timeout=timeout),
                     )
-                    return bool((res.stdout or "").strip())
                 except Exception:
                     return False
+                for line in (res.stdout or "").splitlines():
+                    s = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", line).strip()
+                    if s.startswith("/repo/"):
+                        return True
+                return False
 
             # ── Helm: any Chart.yaml anywhere in the repo ──────────────────
             has_helm_chart = await _find_any(
