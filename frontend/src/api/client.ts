@@ -18,7 +18,6 @@ export interface PipelineRunSummary {
   stage: string;
   progress: number;
   cloud_provider: string;
-  policy_profile: string;
   org_id?: string | null;
   user_id: string;
   cost_estimate?: number | null;
@@ -43,6 +42,10 @@ export interface PipelineStatusResponse {
   repo_url?: string | null;
   // status vocabulary:
   //   pending / running / completed / failed / blocked
+  //   awaiting_security_approval     — source-security compliance FAILED; the
+  //                                    user overrides (continue) or blocks
+  //   awaiting_extraction_approval   — paused after code_intelligence (verify
+  //                                    extracted facts) BEFORE cloud/proposal
   //   awaiting_architecture_approval — paused after architecture_proposer
   //   awaiting_approval               — paused at human_approval gate (post-IaC)
   status: string;
@@ -64,7 +67,28 @@ export interface PipelineStatusResponse {
   // The architecture_proposer's frozen DeploymentArchitecture.  Lets
   // Step 3 of the wizard render the locked decisions for user review.
   proposed_architecture?: Record<string, unknown> | null;
+  // FinOps outputs (produced by the finops node, just BEFORE the deploy gate):
+  // `iac_cost_estimate` is the Infracost breakdown of the generated Terraform
+  // (projected monthly cost, diff vs last run, budget status, top cost drivers,
+  // recommendations, markdown report). `finops_reports` is best-effort current
+  // spend on connected accounts. Step 6 renders these to inform the deploy
+  // decision.
+  iac_cost_estimate?: Record<string, unknown> | null;
+  finops_reports?: Record<string, unknown>[] | null;
+  // False for an ORPHANED run (left non-terminal by a previous server session
+  // whose in-memory checkpoint is gone) — it can be viewed but not continued.
+  resumable?: boolean;
+  // Generated artifacts persisted to blob storage (shown even when the run
+  // can't be resumed). `artifact_count > 0` ⇒ fetch them via getRunArtifacts.
+  artifact_count?: number;
+  artifacts_blob_prefix?: string | null;
   error?: string;
+}
+
+export interface RunArtifactsResponse {
+  run_id: string;
+  files: Record<string, string>;
+  count: number;
 }
 
 /** Pydantic-serialised `ArchitectureReport`. */
@@ -327,6 +351,15 @@ export interface TerraformResponse {
   terraform: string;
 }
 
+/** Generated container/orchestration artifacts grouped by kind.
+ *  `dockerfiles` is keyed by service name; the others by filename. */
+export interface IacArtifactsResponse {
+  run_id: string;
+  dockerfiles: Record<string, string>;
+  k8s_manifests: Record<string, string>;
+  helm_chart: Record<string, string>;
+}
+
 /** Per-service edits — undefined fields are left unchanged on the backend. */
 export interface ServiceEditPayload {
   name: string;
@@ -343,12 +376,32 @@ export interface ExternalServiceEditPayload {
   subtype?: string;
 }
 
+/** Operator edits to a single ingress route's TLS / auth posture. */
+export interface IngressRouteEditPayload {
+  path: string;
+  service_name: string;
+  tls_enabled?: boolean;
+  auth_required?: boolean;
+}
+
+/** Operator edits to a single service's workload sizing. */
+export interface WorkloadProfileEditPayload {
+  service_name: string;
+  recommended_replicas?: number;
+  recommended_cpu?: string;
+  recommended_memory?: string;
+}
+
 /** Operator edits to the report's key generation fields, applied on approval. */
 export interface ReportEditsPayload {
   services?: ServiceEditPayload[];
   secret_env_vars?: string[];
   config_env_vars?: string[];
   external_services?: ExternalServiceEditPayload[];
+  ingress_routes?: IngressRouteEditPayload[];
+  workload_profiles?: WorkloadProfileEditPayload[];
+  /** Managed-vs-external choice per data dependency name. */
+  data_service_modes?: Record<string, string>;
   min_cpu?: string;
   min_memory?: string;
   min_replicas?: number;
@@ -461,11 +514,29 @@ class ApiClient {
     );
   }
 
-  async startPipeline(repoUrl: string, cloudProvider = 'aws'): Promise<PipelineResponse> {
-    const response = await this.instance.post<PipelineResponse>('/pipeline/run', {
+  async startPipeline(
+    repoUrl: string,
+    opts: {
+      // 'auto' (or omitted) → backend leaves preferred_cloud None so the
+      // cloud_selector infers it; a concrete value pins the cloud.
+      cloudProvider?: string;
+      // IDs of the org's custom OPA policies the user selected to enforce
+      // (obligatory + ticked optional/user). The iac_security agent evaluates
+      // exactly these, scoped to the run's org_id + provider.
+      customPolicies?: string[];
+      orgId?: string | null;
+      userId?: string | null;
+    } = {},
+  ): Promise<PipelineResponse> {
+    const body: Record<string, unknown> = {
       repo_url: repoUrl,
-      cloud_provider: cloudProvider,
-    });
+      // Always send (incl. 'auto'); backend maps an unknown value → infer.
+      cloud_provider: opts.cloudProvider || 'auto',
+    };
+    if (opts.customPolicies?.length) body.custom_policies = opts.customPolicies;
+    if (opts.orgId) body.org_id = opts.orgId;
+    if (opts.userId) body.user_id = opts.userId;
+    const response = await this.instance.post<PipelineResponse>('/pipeline/run', body);
     return response.data;
   }
 
@@ -494,15 +565,63 @@ class ApiClient {
     return response.data;
   }
 
+  /** Fetch the run's generated Dockerfiles / K8s manifests / Helm chart,
+   *  grouped by kind. Live capture with a blob-storage fallback for old runs. */
+  async getIacArtifacts(runId: string): Promise<IacArtifactsResponse> {
+    const response = await this.instance.get<IacArtifactsResponse>(`/pipeline/iac-artifacts/${runId}`);
+    return response.data;
+  }
+
+  /** Fetch a run's persisted artifacts from blob storage ({filename: content}).
+   *  Works for old runs whose local workspace is gone. */
+  async getRunArtifacts(runId: string): Promise<RunArtifactsResponse> {
+    const response = await this.instance.get<RunArtifactsResponse>(`/pipeline/artifacts/${runId}`);
+    return response.data;
+  }
+
   async approvePipeline(runId: string, payload: ApprovalPayload): Promise<Record<string, unknown>> {
     const response = await this.instance.post(`/pipeline/approval/${runId}`, payload);
     return response.data;
   }
 
   /**
-   * Approve or reject the proposed architecture at Step 3 of the wizard.
-   * On approval the backend resumes the tail pipeline (artifact_generator
-   * → iac_generator → … → finops); on rejection the run is cancelled.
+   * Decide a run paused at the SECURITY gate (source-security compliance
+   * failed). `approved: true` overrides and continues; `approved: false`
+   * follows the recommendation and blocks the run.
+   */
+  async approveSecurity(
+    runId: string,
+    payload: ApprovalPayload,
+  ): Promise<Record<string, unknown>> {
+    const response = await this.instance.post(
+      `/pipeline/security-approval/${runId}`,
+      payload,
+    );
+    return response.data;
+  }
+
+  /**
+   * Approve or reject the EXTRACTED analysis at the first gate (verify the
+   * code_intelligence facts before cloud selection + proposal). On approval
+   * the backend applies report_edits + confirmed_saas, then resumes into
+   * cloud_selector → architecture_proposer (which pauses at the architecture
+   * gate). On rejection the run is cancelled.
+   */
+  async approveExtraction(
+    runId: string,
+    payload: ApprovalPayload,
+  ): Promise<Record<string, unknown>> {
+    const response = await this.instance.post(
+      `/pipeline/extraction-approval/${runId}`,
+      payload,
+    );
+    return response.data;
+  }
+
+  /**
+   * Approve or reject the proposed deployment architecture at the second
+   * gate. On approval the backend resumes (artifact_generator → iac_generator
+   * → … → finops); on rejection the run is cancelled.
    */
   async approveArchitecture(
     runId: string,
@@ -520,13 +639,9 @@ class ApiClient {
     return response.data;
   }
 
-  async startSecurityScan(
-    repoUrl: string,
-    policyProfile = 'standard',
-  ): Promise<SecurityScanRunResponse> {
+  async startSecurityScan(repoUrl: string): Promise<SecurityScanRunResponse> {
     const response = await this.instance.post<SecurityScanRunResponse>('/security-scan/run', {
       repo_url: repoUrl,
-      policy_profile: policyProfile,
     });
     return response.data;
   }

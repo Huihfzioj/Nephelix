@@ -96,15 +96,19 @@ async def _run_scan(scan_id: str, repo_url: str) -> None:
         # `with` block holds the reference for the whole scan and runs the
         # real cleanup via the context manager's __aexit__ on exit.
         async with vcs.sandbox(repo_url, settings.GITHUB_TOKEN) as sandbox:
+            from backend.shared.sandbox_registry import set_sandbox, pop_sandbox
+            set_sandbox(scan_id, sandbox)
             state = PipelineState(
                 run_id=scan_id,
                 user_id="api_user",
                 repo_url=repo_url,
-                vcs_adapter=sandbox,
                 config=PipelineConfig(),
             )
             agent = SourceSecurityScanAgent()
-            result = await agent._execute(state)
+            try:
+                result = await agent._execute(state)
+            finally:
+                pop_sandbox(scan_id)
 
         report = result.get("source_security_report")
         findings = list(report.findings) if report else []

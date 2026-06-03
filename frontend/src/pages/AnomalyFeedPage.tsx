@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Activity, BellOff, CheckCircle, XCircle, RefreshCw, History } from 'lucide-react';
 import { listPersonalCloudAccounts } from '../api/settingsApi';

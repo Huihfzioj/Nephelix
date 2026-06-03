@@ -8,12 +8,12 @@ import {
 import { ServiceGraphVisualization } from '@/components/graphs/ServiceGraphVisualization';
 import { useAppStore } from '@/store/appStore';
 import { StatusBadge } from '@/components/shared/StatusBadge';
-import { useToast } from '@/hooks/use-toast';
 import { SandboxAnimation } from '@/components/shared/SandboxAnimation';
 import { usePipelineRun } from '@/hooks/usePipelineRun';
 import { apiClient } from '@/api/client';
 import type {
   ReportEditsPayload, ServiceEditPayload, ExternalServiceEditPayload,
+  IngressRouteEditPayload, WorkloadProfileEditPayload,
 } from '@/api/client';
 
 // Deployable ServiceKind values offered in the per-service "kind" selector.
@@ -26,7 +26,6 @@ const SERVICE_KIND_OPTIONS = [
 const PipelineStep3: React.FC = () => {
   const navigate = useNavigate();
   const { runId } = useParams<{ runId: string }>();
-  const { toast } = useToast();
   const { data: runData, loading: runLoading, error: runError, refetch } = usePipelineRun(runId);
   const { setSelectedService, showExternalServices, setShowExternalServices } = useAppStore();
   const [showSandboxDestruction, setShowSandboxDestruction] = useState(false);
@@ -65,7 +64,17 @@ const PipelineStep3: React.FC = () => {
   const [envBucket, setEnvBucket] = useState<Record<string, 'secret' | 'config'>>({});
   const [extSvcEdits, setExtSvcEdits] = useState<ExternalServiceEditPayload[]>([]);
   const [scaling, setScaling] = useState<ScalingState | null>(null);
+  // Editor 1 — ingress route TLS/auth, keyed by `${path} ${service_name}`.
+  type IngressEditState = { tls_enabled: boolean; auth_required: boolean };
+  const [ingressEdits, setIngressEdits] = useState<Record<string, IngressEditState>>({});
+  // Editor 2 — workload sizing, keyed by service_name.
+  type WorkloadEditState = { replicas: string; cpu: string; memory: string };
+  const [workloadEdits, setWorkloadEdits] = useState<Record<string, WorkloadEditState>>({});
+  // Editor 3 — managed-vs-external choice, keyed by data dependency name.
+  const [dbModes, setDbModes] = useState<Record<string, 'managed' | 'external'>>({});
   const editSeededRef = React.useRef(false);
+
+  const ingressKey = (path: string, svc: string) => `${path} ${svc}`;
 
   useEffect(() => { window.scrollTo(0, 0); }, []);
 
@@ -117,6 +126,33 @@ const PipelineStep3: React.FC = () => {
     setExtSvcEdits((report.external_services ?? []).map((e) => ({
       type: String(e.type), name: e.name, subtype: e.subtype ?? '',
     })));
+    // Editor 1 — ingress TLS/auth.
+    const seedIngress: Record<string, IngressEditState> = {};
+    for (const r of report.ingress_routes ?? []) {
+      seedIngress[ingressKey(r.path, r.service_name)] = {
+        tls_enabled: Boolean(r.tls_enabled),
+        auth_required: Boolean(r.auth_required),
+      };
+    }
+    setIngressEdits(seedIngress);
+    // Editor 2 — workload sizing.
+    const seedWorkloads: Record<string, WorkloadEditState> = {};
+    for (const p of report.services_workload_profiles ?? []) {
+      seedWorkloads[p.service_name] = {
+        replicas: p.recommended_replicas != null ? String(p.recommended_replicas) : '',
+        cpu: p.recommended_cpu ?? '',
+        memory: p.recommended_memory ?? '',
+      };
+    }
+    setWorkloadEdits(seedWorkloads);
+    // Editor 3 — managed-vs-external per data dependency (default managed).
+    const seedModes: Record<string, 'managed' | 'external'> = {};
+    const existingModes = (report.data_service_modes ?? {}) as Record<string, string>;
+    for (const e of report.external_services ?? []) {
+      const m = existingModes[e.name];
+      seedModes[e.name] = m === 'external' ? 'external' : 'managed';
+    }
+    setDbModes(seedModes);
     setScaling({
       min_cpu: report.min_cpu ?? '',
       min_memory: report.min_memory ?? '',
@@ -263,10 +299,19 @@ const PipelineStep3: React.FC = () => {
   // report is available — otherwise we render a clear waiting / error
   // banner so the user knows the data isn't ready yet (no placeholders).
   const showContent = analysis !== null;
-  // True iff the backend has paused at the architecture-approval gate.
-  // Step 3's Approve / Reject buttons only act when this is true.
-  const atGate = runData?.status === 'awaiting_architecture_approval'
+  // Step 3 drives BOTH pre-IaC gates in sequence:
+  //   1. extraction gate  — verify the extracted facts (architecture_report);
+  //      approving applies report_edits + confirmed_saas, then the pipeline
+  //      runs cloud_selector + architecture_proposer.
+  //   2. architecture gate — approve the proposed deployment design
+  //      (proposed_architecture); approving resumes into IaC generation.
+  const extractionGate = runData?.status === 'awaiting_extraction_approval'
     && decision === 'pending';
+  const architectureGate = runData?.status === 'awaiting_architecture_approval'
+    && decision === 'pending';
+  const atGate = extractionGate || architectureGate;
+  const proposedArchitecture = (runData?.proposed_architecture ?? null) as
+    Record<string, unknown> | null;
 
   // Diff the edit state against the original report → minimal report_edits
   // patch.  Only fields the operator actually changed are included, so
@@ -323,6 +368,48 @@ const PipelineStep3: React.FC = () => {
       edits.external_services = extSvcEdits;
     }
 
+    // Editor 1 — ingress TLS/auth diff (per route).
+    const ingressPatch: IngressRouteEditPayload[] = [];
+    for (const r of report.ingress_routes ?? []) {
+      const e = ingressEdits[ingressKey(r.path, r.service_name)];
+      if (!e) continue;
+      const patch: IngressRouteEditPayload = { path: r.path, service_name: r.service_name };
+      let dirty = false;
+      if (e.tls_enabled !== Boolean(r.tls_enabled)) { patch.tls_enabled = e.tls_enabled; dirty = true; }
+      if (e.auth_required !== Boolean(r.auth_required)) { patch.auth_required = e.auth_required; dirty = true; }
+      if (dirty) ingressPatch.push(patch);
+    }
+    if (ingressPatch.length) edits.ingress_routes = ingressPatch;
+
+    // Editor 2 — workload sizing diff (per service).
+    const workloadPatch: WorkloadProfileEditPayload[] = [];
+    for (const p of report.services_workload_profiles ?? []) {
+      const e = workloadEdits[p.service_name];
+      if (!e) continue;
+      const patch: WorkloadProfileEditPayload = { service_name: p.service_name };
+      let dirty = false;
+      const origRep = p.recommended_replicas != null ? String(p.recommended_replicas) : '';
+      if (e.replicas !== origRep && e.replicas !== '') {
+        const n = parseInt(e.replicas, 10);
+        if (!Number.isNaN(n)) { patch.recommended_replicas = n; dirty = true; }
+      }
+      if (e.cpu !== (p.recommended_cpu ?? '')) { patch.recommended_cpu = e.cpu; dirty = true; }
+      if (e.memory !== (p.recommended_memory ?? '')) { patch.recommended_memory = e.memory; dirty = true; }
+      if (dirty) workloadPatch.push(patch);
+    }
+    if (workloadPatch.length) edits.workload_profiles = workloadPatch;
+
+    // Editor 3 — managed-vs-external choice diff.
+    const existingModes = (report.data_service_modes ?? {}) as Record<string, string>;
+    const modesPatch: Record<string, string> = {};
+    let modesDirty = false;
+    for (const [name, mode] of Object.entries(dbModes)) {
+      modesPatch[name] = mode;
+      const orig = existingModes[name] === 'external' ? 'external' : 'managed';
+      if (mode !== orig) modesDirty = true;
+    }
+    if (modesDirty) edits.data_service_modes = modesPatch;
+
     // Scaling diffs.
     if (scaling) {
       if (scaling.min_cpu !== (report.min_cpu ?? '')) edits.min_cpu = scaling.min_cpu;
@@ -358,22 +445,36 @@ const PipelineStep3: React.FC = () => {
     setApprovalError(null);
     setApproving(true);
     try {
-      await apiClient.approveArchitecture(runId, {
-        approved,
-        comment: '',
-        // Only meaningful on approval — the backend promotes these
-        // confirmed SaaS into external_services before resuming.
-        confirmed_saas: approved ? Array.from(confirmedSaas) : [],
-        // Operator edits to key generation fields (save-on-approve).
-        report_edits: approved ? buildReportEdits() : undefined,
-      });
-      setDecision(approved ? 'approved' : 'rejected');
-      await refetch();
-      if (approved) {
-        // Tail pipeline (artifact_generator → finops) resumes server-side;
-        // navigate to Step 4 where the user will see the terraform appear
-        // as iac_generator finishes.
-        navigate(`/pipeline/${runId}/terraform`);
+      if (extractionGate) {
+        // Phase 1: verify the extracted analysis. Edits + confirmed SaaS are
+        // applied here, BEFORE cloud selection / proposal.
+        await apiClient.approveExtraction(runId, {
+          approved,
+          comment: '',
+          confirmed_saas: approved ? Array.from(confirmedSaas) : [],
+          report_edits: approved ? buildReportEdits() : undefined,
+        });
+        if (approved) {
+          // Stay on Step 3 — the pipeline now runs cloud_selector +
+          // architecture_proposer and pauses at the architecture gate, which
+          // this same step handles (phase 2). Keep `decision` pending so the
+          // phase-2 buttons unlock when that gate is reached.
+          await refetch();
+        } else {
+          setDecision('rejected');
+          await refetch();
+        }
+      } else if (architectureGate) {
+        // Phase 2: approve the proposed deployment architecture. Edits were
+        // already applied at the extraction gate, so this is a plain decision.
+        await apiClient.approveArchitecture(runId, { approved, comment: '' });
+        setDecision(approved ? 'approved' : 'rejected');
+        await refetch();
+        if (approved) {
+          // Resumes into IaC generation server-side; Step 4 shows the
+          // terraform appear as iac_generator finishes.
+          navigate(`/pipeline/${runId}/terraform`);
+        }
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to submit decision.';
@@ -810,17 +911,48 @@ const PipelineStep3: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody>
-                    {report.services_workload_profiles.map(p => (
+                    {report.services_workload_profiles.map(p => {
+                      const we = workloadEdits[p.service_name];
+                      const editable = extractionGate && we;
+                      return (
                       <tr key={p.service_name} className="border-b border-gray-100">
                         <Td className="font-medium">{p.service_name}</Td>
                         <Td>{p.workload_type || '—'}</Td>
-                        <Td>{p.recommended_replicas ?? '—'}</Td>
-                        <Td className="font-mono">{p.recommended_cpu || '—'}</Td>
-                        <Td className="font-mono">{p.recommended_memory || '—'}</Td>
+                        <Td>
+                          {editable ? (
+                            <input type="number" min={0}
+                              className="w-16 px-2 py-1 border border-gray-300 rounded text-sm"
+                              value={we.replicas}
+                              onChange={(ev) => setWorkloadEdits((prev) => ({
+                                ...prev, [p.service_name]: { ...prev[p.service_name], replicas: ev.target.value },
+                              }))} />
+                          ) : (p.recommended_replicas ?? '—')}
+                        </Td>
+                        <Td className="font-mono">
+                          {editable ? (
+                            <input
+                              className="w-20 px-2 py-1 border border-gray-300 rounded text-sm font-mono"
+                              value={we.cpu}
+                              onChange={(ev) => setWorkloadEdits((prev) => ({
+                                ...prev, [p.service_name]: { ...prev[p.service_name], cpu: ev.target.value },
+                              }))} />
+                          ) : (p.recommended_cpu || '—')}
+                        </Td>
+                        <Td className="font-mono">
+                          {editable ? (
+                            <input
+                              className="w-20 px-2 py-1 border border-gray-300 rounded text-sm font-mono"
+                              value={we.memory}
+                              onChange={(ev) => setWorkloadEdits((prev) => ({
+                                ...prev, [p.service_name]: { ...prev[p.service_name], memory: ev.target.value },
+                              }))} />
+                          ) : (p.recommended_memory || '—')}
+                        </Td>
                         <Td>{p.estimated_qps ? p.estimated_qps.toFixed(1) : '—'}</Td>
                         <Td>{p.is_hot_path ? <Pill text="hot" tone="warn" /> : '—'}</Td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -842,16 +974,43 @@ const PipelineStep3: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody>
-                    {report.ingress_routes.map((r, i) => (
+                    {report.ingress_routes.map((r, i) => {
+                      const k = ingressKey(r.path, r.service_name);
+                      const ie = ingressEdits[k];
+                      const editable = extractionGate && ie;
+                      return (
                       <tr key={i} className="border-b border-gray-100">
                         <Td className="font-mono">{r.path}</Td>
                         <Td>{r.service_name}</Td>
                         <Td>{r.service_port}</Td>
                         <Td>{(r.protocols || []).join(', ')}</Td>
-                        <Td>{r.tls_enabled ? <Pill text="TLS" tone="ok" /> : '—'}</Td>
-                        <Td>{r.auth_required ? <Pill text="auth" tone="warn" /> : '—'}</Td>
+                        <Td>
+                          {editable ? (
+                            <label className="inline-flex items-center cursor-pointer">
+                              <input type="checkbox" className="sr-only peer"
+                                checked={ie.tls_enabled}
+                                onChange={(ev) => setIngressEdits((prev) => ({
+                                  ...prev, [k]: { ...prev[k], tls_enabled: ev.target.checked },
+                                }))} />
+                              <div className="w-9 h-5 bg-gray-200 peer-checked:bg-accent rounded-full peer peer-checked:after:translate-x-4 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all relative" />
+                            </label>
+                          ) : (r.tls_enabled ? <Pill text="TLS" tone="ok" /> : '—')}
+                        </Td>
+                        <Td>
+                          {editable ? (
+                            <label className="inline-flex items-center cursor-pointer">
+                              <input type="checkbox" className="sr-only peer"
+                                checked={ie.auth_required}
+                                onChange={(ev) => setIngressEdits((prev) => ({
+                                  ...prev, [k]: { ...prev[k], auth_required: ev.target.checked },
+                                }))} />
+                              <div className="w-9 h-5 bg-gray-200 peer-checked:bg-accent rounded-full peer peer-checked:after:translate-x-4 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all relative" />
+                            </label>
+                          ) : (r.auth_required ? <Pill text="auth" tone="warn" /> : '—')}
+                        </Td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -921,15 +1080,48 @@ const PipelineStep3: React.FC = () => {
               <h2 className="text-lg font-semibold text-foreground mb-4 flex items-center gap-2">
                 <Database className="w-5 h-5 text-accent" /> External Services
               </h2>
+              {extractionGate && (
+                <p className="text-xs text-muted-foreground mb-3">
+                  Choose per dependency whether the pipeline <strong>provisions a managed
+                  cloud service</strong> for it, or keeps it an <strong>external</strong>
+                  dependency (only its credentials are wired — nothing is provisioned).
+                </p>
+              )}
               <div className="flex flex-wrap gap-2">
-                {report.external_services.map((e, i) => (
+                {report.external_services.map((e, i) => {
+                  const mode = dbModes[e.name] ?? 'managed';
+                  return (
                   <div key={i} className="px-3 py-2 rounded-lg bg-gray-50 border border-gray-100">
                     <p className="text-sm font-medium text-foreground">{e.name}</p>
                     <p className="text-xs text-muted-foreground">
                       {e.type}{e.subtype ? ` · ${e.subtype}` : ''}{e.version ? ` · v${e.version}` : ''}
                     </p>
+                    {extractionGate ? (
+                      <div className="mt-2 inline-flex rounded-md border border-gray-200 overflow-hidden text-xs">
+                        {(['managed', 'external'] as const).map((m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            onClick={() => setDbModes((prev) => ({ ...prev, [e.name]: m }))}
+                            className={`px-2.5 py-1 transition-colors ${
+                              mode === m
+                                ? (m === 'managed' ? 'bg-accent text-white' : 'bg-orange-500 text-white')
+                                : 'bg-white text-gray-600 hover:bg-gray-50'
+                            }`}
+                          >
+                            {m === 'managed' ? 'Managed' : 'External'}
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-xs mt-1">
+                        <Pill text={mode === 'external' ? 'external' : 'managed'}
+                              tone={mode === 'external' ? 'warn' : 'ok'} />
+                      </p>
+                    )}
                   </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -1176,24 +1368,34 @@ const PipelineStep3: React.FC = () => {
             })()}
           </div>
 
-          {/* ── Architecture-approval gate UI ────────────────────────────
-              At the gate (status === 'awaiting_architecture_approval'):
-                • Buttons are enabled — Validate kicks off the tail
-                  pipeline server-side and navigates to Step 4.
-              Pipeline not at the gate yet:
-                • Banner explains the wizard is waiting for the pipeline
-                  to reach the gate, and buttons stay disabled. */}
-          {!atGate && decision === 'pending' && runData?.status !== 'awaiting_architecture_approval' && (
+          {/* ── Proposed deployment architecture (phase 2) ──────────────── */}
+          {proposedArchitecture && (
+            <ProposedArchitectureCard arch={proposedArchitecture} />
+          )}
+
+          {/* ── Two-phase approval gate UI ───────────────────────────────
+              Phase 1 (status === 'awaiting_extraction_approval'): verify the
+                extracted facts; Validate applies edits and advances the run.
+              Phase 2 (status === 'awaiting_architecture_approval'): approve
+                the proposed design; Validate resumes into IaC generation.
+              Between/queued: a banner explains the wizard is waiting and the
+                buttons stay disabled until a gate is reached. */}
+          {!atGate && decision === 'pending' && (
             <div className="nephele-card border-orange-200 bg-orange-50 flex items-start gap-3">
               <Loader2 className="w-5 h-5 text-orange-600 flex-shrink-0 mt-0.5 animate-spin" />
               <div>
                 <p className="text-sm font-medium text-orange-700">
-                  Waiting for the pipeline to reach the architecture-approval gate
+                  {proposedArchitecture
+                    ? 'Resuming — waiting for the architecture-approval gate'
+                    : 'Waiting for the pipeline to reach the extraction-review gate'}
                 </p>
                 <p className="text-xs text-orange-700 mt-0.5">
                   Current stage: <span className="font-mono">{runData?.stage || 'queued'}</span>.
-                  Once <span className="font-mono">architecture_proposer</span> finishes the pipeline
-                  pauses here; Validate / Reject will unlock automatically.
+                  {proposedArchitecture
+                    ? <> Once <span className="font-mono">architecture_proposer</span> finishes,
+                        Approve / Reject will unlock automatically.</>
+                    : <> Once <span className="font-mono">code_intelligence</span> finishes and the
+                        sandbox is torn down, Validate / Reject will unlock automatically.</>}
                 </p>
               </div>
             </div>
@@ -1203,7 +1405,7 @@ const PipelineStep3: React.FC = () => {
             <div className="nephele-card border-red-200 bg-red-50 flex items-center gap-3">
               <X className="w-5 h-5 text-red-600" />
               <p className="text-sm font-medium text-red-700">
-                Architecture rejected — the pipeline run has been cancelled.
+                Rejected — the pipeline run has been cancelled.
               </p>
             </div>
           )}
@@ -1217,14 +1419,13 @@ const PipelineStep3: React.FC = () => {
           <div className="flex items-center justify-between">
             <button onClick={() => { window.scrollTo(0, 0); navigate(`/pipeline/${runId}/source-analysis`); }} className="px-6 py-2.5 rounded-lg text-sm font-medium text-muted-foreground hover:bg-gray-100 transition-colors">Back</button>
             <div className="flex gap-3">
-              <button onClick={() => toast({ title: 'Edit Services', description: 'Service editor coming soon!' })} className="px-6 py-2.5 rounded-lg text-sm font-medium border border-blue-400 text-blue-500 hover:bg-blue-50 transition-colors">Edit Services</button>
               <button
                 onClick={() => submitDecision(false)}
                 disabled={!atGate || approving}
                 className="px-6 py-2.5 rounded-full text-sm font-semibold border-2 border-red-500 text-red-600 hover:bg-red-50 transition-colors flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
                 title={atGate
-                  ? 'Reject the proposed architecture and cancel the pipeline'
-                  : 'Disabled until the pipeline reaches the architecture-approval gate'}
+                  ? 'Reject and cancel the pipeline'
+                  : 'Disabled until the pipeline reaches an approval gate'}
               >
                 {approving ? <Loader2 className="w-4 h-4 animate-spin" /> : <X className="w-4 h-4" />} Reject
               </button>
@@ -1232,13 +1433,17 @@ const PipelineStep3: React.FC = () => {
                 onClick={() => submitDecision(true)}
                 disabled={!atGate || approving}
                 className="nephele-gradient-cta text-white px-8 py-3 rounded-full font-semibold shadow-lg hover:brightness-110 transition-all flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
-                title={atGate
-                  ? 'Validate the architecture and resume to IaC generation'
-                  : 'Disabled until the pipeline reaches the architecture-approval gate'}
+                title={architectureGate
+                  ? 'Approve the proposed architecture and resume to IaC generation'
+                  : extractionGate
+                    ? 'Validate the extracted analysis and propose the architecture'
+                    : 'Disabled until the pipeline reaches an approval gate'}
               >
                 {approving
-                  ? <><Loader2 className="w-4 h-4 animate-spin" /> Validating…</>
-                  : <><Check className="w-4 h-4" /> Validate & Generate Terraform</>}
+                  ? <><Loader2 className="w-4 h-4 animate-spin" /> Submitting…</>
+                  : architectureGate
+                    ? <><Check className="w-4 h-4" /> Approve & Generate Terraform</>
+                    : <><Check className="w-4 h-4" /> Validate Analysis & Propose Architecture</>}
               </button>
             </div>
           </div>
@@ -1371,6 +1576,72 @@ function SignalSection({ icon, title, items, tone }: {
       <ul className="text-xs text-muted-foreground list-disc list-inside space-y-0.5">
         {items.map((it, i) => <li key={i} className="font-mono">{it}</li>)}
       </ul>
+    </div>
+  );
+}
+
+// Renders the architecture_proposer's frozen DeploymentArchitecture (the
+// `proposed_architecture` snapshot) for review at the architecture gate.
+function ProposedArchitectureCard({ arch }: { arch: Record<string, unknown> }) {
+  const str = (k: string) => (typeof arch[k] === 'string' ? (arch[k] as string) : '');
+  const bool = (k: string) => Boolean(arch[k]);
+  const dataServices = Array.isArray(arch.data_services)
+    ? (arch.data_services as Record<string, unknown>[]) : [];
+  const servicePlatforms = (arch.service_platforms && typeof arch.service_platforms === 'object')
+    ? (arch.service_platforms as Record<string, string>) : {};
+  return (
+    <div className="nephele-card border-accent/30">
+      <h2 className="text-lg font-semibold text-foreground mb-1 flex items-center gap-2">
+        <Cloud className="w-5 h-5 text-accent" /> Proposed Deployment Architecture
+        <span className="text-xs font-normal text-muted-foreground ml-1">
+          review before generating IaC
+        </span>
+      </h2>
+      <dl className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-2 text-sm mt-3">
+        {str('cloud') && <KV k="Cloud" v={str('cloud').toUpperCase()} />}
+        {str('compute_platform') && <KV k="Compute platform" v={str('compute_platform')} />}
+        {str('networking') && (
+          <KV k="Networking" v={str('networking') + (str('cidr_block') ? ` (${str('cidr_block')})` : '')} mono />
+        )}
+        {str('ingress') && <KV k="Ingress" v={str('ingress')} />}
+        {str('observability') && <KV k="Observability" v={str('observability')} />}
+        {str('pinned_region') && <KV k="Pinned region" v={str('pinned_region')} mono />}
+      </dl>
+      <div className="flex items-center gap-2 mt-3 flex-wrap">
+        {(bool('multi_az') || bool('enforce_multi_az')) && <Pill text="Multi-AZ" tone="ok" />}
+        {bool('needs_nat_gateway') && <Pill text="NAT gateway" tone="warn" />}
+        {bool('enforce_kms_everywhere') && <Pill text="KMS everywhere" tone="warn" />}
+      </div>
+      {dataServices.length > 0 && (
+        <div className="mt-4">
+          <h3 className="text-sm font-semibold text-foreground mb-2">Data services</h3>
+          <div className="flex flex-wrap gap-2">
+            {dataServices.map((d, i) => (
+              <div key={i} className="px-3 py-2 rounded-lg bg-gray-50 border border-gray-100">
+                <p className="text-sm font-medium text-foreground">{String(d.name ?? '')}</p>
+                <p className="text-xs text-muted-foreground">
+                  {[d.kind, d.engine, d.sku].filter(Boolean).join(' · ')}{d.ha ? ' · HA' : ''}
+                </p>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+      {Object.keys(servicePlatforms).length > 0 && (
+        <div className="mt-4">
+          <h3 className="text-sm font-semibold text-foreground mb-2">Per-service compute</h3>
+          <div className="flex flex-wrap gap-2">
+            {Object.entries(servicePlatforms).map(([svc, plat]) => (
+              <span key={svc} className="px-2 py-1 rounded text-xs bg-gray-50 border border-gray-100 font-mono">
+                {svc} → {plat}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+      {str('rationale') && (
+        <p className="text-xs text-muted-foreground mt-4 italic">{str('rationale')}</p>
+      )}
     </div>
   );
 }

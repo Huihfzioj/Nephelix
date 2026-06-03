@@ -192,8 +192,13 @@ def _build_architecture(data: dict, state: PipelineState, cloud: str) -> Deploym
     # can't invent extras.
     declared = data.get("data_services") or []
     by_name = {(d.get("name") or "").lower(): d for d in declared if isinstance(d, dict)}
+    _modes = getattr(state.architecture_report, "data_service_modes", {}) or {}
     services: list[DataServiceDecision] = []
     for e in (getattr(state.architecture_report, "external_services", []) or []):
+        # Operator chose to keep this an EXTERNAL dependency → don't provision
+        # a managed data service for it (credentials are wired downstream).
+        if _modes.get(e.name, "managed") == "external":
+            continue
         nm = e.name
         d = by_name.get((nm or "").lower(), {})
         services.append(DataServiceDecision(
@@ -222,8 +227,11 @@ def _build_architecture(data: dict, state: PipelineState, cloud: str) -> Deploym
 def _deterministic_fallback(state: PipelineState, cloud: str) -> DeploymentArchitecture:
     """When the LLM is unavailable or returns garbage — never fail the pipeline."""
     default_platform = {"aws": "eks", "azure": "aks", "gcp": "gke"}[cloud]
+    _modes = getattr(state.architecture_report, "data_service_modes", {}) or {}
     services: list[DataServiceDecision] = []
     for e in (getattr(state.architecture_report, "external_services", []) or []):
+        if _modes.get(e.name, "managed") == "external":
+            continue
         services.append(DataServiceDecision(
             name=e.name,
             kind="managed",

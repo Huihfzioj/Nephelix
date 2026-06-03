@@ -31,6 +31,16 @@ router = APIRouter(prefix="/api/v1/pipeline", tags=["pipeline"])
 _runs: dict[str, dict] = {}
 
 
+def _comment_suffix(comment: str | None) -> str:
+    """' Comment: <text>' when the user left a comment, else ''.
+
+    Keeps the gate-decision error messages clean — no trailing 'Comment:'
+    with nothing after it when the user didn't type anything.
+    """
+    c = (comment or "").strip()
+    return f" Comment: {c}" if c else ""
+
+
 # ── Request / Response models ─────────────────────────────────────────────────
 
 class PipelineRequest(BaseModel):
@@ -72,6 +82,8 @@ class RunStatusResponse(BaseModel):
     repo_url: str | None = None
     # status vocabulary:
     #   pending / running / completed / failed / blocked
+    #   awaiting_security_approval     — source-security compliance FAILED;
+    #                                     paused for the user to override or block
     #   awaiting_extraction_approval   — paused after code_intelligence (verify
     #                                     extracted facts) BEFORE cloud/proposal
     #   awaiting_architecture_approval — paused after architecture_proposer
@@ -106,6 +118,15 @@ class RunStatusResponse(BaseModel):
     # step renders these so the developer can decide whether to deploy.
     iac_cost_estimate: dict | None = None
     finops_reports: list[dict] | None = None
+    # Whether the run can still be continued. False for an ORPHANED run — one
+    # left non-terminal (awaiting_*/running) by a previous server session whose
+    # in-memory checkpoint is gone, so there's no graph state to resume from.
+    # Live runs and runs paused on a surviving checkpoint are True.
+    resumable: bool = True
+    # Persisted artifacts (Dockerfiles/K8s/Terraform) uploaded to blob storage.
+    # Lets the UI offer "view artifacts" even when the run can't be resumed.
+    artifact_count: int = 0
+    artifacts_blob_prefix: str | None = None
     error: str | None
 
 
@@ -128,6 +149,24 @@ class ExternalServiceEditPayload(BaseModel):
     subtype: str = ""
 
 
+class IngressRouteEditPayload(BaseModel):
+    """Operator edits to a single ingress route's security posture.
+    `path` + `service_name` select the route; tls/auth are optional."""
+    path: str
+    service_name: str
+    tls_enabled: Optional[bool] = None
+    auth_required: Optional[bool] = None
+
+
+class WorkloadProfileEditPayload(BaseModel):
+    """Operator edits to a single service's workload sizing.
+    `service_name` selects the profile; sizing fields are optional."""
+    service_name: str
+    recommended_replicas: Optional[int] = None
+    recommended_cpu: Optional[str] = None
+    recommended_memory: Optional[str] = None
+
+
 class ReportEdits(BaseModel):
     """Operator edits to the KEY generation-driving fields of the
     architecture report, applied at the approval gate before the tail
@@ -142,6 +181,13 @@ class ReportEdits(BaseModel):
     config_env_vars: Optional[list[str]] = None
     # External services — full replacement when provided (add/remove).
     external_services: Optional[list[ExternalServiceEditPayload]] = None
+    # Per-route ingress security edits (TLS / auth toggles).
+    ingress_routes: list[IngressRouteEditPayload] = Field(default_factory=list)
+    # Per-service workload sizing edits (replicas / cpu / memory).
+    workload_profiles: list[WorkloadProfileEditPayload] = Field(default_factory=list)
+    # Managed-vs-external choice per data dependency name:
+    #   "managed"  → provision a managed cloud DB; "external" → keep external.
+    data_service_modes: Optional[dict[str, str]] = None
     # Report-level scaling knobs.
     min_cpu: Optional[str] = None
     min_memory: Optional[str] = None
@@ -263,6 +309,17 @@ def _handle_node_event(run_id: str, node: str, get) -> None:
                 )
             except Exception as exc:
                 logger.warning("[pipeline] could not serialize proposed_architecture: %r", exc)
+    elif node == "iac_generator":
+        # Capture the generated deliverables (Dockerfiles / K8s manifests /
+        # Helm chart) live, so the wizard can display them WITHOUT depending on
+        # blob storage being configured. Mirrors the IaCOutput maps verbatim.
+        io = get("iac_output")
+        if io is not None:
+            _runs[run_id]["iac_artifacts"] = {
+                "dockerfiles":   dict(getattr(io, "dockerfiles", None) or {}),
+                "k8s_manifests": dict(getattr(io, "k8s_manifests", None) or {}),
+                "helm_chart":    dict(getattr(io, "helm_chart", None) or {}),
+            }
     elif node in {"iac_security_scan", "security_compliance"}:
         ar = get("audit_report")
         if ar:
@@ -318,6 +375,13 @@ async def _drive_pipeline(run_id: str, stream_input) -> None:
         def _v(key):
             return vals.get(key) if isinstance(vals, dict) else getattr(vals, key, None)
 
+        if "security_approval" in nxt:
+            _runs[run_id]["status"] = "awaiting_security_approval"
+            update_pipeline_run(run_id, status="awaiting_security_approval")
+            logger.info("[pipeline] run %s — PAUSED at security review gate "
+                        "(compliance failed)", run_id)
+            return
+
         if "extraction_approval" in nxt:
             _runs[run_id]["status"] = "awaiting_extraction_approval"
             update_pipeline_run(run_id, status="awaiting_extraction_approval")
@@ -340,12 +404,14 @@ async def _drive_pipeline(run_id: str, stream_input) -> None:
             return
 
         # Finished — derive the terminal status from the persisted state.
+        # `blocked` takes precedence: a blocked run carries an error (the
+        # reason), but it must read as "blocked", not generic "failed".
         status_val = _v("status")
         err_val    = _v("error")
-        if status_val == "failed" or err_val:
-            final_status = "failed"
-        elif status_val == "blocked":
+        if status_val == "blocked":
             final_status = "blocked"
+        elif status_val == "failed" or err_val:
+            final_status = "failed"
         else:
             final_status = "completed"
 
@@ -367,7 +433,7 @@ async def _drive_pipeline(run_id: str, stream_input) -> None:
         # still reviewing, and a resume will need the workspace.
         if _runs[run_id]["status"] not in (
             "awaiting_approval", "awaiting_architecture_approval",
-            "awaiting_extraction_approval",
+            "awaiting_extraction_approval", "awaiting_security_approval",
         ):
             cleanup_workspace(run_id)
 
@@ -454,13 +520,114 @@ async def start_pipeline(
     )
 
 
+async def _rehydrate_run(run_id: str) -> dict | None:
+    """Rebuild an in-memory `_runs` entry for a run that isn't in the store —
+    e.g. one created in a PREVIOUS server session (the `_runs` dict is
+    in-process and lost on restart, but the DB row + checkpoint persist).
+
+    Pulls the lifecycle fields from the DB and, when the checkpoint is still
+    available (Postgres checkpointer, or same process), recovers the rich
+    payloads and the live gate the run is paused at. Returns the entry (also
+    stored in `_runs`) or None when the run isn't persisted at all.
+    """
+    from backend.api.db.session import SessionLocal
+    from backend.api.db.models import PipelineRun
+
+    db = SessionLocal()
+    try:
+        row = db.get(PipelineRun, run_id)
+    finally:
+        db.close()
+    if row is None:
+        return None
+
+    entry: dict = {
+        "status": row.status,
+        "stage": row.stage,
+        "repo_url": row.repo_url,
+        "error": row.error,
+        "architecture": None,
+        "security_summary": None,
+        "artifact_count": row.artifact_count or 0,
+        "artifacts_blob_prefix": row.artifacts_blob_prefix,
+        # Terminal runs are "done" (not resumable, but not stuck). Non-terminal
+        # runs are only resumable if a live checkpoint gate is found below.
+        "resumable": False,
+    }
+
+    # Best-effort: recover the detailed payloads + current pause from the
+    # checkpoint. With the in-memory checkpointer this is a no-op after a
+    # restart (the checkpoint is gone too) — the DB-only view above still
+    # avoids a 404.
+    try:
+        from backend.orchestrator.pipeline.graph import (
+            build_pipeline, get_checkpointer, pipeline_config,
+        )
+        cp    = await get_checkpointer()
+        graph = build_pipeline(cp)
+        snap  = await graph.aget_state(pipeline_config(run_id))
+        vals  = snap.values or {}
+        nxt   = set(snap.next or ())
+
+        def _v(k):
+            return vals.get(k) if isinstance(vals, dict) else getattr(vals, k, None)
+
+        def _dump(obj):
+            try:
+                return obj.model_dump(mode="json") if hasattr(obj, "model_dump") else obj
+            except Exception:
+                return None
+
+        ar = _v("architecture_report")
+        if ar is not None:
+            entry["architecture_report"] = _dump(ar)
+        ssr = _v("source_security_report")
+        if ssr is not None:
+            entry["source_audit_report"] = _audit_to_dict(ssr)
+        adr = _v("audit_report")
+        if adr is not None:
+            entry["iac_audit_report"] = _audit_to_dict(adr)
+        pa = _v("proposed_architecture")
+        if pa is not None:
+            entry["proposed_architecture"] = _dump(pa)
+        ice = _v("iac_cost_estimate")
+        if ice is not None:
+            entry["iac_cost_estimate"] = _dump(ice)
+        fr = _v("finops_reports")
+        if fr:
+            entry["finops_reports"] = fr
+
+        # The DB status can be stale (it was 'running' when the process died);
+        # the checkpoint's `next` is authoritative about which gate it's at.
+        gate_status = {
+            "security_approval":     "awaiting_security_approval",
+            "extraction_approval":   "awaiting_extraction_approval",
+            "architecture_approval": "awaiting_architecture_approval",
+            "human_approval":        "awaiting_approval",
+        }
+        for node, st in gate_status.items():
+            if node in nxt:
+                entry["status"] = st
+                entry["resumable"] = True   # live checkpoint at a gate → can continue
+                break
+    except Exception as exc:
+        logger.info("[pipeline] run %s — checkpoint rehydrate failed (%s); DB-only view",
+                    run_id, exc)
+
+    _runs[run_id] = entry
+    return entry
+
+
 @router.get("/status/{run_id}", response_model=RunStatusResponse)
 async def get_run_status(run_id: str):
-    """Get the current status and results of a pipeline run."""
-    if run_id not in _runs:
-        raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
+    """Get the current status and results of a pipeline run.
 
-    run = _runs[run_id]
+    Falls back to the DB + checkpoint for runs not in the in-memory store
+    (e.g. after a server restart), so opening a persisted run never 404s.
+    """
+    run = _runs.get(run_id) or await _rehydrate_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
     return RunStatusResponse(
         run_id=run_id,
         repo_url=run.get("repo_url"),
@@ -474,6 +641,9 @@ async def get_run_status(run_id: str):
         proposed_architecture=run.get("proposed_architecture"),
         iac_cost_estimate=run.get("iac_cost_estimate"),
         finops_reports=run.get("finops_reports"),
+        resumable=run.get("resumable", True),
+        artifact_count=run.get("artifact_count", 0),
+        artifacts_blob_prefix=run.get("artifacts_blob_prefix"),
         error=run.get("error"),
     )
 
@@ -559,6 +729,17 @@ async def get_run(run_id: str, db: Session = Depends(get_db)):
     return PipelineRunSummary.from_row(row)
 
 
+@router.get("/artifacts/{run_id}")
+async def get_run_artifacts(run_id: str):
+    """Return a run's generated artifacts from blob storage as
+    {filename: content}. Works for OLD runs whose local workspace is gone
+    (e.g. a run that can't be resumed) — that's what `/terraform/{run_id}`
+    can't do (it reads the workspace). Empty when nothing was persisted."""
+    from backend.api.services.azure_blob_service import blob_service
+    files = blob_service.download_run_artifacts(run_id)
+    return {"run_id": run_id, "files": files, "count": len(files)}
+
+
 @router.get("/terraform/{run_id}")
 async def get_terraform(run_id: str):
     """
@@ -570,15 +751,13 @@ async def get_terraform(run_id: str):
     if run_id not in _runs:
         raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
 
-    if _runs[run_id]["status"] not in ("completed", "blocked", "awaiting_approval"):
-        raise HTTPException(
-            status_code=409,
-            detail=f"Run not finished yet — status: {_runs[run_id]['status']}",
-        )
-
     workspace = get_workspace(run_id)
     # The IaC generator writes a real Terraform project: versions.tf,
     # provider.tf, variables.tf, main.tf, terraform.tfvars.example.
+    # We serve them as soon as they exist on disk — i.e. the moment
+    # iac_generator finishes — rather than waiting for the run to reach the
+    # approval gate, so the wizard isn't stuck on "Generating Terraform"
+    # through the (often slow) iac_security_scan / finops stages.
     files: dict[str, str] = {}
     for path in sorted(workspace.glob("*.tf")):
         files[path.name] = path.read_text(encoding="utf-8")
@@ -586,7 +765,15 @@ async def get_terraform(run_id: str):
         files[path.name] = path.read_text(encoding="utf-8")
 
     if not files:
-        raise HTTPException(status_code=404, detail="Terraform files not found")
+        # Distinguish "not generated yet" (still early in the pipeline) from
+        # "generated but missing" so the client can keep polling sensibly.
+        status = _runs[run_id]["status"]
+        if status in ("completed", "blocked", "awaiting_approval"):
+            raise HTTPException(status_code=404, detail="Terraform files not found")
+        raise HTTPException(
+            status_code=409,
+            detail=f"Terraform not generated yet — status: {status}",
+        )
 
     return {
         "run_id": run_id,
@@ -599,6 +786,49 @@ async def get_terraform(run_id: str):
     }
 
 
+@router.get("/iac-artifacts/{run_id}")
+async def get_iac_artifacts(run_id: str):
+    """Return the run's generated container/orchestration artifacts —
+    Dockerfiles, Kubernetes manifests, and Helm chart files — grouped by kind.
+
+    Prefers the live in-memory capture (works even without blob storage). For
+    older runs no longer in memory, falls back to the blob artifact store,
+    regrouping its flat `dockerfiles/<svc>/Dockerfile`, `k8s/<f>`, `helm/<f>`
+    paths back into the grouped shape the wizard expects.
+    """
+    run = _runs.get(run_id) or await _rehydrate_run(run_id)
+    artifacts = (run or {}).get("iac_artifacts") if run else None
+    if artifacts and any(artifacts.get(k) for k in
+                         ("dockerfiles", "k8s_manifests", "helm_chart")):
+        return {"run_id": run_id, **artifacts}
+
+    # Fallback: regroup the flat blob artifact map.
+    from backend.api.services.azure_blob_service import blob_service
+    flat = blob_service.download_run_artifacts(run_id)
+    dockerfiles: dict[str, str] = {}
+    k8s_manifests: dict[str, str] = {}
+    helm_chart: dict[str, str] = {}
+    for path, content in (flat or {}).items():
+        norm = path.replace("\\", "/")
+        if norm.startswith("dockerfiles/"):
+            # dockerfiles/<svc>/Dockerfile → key on <svc>
+            parts = norm.split("/")
+            svc = parts[1] if len(parts) >= 3 else (parts[-1] or "service")
+            dockerfiles[svc] = content
+        elif norm == "Dockerfile":
+            dockerfiles["app"] = content
+        elif norm.startswith("k8s/"):
+            k8s_manifests[norm[len("k8s/"):]] = content
+        elif norm.startswith("helm/"):
+            helm_chart[norm[len("helm/"):]] = content
+    return {
+        "run_id": run_id,
+        "dockerfiles": dockerfiles,
+        "k8s_manifests": k8s_manifests,
+        "helm_chart": helm_chart,
+    }
+
+
 def _apply_report_edits(report, edits: "ReportEdits") -> dict[str, int]:
     """Apply operator edits to the architecture report IN PLACE.
 
@@ -607,7 +837,8 @@ def _apply_report_edits(report, edits: "ReportEdits") -> dict[str, int]:
     Defensive throughout: a bad value for one field never aborts the
     rest (the operator can still approve a mostly-valid report).
     """
-    counts = {"services": 0, "env": 0, "external": 0, "scaling": 0}
+    counts = {"services": 0, "env": 0, "external": 0, "scaling": 0,
+              "ingress": 0, "workloads": 0, "db_modes": 0}
     if report is None or edits is None:
         return counts
 
@@ -670,6 +901,61 @@ def _apply_report_edits(report, edits: "ReportEdits") -> dict[str, int]:
         report.external_services = rebuilt
         counts["external"] = len(rebuilt)
 
+    # ── Ingress route security (TLS / auth toggles) ──────────────────
+    if edits.ingress_routes:
+        routes = report.ingress_routes or []
+        # Index by (path, service_name); fall back to path-only match.
+        by_key = {(r.path, r.service_name): r for r in routes}
+        by_path: dict[str, list] = {}
+        for r in routes:
+            by_path.setdefault(r.path, []).append(r)
+        for ie in edits.ingress_routes:
+            route = by_key.get((ie.path, ie.service_name))
+            if route is None:
+                candidates = by_path.get(ie.path, [])
+                route = candidates[0] if len(candidates) == 1 else None
+            if route is None:
+                continue
+            touched = False
+            if ie.tls_enabled is not None:
+                route.tls_enabled = bool(ie.tls_enabled)
+                touched = True
+            if ie.auth_required is not None:
+                route.auth_required = bool(ie.auth_required)
+                touched = True
+            if touched:
+                counts["ingress"] += 1
+
+    # ── Workload profiles (per-service sizing) ───────────────────────
+    if edits.workload_profiles:
+        by_svc = {p.service_name: p
+                  for p in (report.services_workload_profiles or [])}
+        for we in edits.workload_profiles:
+            prof = by_svc.get(we.service_name)
+            if prof is None:
+                continue
+            touched = False
+            if we.recommended_replicas is not None:
+                prof.recommended_replicas = max(0, int(we.recommended_replicas))
+                touched = True
+            if we.recommended_cpu is not None:
+                prof.recommended_cpu = we.recommended_cpu
+                touched = True
+            if we.recommended_memory is not None:
+                prof.recommended_memory = we.recommended_memory
+                touched = True
+            if touched:
+                counts["workloads"] += 1
+
+    # ── Managed-vs-external data service modes ───────────────────────
+    if edits.data_service_modes is not None:
+        cleaned = {
+            str(k): ("external" if str(v).lower() == "external" else "managed")
+            for k, v in edits.data_service_modes.items()
+        }
+        report.data_service_modes = cleaned
+        counts["db_modes"] = len(cleaned)
+
     # ── Report-level scaling knobs ───────────────────────────────────
     for fld in ("min_cpu", "min_memory", "min_replicas", "enable_hpa",
                 "hpa_min_replicas", "hpa_max_replicas",
@@ -680,6 +966,80 @@ def _apply_report_edits(report, edits: "ReportEdits") -> dict[str, int]:
             counts["scaling"] += 1
 
     return counts
+
+
+@router.post("/security-approval/{run_id}")
+async def approve_or_reject_security(
+    run_id: str,
+    request: ApprovalRequest,
+    background_tasks: BackgroundTasks,
+):
+    """Decide a run paused at the SECURITY-review gate (source-security
+    compliance FAILED — unfixable HIGH/CRITICAL findings).
+
+    `approved=True`  → override: accept the risk and resume into the pipeline.
+    `approved=False` → block: follow the recommendation and terminate the run.
+    """
+    if run_id not in _runs:
+        raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
+
+    run = _runs[run_id]
+    if run["status"] != "awaiting_security_approval":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Cannot decide security gate for run with status "
+                f"'{run['status']}'. Run must be in 'awaiting_security_approval'."
+            ),
+        )
+
+    run["security_decision_comment"]   = request.comment
+    run["security_decision_timestamp"] = (
+        __import__("datetime").datetime.utcnow().isoformat()
+    )
+
+    # Both decisions resume the SAME graph from the security gate; the
+    # `security_override` flag routes it to either the extraction gate
+    # (override) or set_blocked → END (block). Resuming the block path (rather
+    # than short-circuiting) means the run flows through set_blocked and ends
+    # with a proper terminal 'blocked' status + stage, not a half-finished
+    # 'failed' at cleanup_sandbox.
+    from backend.orchestrator.pipeline.graph import (
+        build_pipeline, get_checkpointer, pipeline_config,
+    )
+    cp    = await get_checkpointer()
+    graph = build_pipeline(cp)
+    cfg   = pipeline_config(run_id)
+
+    if not request.approved:
+        # Block — seed the reason (so set_blocked doesn't clobber the comment),
+        # leave security_override False, and resume into set_blocked → END.
+        reason = (
+            "Blocked by critical security findings (user followed the "
+            "recommendation)." + _comment_suffix(request.comment)
+        )
+        await graph.aupdate_state(cfg, {"security_override": False, "error": reason})
+        run["status"] = "resuming"
+        update_pipeline_run(run_id, status="resuming")
+        logger.info("[pipeline] run %s — security gate BLOCKED by user, resuming to set_blocked", run_id)
+        background_tasks.add_task(resume_pipeline, run_id, False)
+        return {
+            "run_id": run_id,
+            "status": "blocked",
+            "message": "Run blocked by security policy.",
+        }
+
+    # Override — accept the risk; resume into the extraction gate (continue).
+    await graph.aupdate_state(cfg, {"security_override": True})
+    run["status"] = "resuming"
+    update_pipeline_run(run_id, status="resuming")
+    logger.info("[pipeline] run %s — security gate OVERRIDDEN by user, resuming", run_id)
+    background_tasks.add_task(resume_pipeline, run_id, False)
+    return {
+        "run_id": run_id,
+        "status": "approved",
+        "message": "Security findings acknowledged. Resuming the pipeline.",
+    }
 
 
 @router.post("/extraction-approval/{run_id}")
@@ -729,7 +1089,7 @@ async def approve_or_reject_extraction(
 
     if not request.approved:
         run["status"] = "failed"
-        run["error"]  = f"Extracted analysis rejected by user. Comment: {request.comment}"
+        run["error"]  = "Extracted analysis rejected by user." + _comment_suffix(request.comment)
         update_pipeline_run(run_id, status="failed", error=run["error"])
         cleanup_workspace(run_id)
         logger.info("[pipeline] run %s — extraction rejected. Comment: %s",
@@ -841,7 +1201,7 @@ async def approve_or_reject_architecture(
 
     if not request.approved:
         run["status"] = "failed"
-        run["error"]  = f"Architecture rejected by user. Comment: {request.comment}"
+        run["error"]  = "Architecture rejected by user." + _comment_suffix(request.comment)
         update_pipeline_run(run_id, status="failed", error=run["error"])
         cleanup_workspace(run_id)
         logger.info("[pipeline] run %s — architecture rejected. Comment: %s",
@@ -890,11 +1250,8 @@ async def approve_or_reject_architecture(
                         "external_services", run_id, _promoted)
 
     # Write the decision (+ edited report) into the checkpoint, then resume.
-    # vcs_adapter is cleared — the sandbox was destroyed during the main run
-    # and the downstream nodes operate on the report, not the sandbox.
     update_values: dict = {
         "architecture_approved": True,
-        "vcs_adapter":           None,
         "sandbox_created":       False,
     }
     if report is not None:
@@ -946,7 +1303,7 @@ async def approve_or_reject(
     if not request.approved:
         # Mark as rejected — terminate pipeline
         run["status"] = "failed"
-        run["error"] = f"Pipeline rejected by user. Comment: {request.comment}"
+        run["error"] = "Pipeline rejected by user." + _comment_suffix(request.comment)
         update_pipeline_run(run_id, status="failed", error=run["error"])
         cleanup_workspace(run_id)
         logger.info(
@@ -970,9 +1327,6 @@ async def approve_or_reject(
     cfg   = pipeline_config(run_id)
     await graph.aupdate_state(cfg, {
         "pr_approved":     True,
-        # Sandbox was destroyed during the main run; the deploy stage operates
-        # on iac_output, so clear the stale handle.
-        "vcs_adapter":     None,
         "sandbox_created": False,
     })
 

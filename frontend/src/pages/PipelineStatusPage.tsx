@@ -1,25 +1,30 @@
 import React, { useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { usePipeline } from '../hooks/usePipeline';
+import { apiClient } from '../api/client';
 import { Card } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
 import { Spinner } from '../components/ui/Spinner';
 import { Modal } from '../components/ui/Modal';
 
+// Mirrors the real LangGraph node order (no qa_testing — that agent was removed).
 const STAGES = [
   'setup_sandbox',
   'code_intelligence',
-  'qa_testing',
   'source_security_scan',
   'cleanup_sandbox',
   'cloud_selector',
+  'architecture_proposer',
+  'artifact_generator',
   'iac_generator',
   'iac_security_scan',
+  'finops',
   'human_approval',
   'observability',
-  'finops',
 ];
+
+const TERMINAL_STATUSES = ['completed', 'failed', 'blocked'];
 
 export const PipelineStatusPage: React.FC = () => {
   const { runId } = useParams<{ runId: string }>();
@@ -27,6 +32,10 @@ export const PipelineStatusPage: React.FC = () => {
   const { data, loading, error } = usePipeline(runId);
   const [approvalOpen, setApprovalOpen] = useState(false);
   const [approvalComment, setApprovalComment] = useState('');
+  // Artifacts for a run that can't be resumed (fetched on demand from blob).
+  const [artifacts, setArtifacts] = useState<Record<string, string> | null>(null);
+  const [artifactsLoading, setArtifactsLoading] = useState(false);
+  const [artifactsError, setArtifactsError] = useState<string | null>(null);
 
   if (!runId) {
     return <div>Invalid run ID</div>;
@@ -45,7 +54,7 @@ export const PipelineStatusPage: React.FC = () => {
       <Card>
         <div className="text-center py-8">
           <p className="text-red-600 mb-4">Error: {error}</p>
-          <Button onClick={() => navigate('/')} variant="secondary">
+          <Button onClick={() => navigate('/dashboard')} variant="secondary">
             Back to Dashboard
           </Button>
         </div>
@@ -75,6 +84,26 @@ export const PipelineStatusPage: React.FC = () => {
     return colors[status] || 'default';
   };
 
+  // A run is "can't resume" when it's non-terminal but the backend reports it
+  // isn't resumable (orphaned by a server restart — its checkpoint is gone).
+  const isTerminal = TERMINAL_STATUSES.includes(data.status);
+  const cantResume = !isTerminal && data.resumable === false;
+  const hasArtifacts = (data.artifact_count ?? 0) > 0;
+
+  const loadArtifacts = async () => {
+    if (!runId) return;
+    setArtifactsLoading(true);
+    setArtifactsError(null);
+    try {
+      const res = await apiClient.getRunArtifacts(runId);
+      setArtifacts(res.files);
+    } catch (err) {
+      setArtifactsError(err instanceof Error ? err.message : 'Failed to load artifacts.');
+    } finally {
+      setArtifactsLoading(false);
+    }
+  };
+
   return (
     <div>
       <div className="mb-8 flex justify-between items-start">
@@ -89,45 +118,95 @@ export const PipelineStatusPage: React.FC = () => {
         </div>
       </div>
 
-      {data.architecture && (
-        <Card className="mb-6">
-          <h2 className="text-2xl font-bold mb-4">Architecture Analysis</h2>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+      {cantResume && (
+        <Card>
+          <div className="py-6 text-center space-y-4">
+            <p className="text-lg font-semibold text-red-700">This run can&apos;t be resumed</p>
+            <p className="text-sm text-gray-600 max-w-lg mx-auto">
+              It was left mid-flight by an earlier server session and its in-memory
+              state is gone, so the pipeline can&apos;t continue from here
+              (last stage: <span className="font-mono">{data.stage}</span>).
+            </p>
+
+            {hasArtifacts ? (
+              <div className="space-y-3">
+                <p className="text-sm text-gray-700">
+                  It did generate {data.artifact_count} artifact{data.artifact_count === 1 ? '' : 's'},
+                  saved to storage:
+                </p>
+                {!artifacts && (
+                  <Button onClick={loadArtifacts} disabled={artifactsLoading}>
+                    {artifactsLoading ? 'Loading…' : 'View saved artifacts'}
+                  </Button>
+                )}
+                {artifactsError && <p className="text-sm text-red-600">{artifactsError}</p>}
+                {artifacts && (
+                  Object.keys(artifacts).length === 0 ? (
+                    <p className="text-sm text-gray-500">No artifact contents found in storage.</p>
+                  ) : (
+                    <div className="text-left space-y-3 max-h-[60vh] overflow-y-auto">
+                      {Object.entries(artifacts).map(([name, content]) => (
+                        <div key={name} className="border border-gray-200 rounded-lg overflow-hidden">
+                          <div className="px-3 py-2 bg-gray-50 text-xs font-mono text-gray-700">{name}</div>
+                          <pre className="p-3 text-xs bg-[#0f2133] text-gray-200 overflow-x-auto"><code>{content}</code></pre>
+                        </div>
+                      ))}
+                    </div>
+                  )
+                )}
+              </div>
+            ) : (
+              <p className="text-sm text-gray-500">No artifacts were saved for this run.</p>
+            )}
+
             <div>
-              <h3 className="text-sm font-medium text-gray-700 mb-2">Primary Language</h3>
-              <p className="text-lg font-semibold">{data.architecture.primary_language || 'N/A'}</p>
-            </div>
-            <div>
-              <h3 className="text-sm font-medium text-gray-700 mb-2">Architecture Type</h3>
-              <p className="text-lg font-semibold">{data.architecture.architecture_type || 'N/A'}</p>
-            </div>
-            <div>
-              <h3 className="text-sm font-medium text-gray-700 mb-2">Build Tool</h3>
-              <p className="text-lg font-semibold">{data.architecture.build_tool || 'N/A'}</p>
-            </div>
-            <div>
-              <h3 className="text-sm font-medium text-gray-700 mb-2">Entry Point</h3>
-              <p className="text-lg font-semibold">{data.architecture.entry_point || 'N/A'}</p>
+              <Button variant="secondary" onClick={() => navigate('/dashboard')}>
+                Back to Dashboard
+              </Button>
             </div>
           </div>
         </Card>
       )}
 
-      {data.security_summary && (
+      {!cantResume && data.architecture && (
+        <Card className="mb-6">
+          <h2 className="text-2xl font-bold mb-4">Architecture Analysis</h2>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            <div>
+              <h3 className="text-sm font-medium text-gray-700 mb-2">Primary Language</h3>
+              <p className="text-lg font-semibold">{String(data.architecture.primary_language ?? '') || 'N/A'}</p>
+            </div>
+            <div>
+              <h3 className="text-sm font-medium text-gray-700 mb-2">Architecture Type</h3>
+              <p className="text-lg font-semibold">{String(data.architecture.architecture_type ?? '') || 'N/A'}</p>
+            </div>
+            <div>
+              <h3 className="text-sm font-medium text-gray-700 mb-2">Build Tool</h3>
+              <p className="text-lg font-semibold">{String(data.architecture.build_tool ?? '') || 'N/A'}</p>
+            </div>
+            <div>
+              <h3 className="text-sm font-medium text-gray-700 mb-2">Entry Point</h3>
+              <p className="text-lg font-semibold">{String(data.architecture.entry_point ?? '') || 'N/A'}</p>
+            </div>
+          </div>
+        </Card>
+      )}
+
+      {!cantResume && data.security_summary && (
         <Card className="mb-6">
           <h2 className="text-2xl font-bold mb-4">Security Summary</h2>
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
             <div>
               <p className="text-sm text-gray-600">Critical</p>
-              <p className="text-3xl font-bold text-red-600">{data.security_summary.critical}</p>
+              <p className="text-3xl font-bold text-red-600">{String(data.security_summary.critical ?? 0)}</p>
             </div>
             <div>
               <p className="text-sm text-gray-600">High</p>
-              <p className="text-3xl font-bold text-orange-600">{data.security_summary.high}</p>
+              <p className="text-3xl font-bold text-orange-600">{String(data.security_summary.high ?? 0)}</p>
             </div>
             <div>
               <p className="text-sm text-gray-600">Fixable</p>
-              <p className="text-3xl font-bold text-yellow-600">{data.security_summary.fixable}</p>
+              <p className="text-3xl font-bold text-yellow-600">{String(data.security_summary.fixable ?? 0)}</p>
             </div>
             <div>
               <p className="text-sm text-gray-600">Compliance</p>
@@ -137,6 +216,7 @@ export const PipelineStatusPage: React.FC = () => {
         </Card>
       )}
 
+      {!cantResume && (
       <Card>
         <h2 className="text-2xl font-bold mb-6">Pipeline Stages</h2>
         <div className="space-y-4">
@@ -158,8 +238,9 @@ export const PipelineStatusPage: React.FC = () => {
           })}
         </div>
       </Card>
+      )}
 
-      {data.status === 'awaiting_approval' && (
+      {!cantResume && data.status === 'awaiting_approval' && (
         <div className="mt-6 flex gap-3">
           <Button onClick={() => setApprovalOpen(true)}>Approve Deployment</Button>
           <Button variant="danger">Reject</Button>

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ListChecks, Check, X, BellOff, RefreshCw, TrendingDown, History } from 'lucide-react';
 import { listPersonalCloudAccounts } from '../api/settingsApi';

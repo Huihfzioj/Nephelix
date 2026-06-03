@@ -16,10 +16,12 @@ import { useNavigate, useParams } from 'react-router-dom';
 import {
   AlertCircle,
   AlertTriangle,
+  Ban,
   CheckCircle2,
   ChevronRight,
   Loader2,
   Shield,
+  ShieldAlert,
 } from 'lucide-react';
 import { SandboxAnimation } from '@/components/shared/SandboxAnimation';
 import {
@@ -30,16 +32,22 @@ import {
   type ScanFinding,
   type FindingAction,
 } from '@/components/shared/SecurityFindings';
-import type { FixToCommit } from '@/api/client';
+import { apiClient, type FixToCommit } from '@/api/client';
 import { usePipelineRun } from '@/hooks/usePipelineRun';
 
 const PipelineStep2: React.FC = () => {
   const navigate = useNavigate();
   const { runId } = useParams<{ runId: string }>();
-  const { data: runData, loading: runLoading, error: runError } = usePipelineRun(runId);
+  const { data: runData, loading: runLoading, error: runError, refetch } = usePipelineRun(runId);
 
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [actions, setActions] = useState<Record<string, FindingAction>>({});
+  // Security-gate decision state. The backend pauses here (status
+  // 'awaiting_security_approval') ONLY when compliance failed (unfixable
+  // HIGH/CRITICAL). The user then overrides (continue) or blocks.
+  const [securitySubmitting, setSecuritySubmitting] = useState(false);
+  const [securityError, setSecurityError] = useState<string | null>(null);
+  const [securityDecision, setSecurityDecision] = useState<'pending' | 'overridden' | 'blocked'>('pending');
 
   useEffect(() => { window.scrollTo(0, 0); }, []);
 
@@ -59,7 +67,6 @@ const PipelineStep2: React.FC = () => {
   const high     = audit?.high_count     ?? allFindings.filter((f) => f.severity === 'HIGH').length;
   const approvedCount = fixable.filter((f) => actions[f.__key] === 'approved').length;
   const declinedCount = fixable.filter((f) => actions[f.__key] === 'declined').length;
-  const acknowledgedCount = unfixable.filter((f) => actions[f.__key] === 'acknowledged').length;
 
   const approvedFixes = useMemo<FixToCommit[]>(
     () => fixable
@@ -81,7 +88,31 @@ const PipelineStep2: React.FC = () => {
   //   2. failed    — the pipeline failed (don't try to render partial data)
   //   3. ready     — findings are available
   const ready = Boolean(audit);
-  const failed = runData?.status === 'failed';
+  // Terminal states for this step: a hard failure OR a security block. Both
+  // mean there's no architecture to proceed to.
+  const blocked = runData?.status === 'blocked';
+  const failed = runData?.status === 'failed' || blocked;
+  // The backend is paused waiting for the user's security decision.
+  const atSecurityGate = runData?.status === 'awaiting_security_approval'
+    && securityDecision === 'pending';
+
+  const decideSecurity = async (approved: boolean) => {
+    if (!runId) return;
+    setSecurityError(null);
+    setSecuritySubmitting(true);
+    try {
+      await apiClient.approveSecurity(runId, { approved, comment: '' });
+      setSecurityDecision(approved ? 'overridden' : 'blocked');
+      await refetch();
+      // On override the run resumes server-side toward the extraction gate;
+      // Step 3 picks it up. On block it resumes into set_blocked → status 'blocked'.
+      if (approved) navigate(`/pipeline/${runId}/architecture`);
+    } catch (err) {
+      setSecurityError(err instanceof Error ? err.message : 'Failed to submit decision.');
+    } finally {
+      setSecuritySubmitting(false);
+    }
+  };
 
   // ── Orphan / loading guards ──────────────────────────────────────────────
   if (!runId) {
@@ -135,9 +166,13 @@ const PipelineStep2: React.FC = () => {
 
       {failed && (
         <div className="nephele-card border-red-200 bg-red-50 flex items-start gap-3">
-          <AlertCircle className="w-5 h-5 text-red-600 flex-shrink-0 mt-0.5" />
+          {blocked
+            ? <Ban className="w-5 h-5 text-red-600 flex-shrink-0 mt-0.5" />
+            : <AlertCircle className="w-5 h-5 text-red-600 flex-shrink-0 mt-0.5" />}
           <div>
-            <p className="text-sm font-medium text-red-700">Pipeline failed</p>
+            <p className="text-sm font-medium text-red-700">
+              {blocked ? 'Pipeline blocked' : 'Pipeline failed'}
+            </p>
             <p className="text-xs text-red-600 mt-0.5">{runData?.error || 'Unknown error.'}</p>
           </div>
         </div>
@@ -234,6 +269,61 @@ const PipelineStep2: React.FC = () => {
             </p>
           </div>
 
+          {/* ── Security gate (compliance failed → user decides) ─────────── */}
+          {atSecurityGate && (
+            <div className="nephele-card border-red-300 bg-red-50">
+              <div className="flex items-start gap-3">
+                <ShieldAlert className="w-6 h-6 text-red-600 flex-shrink-0 mt-0.5" />
+                <div className="flex-1">
+                  <p className="text-sm font-semibold text-red-800">
+                    Security policy blocked this run
+                  </p>
+                  <p className="text-xs text-red-700 mt-1">
+                    {unfixable.length} unfixable HIGH/CRITICAL finding(s) have no upstream fix.
+                    The recommendation is to <strong>block</strong>. You can override and
+                    continue anyway (you accept the risk), or follow the recommendation and
+                    cancel the run.
+                  </p>
+                  {securityError && (
+                    <p className="text-xs text-red-700 mt-2 flex items-center gap-1">
+                      <AlertCircle className="w-3.5 h-3.5" /> {securityError}
+                    </p>
+                  )}
+                  <div className="flex flex-wrap gap-3 mt-3">
+                    <button
+                      onClick={() => decideSecurity(false)}
+                      disabled={securitySubmitting}
+                      className="px-5 py-2 rounded-full text-sm font-semibold bg-red-600 text-white hover:brightness-110 transition-all flex items-center gap-2 disabled:opacity-50"
+                    >
+                      {securitySubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Ban className="w-4 h-4" />}
+                      Block (recommended)
+                    </button>
+                    <button
+                      onClick={() => decideSecurity(true)}
+                      disabled={securitySubmitting}
+                      className="px-5 py-2 rounded-full text-sm font-semibold border-2 border-red-500 text-red-700 hover:bg-red-100 transition-all flex items-center gap-2 disabled:opacity-50"
+                      title="Accept the risk and continue the pipeline"
+                    >
+                      {securitySubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <ChevronRight className="w-4 h-4" />}
+                      Acknowledge &amp; Continue Anyway
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Immediate feedback during the brief block→terminal transition;
+              once status flips to 'blocked' the top failure banner takes over. */}
+          {securityDecision === 'blocked' && !blocked && (
+            <div className="nephele-card border-red-200 bg-red-50 flex items-center gap-3">
+              <Ban className="w-5 h-5 text-red-600" />
+              <p className="text-sm font-medium text-red-700">
+                Blocking the run…
+              </p>
+            </div>
+          )}
+
           {allFindings.length === 0 ? (
             <div className={`nephele-card text-center py-10 ${
               audit?.scanner_warnings?.length ? 'border-orange-200 bg-orange-50/40' : ''
@@ -264,8 +354,6 @@ const PipelineStep2: React.FC = () => {
                 findings={unfixable}
                 expandedId={expandedId}
                 setExpandedId={setExpandedId}
-                actionState={actions}
-                onAcknowledge={(key) => setAction(key, 'acknowledged')}
               />
               <FindingsSection
                 title="Fixable Vulnerabilities"
@@ -286,7 +374,7 @@ const PipelineStep2: React.FC = () => {
                   <p className="text-muted-foreground">Fixable: <span className="text-foreground font-medium">{fixable.length}</span></p>
                   <p className="text-muted-foreground">Approved: <span className="text-accent font-medium">{approvedCount}</span></p>
                   <p className="text-muted-foreground">Declined: <span className="text-destructive font-medium">{declinedCount}</span></p>
-                  <p className="text-muted-foreground">Unfixable Acknowledged: <span className="text-foreground font-medium">{acknowledgedCount}/{unfixable.length}</span></p>
+                  <p className="text-muted-foreground">Unfixable: <span className="text-foreground font-medium">{unfixable.length}</span></p>
                 </div>
               </div>
             </>
@@ -311,21 +399,38 @@ const PipelineStep2: React.FC = () => {
             >
               Back
             </button>
-            <button
-              onClick={() => { window.scrollTo(0, 0); navigate(`/pipeline/${runId}/architecture`); }}
-              disabled={!archReady}
-              className="nephele-gradient-cta text-white px-8 py-3 rounded-full font-semibold shadow-lg hover:brightness-110 transition-all flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
-              title={
-                archReady
-                  ? 'Continue to the architecture review'
-                  : `Waiting for architecture_proposer (current stage: ${stage})`
-              }
-            >
-              {archReady
-                ? <>Proceed to Architecture <ChevronRight className="w-4 h-4" /></>
-                : <><Loader2 className="w-4 h-4 animate-spin" /> Waiting for architecture…</>
-              }
-            </button>
+            {failed ? (
+              // Terminal (blocked / failed): there's no architecture to proceed
+              // to — offer a fresh start instead of a misleading "waiting" button.
+              <button
+                onClick={() => { window.scrollTo(0, 0); navigate('/pipeline/start'); }}
+                className="nephele-gradient-cta text-white px-8 py-3 rounded-full font-semibold shadow-lg hover:brightness-110 transition-all flex items-center gap-2"
+              >
+                Start New Pipeline <ChevronRight className="w-4 h-4" />
+              </button>
+            ) : atSecurityGate ? (
+              // Paused for the security decision — the choice is the gate card
+              // above, so don't show a Proceed button here.
+              <span className="text-sm text-muted-foreground">
+                Choose <strong>Block</strong> or <strong>Continue Anyway</strong> above.
+              </span>
+            ) : (
+              <button
+                onClick={() => { window.scrollTo(0, 0); navigate(`/pipeline/${runId}/architecture`); }}
+                disabled={!archReady}
+                className="nephele-gradient-cta text-white px-8 py-3 rounded-full font-semibold shadow-lg hover:brightness-110 transition-all flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                title={
+                  archReady
+                    ? 'Continue to the architecture review'
+                    : `Waiting for architecture_proposer (current stage: ${stage})`
+                }
+              >
+                {archReady
+                  ? <>Proceed to Architecture <ChevronRight className="w-4 h-4" /></>
+                  : <><Loader2 className="w-4 h-4 animate-spin" /> Waiting for architecture…</>
+                }
+              </button>
+            )}
           </div>
         );
       })()}

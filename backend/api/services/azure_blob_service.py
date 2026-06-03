@@ -233,6 +233,31 @@ class AzureBlobService:
         logger.info(f"[Azure] Uploaded {count}/{len(files)} artifacts → {prefix}")
         return prefix, count
 
+    def download_run_artifacts(self, run_id: str) -> dict[str, str]:
+        """Download every artifact saved for a run, keyed by path relative to
+        the run folder (e.g. "terraform/main.tf", "k8s/deployment.yaml").
+
+        Returns {} when blob storage isn't configured or nothing was uploaded.
+        Used to show a run's generated artifacts even after its workspace is
+        gone (e.g. an old run that can't be resumed).
+        """
+        if not self.client:
+            return {}
+
+        prefix = f"runs/{run_id}/"
+        out: dict[str, str] = {}
+        try:
+            container = self.client.get_container_client(ARTIFACTS_CONTAINER_NAME)
+            for blob in container.list_blobs(name_starts_with=prefix):
+                try:
+                    data = container.download_blob(blob.name).readall()
+                    out[blob.name[len(prefix):]] = data.decode("utf-8", errors="replace")
+                except Exception as e:
+                    logger.warning(f"[Azure] failed to download artifact {blob.name}: {e}")
+        except Exception as e:
+            logger.warning(f"[Azure] failed to list artifacts for run {run_id}: {e}")
+        return out
+
 
 # Global service instance
 blob_service = AzureBlobService()
