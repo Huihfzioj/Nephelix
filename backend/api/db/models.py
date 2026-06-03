@@ -26,7 +26,6 @@ class PipelineRun(Base):
     user_id         = Column(String(255), nullable=False, default="api_user")
 
     cloud_provider  = Column(String(50),  nullable=False, default="aws")
-    policy_profile  = Column(String(50),  nullable=False, default="standard")
 
     # Lifecycle. status vocabulary mirrors the in-memory store:
     #   pending / running / completed / failed / blocked

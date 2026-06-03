@@ -28,8 +28,6 @@ _scans: dict[str, dict] = {}
 
 class ScanRequest(BaseModel):
     repo_url: str
-    # "standard" → Trivy + Semgrep; "strict" → also Joern deep analysis.
-    policy_profile: str = "standard"
 
 
 class ScanRunResponse(BaseModel):
@@ -73,7 +71,7 @@ class CommitFixesResponse(BaseModel):
 
 # ── Background scan runner ────────────────────────────────────────────────────
 
-async def _run_scan(scan_id: str, repo_url: str, policy_profile: str) -> None:
+async def _run_scan(scan_id: str, repo_url: str) -> None:
     """Clone `repo_url` into a sandbox, run the source security scan, and
     store the findings in `_scans[scan_id]`."""
     _scans[scan_id]["status"] = "running"
@@ -103,7 +101,7 @@ async def _run_scan(scan_id: str, repo_url: str, policy_profile: str) -> None:
                 user_id="api_user",
                 repo_url=repo_url,
                 vcs_adapter=sandbox,
-                config=PipelineConfig(policy_profile=policy_profile),
+                config=PipelineConfig(),
             )
             agent = SourceSecurityScanAgent()
             result = await agent._execute(state)
@@ -157,9 +155,7 @@ async def start_scan(request: ScanRequest, background_tasks: BackgroundTasks):
         "error": None,
     }
 
-    background_tasks.add_task(
-        _run_scan, scan_id, repo_url, request.policy_profile or "standard"
-    )
+    background_tasks.add_task(_run_scan, scan_id, repo_url)
 
     return ScanRunResponse(
         scan_id=scan_id,

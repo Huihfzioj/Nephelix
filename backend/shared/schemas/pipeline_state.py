@@ -465,7 +465,10 @@ class PipelineConfig(BaseModel):
     # set, the FinOps agent flags the Infracost estimate as over/under budget.
     monthly_budget_usd : Optional[float] = None
     preferred_cloud : Optional[CloudProvider] = None
-    policy_profile : str = "standard" # strict | standard | minimal
+    # IDs of the org's custom OPA policies the user selected (in the wizard)
+    # to enforce on THIS run. When non-empty, the iac_security agent evaluates
+    # exactly these (scoped to the run's org_id + cloud provider); when empty
+    # it falls back to the org's enabled-by-default policies.
     custom_policies:  list[str]        = Field(default_factory=list)
     # Cloud deployment parameters
     cloud_region:         str      = ""               # e.g. "eastus", "us-east-1", "europe-west1"
@@ -1146,6 +1149,9 @@ class PipelineState(BaseModel):
     #-----------Identity-----------
     run_id: str
     user_id: str
+    # Organisation that owns this run — scopes which custom OPA policies the
+    # iac_security agent loads/evaluates. Empty when the run isn't org-scoped.
+    org_id: str = ""
     repo_url: str
     config: PipelineConfig = Field(default_factory=PipelineConfig)
     status: DeploymentStatus = DeploymentStatus.PENDING

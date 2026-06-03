@@ -157,7 +157,6 @@ class MockPipelineState:
         self.iac_output = None
         
 class MockConfig:
-    policy_profile = "standard"
     custom_policies = []
 
 class MockCloudSelection:

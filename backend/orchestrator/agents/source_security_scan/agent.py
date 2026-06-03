@@ -38,7 +38,10 @@ class SourceSecurityScanAgent(BaseAgent):
         if not vcs_adapter:
             raise ValueError("vcs_adapter is required")
 
-        enable_deep = (state.config.policy_profile or "standard") == "strict"
+        # Joern deep analysis is disabled (it was previously gated by the now
+        # removed `policy_profile == "strict"`). Re-enable via a dedicated flag
+        # if deep scanning is reintroduced.
+        enable_deep = False
         findings: list[dict] = []
         # Soft scanner failures surface here.  See AuditReport.scanner_warnings
         # for the rationale — we don't want "trivy DB couldn't download"
@@ -566,7 +569,6 @@ async def main():
                 repo_url=test_repo_url,
                 vcs_adapter=adapter,
                 config=PipelineConfig(
-                    policy_profile="standard",
                     enable_finops=False,
                 )
             )
@@ -574,7 +576,6 @@ async def main():
             logger_main.info("[scan] Starting security scans...")
             logger_main.info("[scan]   - Trivy: Vulnerability scanning")
             logger_main.info("[scan]   - Semgrep: Pattern-based security scanning")
-            logger_main.info("[scan]   - Joern: %s", "ENABLED" if state.config.policy_profile == "strict" else "DISABLED")
 
             agent = SourceSecurityScanAgent()
             result = await agent._execute(state)

@@ -73,7 +73,6 @@ def _run_migrations() -> None:
             org_id                VARCHAR(36),
             user_id               VARCHAR(255) NOT NULL DEFAULT 'api_user',
             cloud_provider        VARCHAR(50) NOT NULL DEFAULT 'aws',
-            policy_profile        VARCHAR(50) NOT NULL DEFAULT 'standard',
             status                VARCHAR(50) NOT NULL DEFAULT 'pending',
             stage                 VARCHAR(100) NOT NULL DEFAULT 'queued',
             progress              INTEGER NOT NULL DEFAULT 0,

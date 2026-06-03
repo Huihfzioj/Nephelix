@@ -62,7 +62,6 @@ def create_pipeline_run(
     run_id: str,
     repo_url: str,
     cloud_provider: str = "aws",
-    policy_profile: str = "standard",
     user_id: str = "api_user",
     org_id: Optional[str] = None,
 ) -> None:
@@ -76,7 +75,6 @@ def create_pipeline_run(
             repo_url=repo_url,
             repository_name=_repo_name(repo_url),
             cloud_provider=cloud_provider or "aws",
-            policy_profile=policy_profile or "standard",
             user_id=user_id or "api_user",
             org_id=org_id,
             status="pending",

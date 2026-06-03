@@ -36,7 +36,10 @@ _runs: dict[str, dict] = {}
 class PipelineRequest(BaseModel):
     repo_url: str
     cloud_provider: str = "aws"
-    policy_profile: str = "standard"
+    # IDs of the org's custom OPA policies the user ticked in the wizard to
+    # enforce on this run (from GET /api/v1/policies/?org_id=…). Empty = use
+    # the org's enabled-by-default policies. Evaluated by the iac_security agent.
+    custom_policies: list[str] = Field(default_factory=list)
     # Optional ownership context so the persisted run can be scoped to an
     # org / user on the dashboard.  The wizard may omit these; they default
     # to an unscoped api_user run.
@@ -369,13 +372,17 @@ async def _drive_pipeline(run_id: str, stream_input) -> None:
             cleanup_workspace(run_id)
 
 
-async def run_pipeline(run_id: str, repo_url: str, config: PipelineConfig):
+async def run_pipeline(
+    run_id: str, repo_url: str, config: PipelineConfig,
+    org_id: str = "", user_id: str = "api_user",
+):
     """Start a fresh pipeline run — drives the checkpointed graph to its first
     gate pause or to completion."""
     _runs[run_id]["status"] = "running"
     update_pipeline_run(run_id, status="running")
     state = PipelineState(
-        run_id=run_id, user_id="api_user", repo_url=repo_url, config=config,
+        run_id=run_id, user_id=user_id or "api_user", org_id=org_id or "",
+        repo_url=repo_url, config=config,
     )
     await _drive_pipeline(run_id, state)
 
@@ -410,7 +417,7 @@ async def start_pipeline(
     except (ValueError, AttributeError):
         preferred_cloud = None
     config = PipelineConfig(
-        policy_profile=request.policy_profile,
+        custom_policies=request.custom_policies,
         require_architecture_approval=request.require_architecture_approval,
         require_extraction_approval=request.require_extraction_approval,
         preferred_cloud=preferred_cloud,
@@ -431,12 +438,14 @@ async def start_pipeline(
         run_id=run_id,
         repo_url=request.repo_url,
         cloud_provider=request.cloud_provider,
-        policy_profile=request.policy_profile,
         user_id=request.user_id or "api_user",
         org_id=request.org_id,
     )
 
-    background_tasks.add_task(run_pipeline, run_id, request.repo_url, config)
+    background_tasks.add_task(
+        run_pipeline, run_id, request.repo_url, config,
+        request.org_id or "", request.user_id or "api_user",
+    )
 
     return PipelineRunResponse(
         run_id=run_id,
@@ -481,7 +490,6 @@ class PipelineRunSummary(BaseModel):
     stage: str
     progress: int
     cloud_provider: str
-    policy_profile: str
     org_id: str | None = None
     user_id: str
     cost_estimate: float | None = None
@@ -502,7 +510,6 @@ class PipelineRunSummary(BaseModel):
             stage=row.stage,
             progress=row.progress or 0,
             cloud_provider=row.cloud_provider,
-            policy_profile=row.policy_profile,
             org_id=row.org_id,
             user_id=row.user_id,
             cost_estimate=row.cost_estimate,
