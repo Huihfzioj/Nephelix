@@ -1,8 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { mockApprovalGate, mockAnalysis } from '@/data/mockData';
 import { useNavigate, useParams } from 'react-router-dom';
-import { AlertCircle, Check, X, MessageSquare, Shield, DollarSign, GitPullRequest, Network, FileText, Loader2 } from 'lucide-react';
-import { apiClient } from '@/api/client';
+import { AlertCircle, Check, X, MessageSquare, Shield, DollarSign, GitPullRequest, GitBranch, ExternalLink, Network, FileText, Loader2 } from 'lucide-react';
+import { apiClient, type CommitArtifactsResponse } from '@/api/client';
 import { usePipelineRun } from '@/hooks/usePipelineRun';
 
 const tabs = [
@@ -26,14 +26,53 @@ const PipelineStep6: React.FC = () => {
   // backend to acknowledge the decision.
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  // "Commit generated artifacts to GitHub" — independent of approve/reject.
+  const [committing, setCommitting] = useState(false);
+  const [commitBranch, setCommitBranch] = useState('nephelix/generated-iac');
+  const [commitOpenPr, setCommitOpenPr] = useState(true);
+  const [commitResult, setCommitResult] = useState<CommitArtifactsResponse | null>(null);
+  const [commitError, setCommitError] = useState<string | null>(null);
 
   useEffect(() => { window.scrollTo(0, 0); }, []);
+
+  const commitArtifacts = async () => {
+    if (!runId) return;
+    setCommitError(null);
+    setCommitResult(null);
+    setCommitting(true);
+    try {
+      const res = await apiClient.commitRunArtifacts(runId, {
+        branch: commitBranch.trim() || 'nephelix/generated-iac',
+        open_pr: commitOpenPr,
+      });
+      setCommitResult(res);
+    } catch (err) {
+      setCommitError(err instanceof Error ? err.message : 'Failed to commit to GitHub.');
+    } finally {
+      setCommitting(false);
+    }
+  };
 
   // Real summary values from the live run (fall back to mock when absent).
   const realSecurity = runData?.security_summary as
     | { compliance_passed?: boolean; critical?: number; high?: number; fixable?: number; unfixable?: number }
     | undefined;
   const realArch = runData?.architecture as { primary_language?: string; architecture_type?: string } | undefined;
+  // Real FinOps cost estimate (Infracost) from the finops node — replaces the
+  // old mock cost numbers.
+  const cost = runData?.iac_cost_estimate as {
+    available?: boolean;
+    currency?: string;
+    total_monthly_cost_usd?: number;
+    over_budget?: boolean;
+    budget_usd?: number | null;
+    estimated_savings_usd?: number;
+    top_cost_drivers?: { name?: string; monthly_cost_usd?: number; resource_type?: string }[];
+    recommendations?: { title?: string; estimated_savings_usd?: number }[];
+    error?: string | null;
+  } | undefined;
+  const monthly = cost?.available ? (cost.total_monthly_cost_usd ?? 0) : null;
+  const fmt = (n: number) => n.toLocaleString(undefined, { maximumFractionDigits: 0 });
 
   // Backend signals readiness via status === 'awaiting_approval'.  If we
   // landed here too early, show a "waiting" state so the user understands
@@ -153,8 +192,10 @@ const PipelineStep6: React.FC = () => {
           value={realSecurity ? (realSecurity.compliance_passed ? 'PASS' : 'FAIL') : gate.summaryData.complianceStatus}
           highlight
         />
-        {/* Cost still mock — backend doesn't compute monthly $ yet. */}
-        <QuickStat label="Monthly Cost" value={`$${gate.summaryData.costMonthly.toLocaleString()}`} />
+        <QuickStat
+          label="Monthly Cost"
+          value={monthly !== null ? `$${fmt(monthly)}` : (cost ? 'n/a' : '—')}
+        />
       </div>
 
       <div className="flex gap-1 border-b border-gray-200">
@@ -198,28 +239,135 @@ const PipelineStep6: React.FC = () => {
         )}
         {activeTab === 'cost' && (
           <div className="space-y-3">
-            <h3 className="font-semibold text-foreground">Cost Analysis</h3>
-            <div className="grid grid-cols-2 gap-4">
-              <div className="p-4 rounded-lg bg-gray-50">
-                <p className="text-xs text-muted-foreground">Monthly</p>
-                <p className="text-2xl font-bold text-foreground">${gate.summaryData.costMonthly.toLocaleString()}</p>
-              </div>
-              <div className="p-4 rounded-lg bg-gray-50">
-                <p className="text-xs text-muted-foreground">Annual</p>
-                <p className="text-2xl font-bold text-foreground">${gate.summaryData.costAnnual.toLocaleString()}</p>
-              </div>
-            </div>
-            <p className="text-xs text-muted-foreground italic">Using reserved instances could save ~30% ($372/month)</p>
+            <h3 className="font-semibold text-foreground">Cost Analysis (Infracost)</h3>
+            {!cost && (
+              <p className="text-sm text-muted-foreground">
+                Cost estimate not available yet — it&apos;s produced by the FinOps stage just before this gate.
+              </p>
+            )}
+            {cost && monthly === null && (
+              <p className="text-sm text-orange-600">
+                Couldn&apos;t price this infrastructure{cost.error ? `: ${cost.error}` : '.'}
+              </p>
+            )}
+            {monthly !== null && (
+              <>
+                <div className="grid grid-cols-2 gap-4">
+                  <div className="p-4 rounded-lg bg-gray-50">
+                    <p className="text-xs text-muted-foreground">Projected monthly</p>
+                    <p className="text-2xl font-bold text-foreground">${fmt(monthly)}</p>
+                  </div>
+                  <div className="p-4 rounded-lg bg-gray-50">
+                    <p className="text-xs text-muted-foreground">Projected annual</p>
+                    <p className="text-2xl font-bold text-foreground">${fmt(monthly * 12)}</p>
+                  </div>
+                </div>
+                {cost?.budget_usd != null && (
+                  <p className={`text-sm ${cost.over_budget ? 'text-red-600' : 'text-accent'}`}>
+                    {cost.over_budget ? '⚠ Over' : '✓ Within'} budget (${fmt(cost.budget_usd)}/mo)
+                  </p>
+                )}
+                {(cost?.top_cost_drivers?.length ?? 0) > 0 && (
+                  <div>
+                    <p className="text-xs font-medium text-muted-foreground mb-1">Top cost drivers</p>
+                    <div className="space-y-1">
+                      {cost!.top_cost_drivers!.slice(0, 5).map((d, i) => (
+                        <div key={i} className="flex justify-between text-sm">
+                          <span className="font-mono text-muted-foreground truncate">{d.resource_type || d.name}</span>
+                          <span className="text-foreground">${fmt(d.monthly_cost_usd ?? 0)}/mo</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {(cost?.estimated_savings_usd ?? 0) > 0 && (
+                  <p className="text-sm text-accent">
+                    Potential savings: ~${fmt(cost!.estimated_savings_usd!)}/mo
+                    {cost?.recommendations?.length ? ` (${cost.recommendations.length} recommendation${cost.recommendations.length === 1 ? '' : 's'})` : ''}
+                  </p>
+                )}
+              </>
+            )}
           </div>
         )}
         {activeTab === 'github' && (
-          <div className="space-y-3">
-            <h3 className="font-semibold text-foreground">GitHub Integration</h3>
-            <div className="space-y-2 text-sm">
-              <p className="text-muted-foreground">Branch: <code className="text-accent bg-accent/5 px-1.5 py-0.5 rounded">{gate.githubPRDetails.branch}</code></p>
-              <p className="text-muted-foreground">PR: <span className="text-foreground font-medium">{gate.githubPRDetails.prTitle}</span></p>
-              <p className="text-muted-foreground">Files: {gate.githubPRDetails.filesChanged} changed · {gate.githubPRDetails.linesAdded} lines added</p>
+          <div className="space-y-4">
+            <div>
+              <h3 className="font-semibold text-foreground">Commit generated artifacts to GitHub</h3>
+              <p className="text-sm text-muted-foreground mt-1">
+                Push the pipeline's generated infrastructure (Terraform, Dockerfiles,
+                Kubernetes manifests, Helm) to <span className="font-mono text-xs">{runData?.repo_url}</span>{' '}
+                on a new branch under <code className="text-accent bg-accent/5 px-1 rounded">deploy/</code>.
+              </p>
             </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <label className="block">
+                <span className="text-xs font-medium text-muted-foreground flex items-center gap-1.5 mb-1">
+                  <GitBranch className="w-3.5 h-3.5" /> Branch
+                </span>
+                <input
+                  value={commitBranch}
+                  onChange={(e) => setCommitBranch(e.target.value)}
+                  className="nephele-input w-full font-mono text-sm"
+                  placeholder="nephelix/generated-iac"
+                />
+              </label>
+              <label className="flex items-end gap-2 pb-2">
+                <input
+                  type="checkbox"
+                  checked={commitOpenPr}
+                  onChange={(e) => setCommitOpenPr(e.target.checked)}
+                  className="w-4 h-4 accent-accent"
+                />
+                <span className="text-sm text-foreground">Open a pull request</span>
+              </label>
+            </div>
+
+            <button
+              onClick={commitArtifacts}
+              disabled={committing}
+              className="px-5 py-2.5 rounded-lg text-sm font-semibold border-2 border-accent text-accent hover:bg-accent/5 transition-colors flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {committing ? <Loader2 className="w-4 h-4 animate-spin" /> : <GitPullRequest className="w-4 h-4" />}
+              {committing ? 'Committing…' : 'Commit to GitHub'}
+            </button>
+
+            {commitError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700 flex items-center gap-2">
+                <AlertCircle className="w-4 h-4" /> {commitError}
+              </div>
+            )}
+
+            {commitResult && (
+              <div className="rounded-lg border border-accent/30 bg-accent/5 px-4 py-3 text-sm space-y-2">
+                <p className="font-medium text-foreground flex items-center gap-2">
+                  <Check className="w-4 h-4 text-accent" />
+                  Committed {commitResult.committed.length} file(s) to{' '}
+                  <code className="font-mono">{commitResult.branch}</code>
+                </p>
+                <div className="flex flex-wrap gap-4">
+                  {commitResult.commit_url && (
+                    <a href={commitResult.commit_url} target="_blank" rel="noreferrer"
+                       className="text-accent hover:underline flex items-center gap-1">
+                      View commit <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  )}
+                  {commitResult.pr_url && (
+                    <a href={commitResult.pr_url} target="_blank" rel="noreferrer"
+                       className="text-accent hover:underline flex items-center gap-1">
+                      View pull request <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  )}
+                </div>
+                {commitResult.skipped.length > 0 && (
+                  <p className="text-xs text-orange-600">
+                    {commitResult.skipped.length} file(s) skipped:{' '}
+                    {commitResult.skipped.map((s) => s.file).join(', ')}
+                  </p>
+                )}
+              </div>
+            )}
           </div>
         )}
       </div>

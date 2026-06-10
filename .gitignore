@@ -13,4 +13,4 @@ frontend/src/assets/
 frontend/dist/
 output.txt
 artifact_output/
-
+sonar-project.properties

@@ -86,6 +86,11 @@ def _run_migrations() -> None:
         )""",
         "CREATE INDEX IF NOT EXISTS idx_pipeline_org_status ON pipeline_runs (org_id, status)",
         "CREATE INDEX IF NOT EXISTS idx_pipeline_created_at ON pipeline_runs (created_at)",
+        "ALTER TABLE pipeline_runs ADD COLUMN IF NOT EXISTS deployment_status VARCHAR(50)",
+        "ALTER TABLE pipeline_runs ADD COLUMN IF NOT EXISTS state_backend_ref VARCHAR(512)",
+        "ALTER TABLE pipeline_runs ADD COLUMN IF NOT EXISTS deployment_error TEXT",
+        "ALTER TABLE pipeline_runs ADD COLUMN IF NOT EXISTS deployment_outputs TEXT",
+        "CREATE INDEX IF NOT EXISTS idx_pipeline_deployment ON pipeline_runs (deployment_status)",
         "ALTER TABLE cloud_accounts ADD COLUMN IF NOT EXISTS monthly_budget_usd FLOAT",
         """CREATE TABLE IF NOT EXISTS power_schedules (
             id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),

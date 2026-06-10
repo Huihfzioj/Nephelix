@@ -97,13 +97,28 @@ def update_pipeline_run(
     stage: Optional[str] = None,
     error: Optional[str] = None,
     cost_estimate: Optional[float] = None,
+    deployment_status: Optional[str] = None,
+    state_backend_ref: Optional[str] = None,
+    deployment_error: Optional[str] = None,
+    deployment_outputs: Optional[str] = None,
 ) -> None:
-    """Update lifecycle fields on the run row (best-effort)."""
+    """Update lifecycle fields on the run row (best-effort).
+
+    For `state_backend_ref` / `deployment_error`, pass an empty string to CLEAR
+    the column (None means 'leave unchanged')."""
     db = SessionLocal()
     try:
         row = db.get(PipelineRun, run_id)
         if row is None:
             return
+        if deployment_status is not None:
+            row.deployment_status = deployment_status
+        if state_backend_ref is not None:
+            row.state_backend_ref = state_backend_ref or None
+        if deployment_error is not None:
+            row.deployment_error = deployment_error or None
+        if deployment_outputs is not None:
+            row.deployment_outputs = deployment_outputs or None
         if status is not None:
             row.status = status
             if status in _TERMINAL:

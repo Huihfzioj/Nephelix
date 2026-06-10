@@ -109,20 +109,27 @@ def _build_prompt(state: PipelineState, cloud: str) -> tuple[str, str]:
     platforms = ", ".join(_PLATFORMS_BY_CLOUD.get(cloud, []))
     ingresses = ", ".join(_INGRESS_BY_CLOUD.get(cloud, []))
 
-    ext_services = []
+    _modes = getattr(arch, "data_service_modes", {}) or {}
+    managed_deps, external_deps = [], []
     for e in (getattr(arch, "external_services", []) or []):
-        ext_services.append({
+        entry = {
             "name":    e.name,
             "type":    getattr(e.type, "value", str(e.type)),
             "subtype": getattr(e, "subtype", ""),
-        })
+        }
+        (external_deps if _modes.get(e.name, "managed") == "external"
+         else managed_deps).append(entry)
 
     system = (
         "You are a senior cloud architect. Given an architecture report and a "
         "selected cloud, choose the concrete deployment architecture: compute "
-        "platform, networking, data services (one per external dependency), "
-        "ingress, and observability. Be conservative — prefer managed services, "
-        "single-region, multi-AZ only when the config asks for HA. "
+        "platform, networking, data services, ingress, and observability. Be "
+        "conservative — prefer managed services, single-region, multi-AZ only "
+        "when the config asks for HA. "
+        "IMPORTANT: create a data_services entry ONLY for MANAGED dependencies. "
+        "Dependencies the operator marked EXTERNAL keep their own connection — do "
+        "NOT provision them, do NOT add them to data_services, and do NOT describe "
+        "them as 'managed' in the rationale (call them external). "
         "Output ONLY a JSON object matching the schema below. No markdown, no prose."
     )
 
@@ -134,7 +141,7 @@ def _build_prompt(state: PipelineState, cloud: str) -> tuple[str, str]:
         "ingress":           f"one of: {ingresses}",
         "data_services": [
             {
-                "name":   "(MUST echo an external_services.name)",
+                "name":   "(MUST echo a MANAGED dependency name; omit external ones)",
                 "kind":   "managed | serverless | self_hosted",
                 "engine": "postgres | mysql | redis | mongodb | ...",
                 "sku":    "concrete instance class for the cloud",
@@ -150,7 +157,10 @@ def _build_prompt(state: PipelineState, cloud: str) -> tuple[str, str]:
         f"## Cloud (locked)\n{cloud}",
         f"## High availability requested\n{getattr(cfg, 'high_availability', False)}",
         f"## Prefer managed services\n{getattr(cfg, 'use_managed_services', True)}",
-        f"## External dependencies (must each map to one data_services entry)\n{json.dumps(ext_services, indent=2)}",
+        f"## Managed dependencies (create ONE data_services entry for each)\n{json.dumps(managed_deps, indent=2)}",
+        f"## External dependencies — operator keeps these; DO NOT provision, "
+        f"DO NOT add to data_services, and call them 'external' (not 'managed') "
+        f"in the rationale\n{json.dumps(external_deps, indent=2)}",
         f"## Available curated recipes\n{recipes_md}",
         f"## Architecture report\n{report_str}",
         f"## Output schema (JSON only)\n```json\n{json.dumps(schema, indent=2)}\n```",

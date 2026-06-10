@@ -13,7 +13,7 @@ import { usePipelineRun } from '@/hooks/usePipelineRun';
 import { apiClient } from '@/api/client';
 import type {
   ReportEditsPayload, ServiceEditPayload, ExternalServiceEditPayload,
-  IngressRouteEditPayload, WorkloadProfileEditPayload,
+  IngressRouteEditPayload, WorkloadProfileEditPayload, ExternalSecretPayload,
 } from '@/api/client';
 
 // Deployable ServiceKind values offered in the per-service "kind" selector.
@@ -72,9 +72,26 @@ const PipelineStep3: React.FC = () => {
   const [workloadEdits, setWorkloadEdits] = useState<Record<string, WorkloadEditState>>({});
   // Editor 3 — managed-vs-external choice, keyed by data dependency name.
   const [dbModes, setDbModes] = useState<Record<string, 'managed' | 'external'>>({});
+  // External-dependency connection strings, keyed by service name → {env_var,value}.
+  const [extSecrets, setExtSecrets] = useState<Record<string, { env_var: string; value: string }>>({});
   const editSeededRef = React.useRef(false);
 
   const ingressKey = (path: string, svc: string) => `${path} ${svc}`;
+
+  // Best-guess the app env var an external dependency's connection string fills,
+  // from the report's detected secret env vars (e.g. mongodb → MONGO_URI).
+  const guessEnvVar = (subtype: string, type: string): string => {
+    const keys = [...(report?.secret_env_vars ?? []), ...(report?.required_env_vars ?? [])];
+    const hint = `${subtype} ${type}`.toLowerCase();
+    const want = hint.includes('mongo') ? ['MONGO', 'MONGODB']
+      : hint.includes('postgres') || hint.includes('sql') ? ['POSTGRES', 'DATABASE', 'PG']
+      : hint.includes('redis') ? ['REDIS']
+      : ['DATABASE', 'DB'];
+    const hit = keys.find((k) => want.some((w) => k.toUpperCase().includes(w))
+      && /(URL|URI|DSN|CONNECTION|CONN)/.test(k.toUpperCase()))
+      || keys.find((k) => want.some((w) => k.toUpperCase().includes(w)));
+    return hit || 'DATABASE_URL';
+  };
 
   useEffect(() => { window.scrollTo(0, 0); }, []);
 
@@ -409,6 +426,18 @@ const PipelineStep3: React.FC = () => {
       if (mode !== orig) modesDirty = true;
     }
     if (modesDirty) edits.data_service_modes = modesPatch;
+
+    // Editor 3 — external dependency connection strings (only for services
+    // actually marked external + with a value provided).
+    const externalSecrets: ExternalSecretPayload[] = [];
+    for (const [name, mode] of Object.entries(dbModes)) {
+      if (mode !== 'external') continue;
+      const sec = extSecrets[name];
+      if (sec && sec.env_var.trim() && sec.value.trim()) {
+        externalSecrets.push({ service_name: name, env_var: sec.env_var.trim(), value: sec.value });
+      }
+    }
+    if (externalSecrets.length) edits.external_secrets = externalSecrets;
 
     // Scaling diffs.
     if (scaling) {
@@ -1097,12 +1126,23 @@ const PipelineStep3: React.FC = () => {
                       {e.type}{e.subtype ? ` · ${e.subtype}` : ''}{e.version ? ` · v${e.version}` : ''}
                     </p>
                     {extractionGate ? (
+                      <>
                       <div className="mt-2 inline-flex rounded-md border border-gray-200 overflow-hidden text-xs">
                         {(['managed', 'external'] as const).map((m) => (
                           <button
                             key={m}
                             type="button"
-                            onClick={() => setDbModes((prev) => ({ ...prev, [e.name]: m }))}
+                            onClick={() => setDbModes((prev) => {
+                              const next = { ...prev, [e.name]: m };
+                              // Pre-seed the env-var guess when switching to external.
+                              if (m === 'external' && !extSecrets[e.name]) {
+                                setExtSecrets((s) => ({
+                                  ...s,
+                                  [e.name]: { env_var: guessEnvVar(e.subtype || '', String(e.type)), value: '' },
+                                }));
+                              }
+                              return next;
+                            })}
                             className={`px-2.5 py-1 transition-colors ${
                               mode === m
                                 ? (m === 'managed' ? 'bg-accent text-white' : 'bg-orange-500 text-white')
@@ -1113,6 +1153,31 @@ const PipelineStep3: React.FC = () => {
                           </button>
                         ))}
                       </div>
+                      {mode === 'external' && (
+                        <div className="mt-2 space-y-1.5 w-72 max-w-full">
+                          <input
+                            value={extSecrets[e.name]?.env_var ?? ''}
+                            onChange={(ev) => setExtSecrets((s) => ({
+                              ...s, [e.name]: { env_var: ev.target.value, value: s[e.name]?.value ?? '' },
+                            }))}
+                            placeholder="App env var (e.g. MONGO_URI)"
+                            className="nephele-input w-full text-xs font-mono"
+                          />
+                          <input
+                            type="password"
+                            value={extSecrets[e.name]?.value ?? ''}
+                            onChange={(ev) => setExtSecrets((s) => ({
+                              ...s, [e.name]: { env_var: s[e.name]?.env_var ?? '', value: ev.target.value },
+                            }))}
+                            placeholder="Connection string (e.g. mongodb+srv://…)"
+                            className="nephele-input w-full text-xs font-mono"
+                          />
+                          <p className="text-[11px] text-muted-foreground">
+                            Wired into the app at deploy. Not stored in the DB.
+                          </p>
+                        </div>
+                      )}
+                      </>
                     ) : (
                       <p className="text-xs mt-1">
                         <Pill text={mode === 'external' ? 'external' : 'managed'}

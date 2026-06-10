@@ -122,6 +122,13 @@ def _render_resource(r: dict, ctx: dict[str, str]) -> str:
     typ = r["type"]
     name = r["name"]
     body = _render_inputs(r.get("inputs", {}), ctx)
+    # `raw` HCL is appended verbatim (after ${} substitution) — used for nested
+    # BLOCKS (e.g. `site_config { application_stack { … } }`) that the `k = v`
+    # input renderer can't express.
+    raw = r.get("raw")
+    if raw:
+        rendered = _substitute(str(raw), ctx).strip("\n")
+        body.extend("  " + ln if ln.strip() else "" for ln in rendered.splitlines())
     return "\n".join([f'resource "{typ}" "{name}" {{', *body, "}"])
 
 
@@ -168,9 +175,13 @@ def render_recipe(
         sections.append(_render_resource(r, ctx))
         sections.append("")
     for o in recipe.get("outputs", []) or []:
-        sections.append(
-            f'output "{o["name"]}" {{\n  value = {_substitute(str(o["value"]), ctx)}\n}}'
-        )
+        body = f'  value = {_substitute(str(o["value"]), ctx)}'
+        # Outputs that expose a sensitive attribute (e.g. an API key) MUST be
+        # marked sensitive or `terraform plan` errors out ("Output refers to
+        # sensitive values"), which breaks the OPA plan-to-json pass AND apply.
+        if o.get("sensitive"):
+            body += "\n  sensitive = true"
+        sections.append(f'output "{o["name"]}" {{\n{body}\n}}')
         sections.append("")
     return "\n".join(sections).rstrip() + "\n"
 

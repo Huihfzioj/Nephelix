@@ -15,6 +15,7 @@ import {
   Activity,
   ListChecks,
   Database,
+  Rocket,
 } from 'lucide-react';
 import { listPersonalCloudAccounts } from '../../api/settingsApi';
 
@@ -23,6 +24,7 @@ const BASE_NAV_ITEMS = [
   { title: 'New Pipeline',  url: '/pipeline/start',  icon: Plus,            requiresAwsAccount: false },
   { title: 'My Policies',   url: '/policies',        icon: ScrollText,      requiresAwsAccount: false },
   { title: 'Pipelines',     url: '/pipeline',        icon: GitBranch,       requiresAwsAccount: false },
+  { title: 'Deployments',   url: '/deployments',     icon: Rocket,          requiresAwsAccount: false },
   { title: 'Security',      url: '/audit',           icon: Shield,          requiresAwsAccount: false },
   { title: 'Observability', url: '/observability',   icon: Eye,             requiresAwsAccount: false },
   { title: 'Cost Dashboard',url: '/costs',           icon: DollarSign,      requiresAwsAccount: false },

@@ -1,0 +1,98 @@
+id: azure_appservice_staticweb
+description: >
+  Azure PaaS for a static frontend + containerized backend + EXTERNAL database
+  (e.g. MongoDB Atlas). Backend runs on App Service from an image in ACR;
+  frontend on Static Web Apps. No VNet/ingress needed — both PaaS services
+  self-expose. The deploy stage builds + pushes the backend image, points the
+  Web App at it, sets the app settings (incl. the external DB connection
+  string), and deploys the built frontend to the Static Web App.
+match:
+  cloud: azure
+  external_services_any_of: [mongo, mongodb, atlas]
+
+resources:
+  - type: random_id
+    name: suffix
+    inputs:
+      byte_length: '4'
+
+  - type: azurerm_resource_group
+    name: rg
+    inputs:
+      name: '"${project}-rg"'
+      location: 'var.region'
+
+  # Registry for the backend image (admin enabled so App Service can pull
+  # without a managed-identity role-assignment dance).
+  - type: azurerm_container_registry
+    name: acr
+    inputs:
+      name: '"acr${random_id.suffix.hex}"'
+      resource_group_name: 'azurerm_resource_group.rg.name'
+      location: 'azurerm_resource_group.rg.location'
+      sku: '"Basic"'
+      admin_enabled: 'true'
+
+  - type: azurerm_service_plan
+    name: plan
+    inputs:
+      name: '"${project}-plan"'
+      resource_group_name: 'azurerm_resource_group.rg.name'
+      location: 'azurerm_resource_group.rg.location'
+      os_type: '"Linux"'
+      sku_name: '"B1"'
+
+  # Backend Web App — runs a container from ACR. The image doesn't exist at
+  # apply time (the deploy builds it after), so it starts with a placeholder;
+  # the deploy stage swaps in the real image + restarts.
+  - type: azurerm_linux_web_app
+    name: backend
+    inputs:
+      name: '"${project}-api-${random_id.suffix.hex}"'
+      resource_group_name: 'azurerm_resource_group.rg.name'
+      location: 'azurerm_resource_group.rg.location'
+      service_plan_id: 'azurerm_service_plan.plan.id'
+    raw: |
+      site_config {
+        application_stack {
+          docker_image_name        = "backend:latest"
+          docker_registry_url      = "https://${azurerm_container_registry.acr.login_server}"
+          docker_registry_username = azurerm_container_registry.acr.admin_username
+          docker_registry_password = azurerm_container_registry.acr.admin_password
+        }
+      }
+      app_settings = {
+        WEBSITES_PORT                       = "8080"
+        WEBSITES_ENABLE_APP_SERVICE_STORAGE = "false"
+      }
+
+  # Frontend Static Web App (Free). NOTE: Static Web Apps is only offered in a
+  # subset of regions (westus2 / centralus / eastus2 / westeurope / eastasia) —
+  # `var.swa_region` is separate from the deploy region for that reason.
+  - type: azurerm_static_web_app
+    name: frontend
+    inputs:
+      name: '"${project}-web-${random_id.suffix.hex}"'
+      resource_group_name: 'azurerm_resource_group.rg.name'
+      location: 'var.swa_region'
+      sku_tier: '"Free"'
+      sku_size: '"Free"'
+
+outputs:
+  - name: resource_group_name
+    value: 'azurerm_resource_group.rg.name'
+  - name: acr_name
+    value: 'azurerm_container_registry.acr.name'
+  - name: acr_login_server
+    value: 'azurerm_container_registry.acr.login_server'
+  - name: app_service_name
+    value: 'azurerm_linux_web_app.backend.name'
+  - name: app_service_hostname
+    value: 'azurerm_linux_web_app.backend.default_hostname'
+  - name: static_web_app_name
+    value: 'azurerm_static_web_app.frontend.name'
+  - name: static_web_app_hostname
+    value: 'azurerm_static_web_app.frontend.default_host_name'
+  - name: static_web_app_api_key
+    value: 'azurerm_static_web_app.frontend.api_key'
+    sensitive: true

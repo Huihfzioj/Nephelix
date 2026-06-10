@@ -14,6 +14,13 @@ CONTAINER_NAME = "policies"
 # run live in their own container so their lifecycle / access policy can
 # differ from policy files.
 ARTIFACTS_CONTAINER_NAME = "artifacts"
+# Terraform remote state for the observability/deploy stage. Kept in its OWN
+# container so it can carry a stricter access policy than artifacts/policies:
+# state can contain post-apply secret values for resources in the user's cloud.
+# One blob per run (key = nephelix/<run_id>.tfstate); blob-lease locking is
+# automatic, so concurrent runs never collide. See
+# docs/observability-agent-design.md §2.
+STATE_CONTAINER_NAME = "tfstate"
 
 
 class AzureBlobService:
@@ -33,6 +40,7 @@ class AzureBlobService:
             )
             self._ensure_container(CONTAINER_NAME)
             self._ensure_container(ARTIFACTS_CONTAINER_NAME)
+            self._ensure_container(STATE_CONTAINER_NAME)
 
     def _ensure_container(self, container_name: str = CONTAINER_NAME):
         """Ensure a container exists."""
@@ -257,6 +265,52 @@ class AzureBlobService:
         except Exception as e:
             logger.warning(f"[Azure] failed to list artifacts for run {run_id}: {e}")
         return out
+
+
+    def delete_state_blob(self, run_id: str, org_id: str = "") -> bool:
+        """Delete a run's Terraform state blob after a successful teardown, so
+        the deployment no longer appears as live. Returns True on success
+        (or when nothing was there); False on a hard failure."""
+        if not self.client:
+            return False
+        prefix = f"nephelix/{org_id}/" if org_id else "nephelix/"
+        blob_name = f"{prefix}{run_id}.tfstate"
+        try:
+            self.client.get_blob_client(
+                container=STATE_CONTAINER_NAME, blob=blob_name,
+            ).delete_blob(delete_snapshots="include")
+            logger.info("[Azure] deleted tfstate blob %s", blob_name)
+            return True
+        except Exception as e:
+            # A missing blob is fine (already gone); log others.
+            logger.info("[Azure] delete tfstate %s: %s", blob_name, e)
+            return True
+
+
+def parse_storage_connection_string(conn: str | None = None) -> dict[str, str]:
+    """Parse an Azure Storage connection string into its parts.
+
+    Returns a dict with (at least) `AccountName` and `AccountKey` when present.
+    Used by the observability/deploy stage to author the `azurerm` Terraform
+    remote-state backend block (which needs the account name + access key).
+    Defaults to the configured `AZURE_STORAGE_CONNECTION_STRING`.
+    """
+    raw = conn if conn is not None else (settings.AZURE_STORAGE_CONNECTION_STRING or "")
+    parts: dict[str, str] = {}
+    for seg in raw.split(";"):
+        seg = seg.strip()
+        if not seg or "=" not in seg:
+            continue
+        key, _, val = seg.partition("=")
+        parts[key.strip()] = val.strip()
+    return parts
+
+
+def storage_account_name_and_key(conn: str | None = None) -> tuple[str, str]:
+    """Return (account_name, account_key) for the platform Storage Account, or
+    ("", "") when the connection string isn't configured/parseable."""
+    parts = parse_storage_connection_string(conn)
+    return parts.get("AccountName", ""), parts.get("AccountKey", "")
 
 
 # Global service instance

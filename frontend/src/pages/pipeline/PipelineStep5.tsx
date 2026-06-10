@@ -37,6 +37,18 @@ const PipelineStep5: React.FC = () => {
 
   const ready = Boolean(audit);
   const failed = runData?.status === 'failed' || runData?.status === 'blocked';
+  // The whole pipeline runs automatically in the background; this step just
+  // VIEWS the audit. While the run is still working (generating IaC, auditing,
+  // or remediating), the security loop is active — surface it, and don't let
+  // the user "proceed" to approval until the backend actually pauses at the
+  // human-approval gate (status === 'awaiting_approval').
+  const status = runData?.status ?? '';
+  const stage = runData?.stage ?? '';
+  const retries = runData?.iac_security_retries ?? 0;
+  const inAuditLoop = (status === 'running' || status === 'resuming')
+    && ['iac_generator', 'iac_security_scan', 'security_compliance'].includes(stage);
+  const atApprovalGate = status === 'awaiting_approval';
+  const canProceed = atApprovalGate || status === 'completed';
 
   if (!runId) {
     return (
@@ -95,6 +107,21 @@ const PipelineStep5: React.FC = () => {
             <strong>Awaiting IaC audit.</strong> This step runs after Terraform generation —
             current stage is <span className="font-mono">{runData?.stage || 'queued'}</span>.
             Results appear once <span className="font-mono">iac_security_scan</span> finishes.
+          </span>
+        </div>
+      )}
+
+      {/* The pipeline runs automatically — this banner makes the audit↔generation
+          remediation loop visible instead of looking idle. */}
+      {inAuditLoop && (
+        <div className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-700 flex items-center gap-2">
+          <Loader2 className="w-4 h-4 animate-spin flex-shrink-0" />
+          <span>
+            {stage === 'iac_generator'
+              ? 'Remediating — regenerating the Terraform to fix findings'
+              : 'Running the IaC security audit'}
+            {retries > 0 && <> · remediation attempt <strong>{retries}</strong></>}. The
+            pipeline advances on its own; results refresh here automatically.
           </span>
         </div>
       )}
@@ -167,12 +194,23 @@ const PipelineStep5: React.FC = () => {
         >
           Back
         </button>
-        <button
-          onClick={() => { window.scrollTo(0, 0); navigate(`/pipeline/${runId}/approval`); }}
-          className="nephele-gradient-cta text-white px-8 py-3 rounded-full font-semibold shadow-lg hover:brightness-110 transition-all flex items-center gap-2"
-        >
-          Proceed to Approval <ChevronRight className="w-4 h-4" />
-        </button>
+        <div className="flex flex-col items-end gap-1">
+          <button
+            onClick={() => { window.scrollTo(0, 0); navigate(`/pipeline/${runId}/approval`); }}
+            disabled={!canProceed && !failed}
+            title={canProceed || failed ? '' : 'The security audit / remediation is still running — the approval gate opens automatically when it finishes.'}
+            className="nephele-gradient-cta text-white px-8 py-3 rounded-full font-semibold shadow-lg hover:brightness-110 transition-all flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            {canProceed || failed
+              ? <>Proceed to Approval <ChevronRight className="w-4 h-4" /></>
+              : <><Loader2 className="w-4 h-4 animate-spin" /> Audit in progress…</>}
+          </button>
+          {!canProceed && !failed && (
+            <span className="text-xs text-muted-foreground">
+              The approval gate opens automatically once the audit finishes.
+            </span>
+          )}
+        </div>
       </div>
     </div>
   );

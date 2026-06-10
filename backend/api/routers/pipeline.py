@@ -1,6 +1,7 @@
 """Pipeline orchestration endpoints."""
 
 import asyncio
+import json
 import logging
 from uuid import uuid4
 
@@ -66,6 +67,15 @@ class PipelineRequest(BaseModel):
     # services) before cloud selection + architecture proposal build on them.
     # Defaults True (the wizard's intended flow); CLI/automated runs can skip.
     require_extraction_approval: bool = True
+    # Observability/deploy guard. False (default) → the post-approval
+    # observability stage does a PLAN-ONLY dry run (spends nothing). True →
+    # a real, guarded `terraform apply` against the user's connected Azure
+    # account, with remote state in the platform Storage Account.
+    enable_deploy: bool = False
+    # Name of the GitHub-token secret (in the run owner's Key Vault) to use for
+    # cloning + committing. None/empty → the process-wide default GITHUB_TOKEN.
+    # The wizard sets this when the user picks among several stored tokens.
+    github_token_ref: str | None = None
 
 
 class PipelineRunResponse(BaseModel):
@@ -105,10 +115,17 @@ class RunStatusResponse(BaseModel):
     # IaC audit findings (from the iac_security_scan / security_compliance node).
     # Drives Step 5 of the wizard.
     iac_audit_report: dict | None = None
+    # How many security→generation remediation passes have run (0 = first audit).
+    # Lets the wizard show the loop is active instead of looking stuck.
+    iac_security_retries: int = 0
     # The architecture_proposer's frozen DeploymentArchitecture.  Lets
     # Step 3 of the wizard render the locked decisions for user review
     # at the architecture-approval pause.
     proposed_architecture: dict | None = None
+    # The observability/deploy stage outcome (terraform apply / dry-run /
+    # rollback). Drives Step 8 + the ObservabilityPage. None until the
+    # observability node runs.
+    deployment_report: dict | None = None
     # ── FinOps (cost) outputs ────────────────────────────────────────────
     # Produced by the finops node, which now runs BEFORE the human-approval
     # gate.  `iac_cost_estimate` is the Infracost breakdown of the generated
@@ -147,6 +164,17 @@ class ExternalServiceEditPayload(BaseModel):
     type: str
     name: str
     subtype: str = ""
+
+
+class ExternalSecretPayload(BaseModel):
+    """Operator-supplied connection string for an EXTERNAL data dependency
+    (one kept external rather than provisioned). `env_var` is the app env var it
+    fills (e.g. MONGO_URI); `value` is the secret. NEVER stored in the report /
+    checkpoint — stashed in the process-local secrets registry and written
+    straight into the app's K8s Secret at deploy."""
+    service_name: str = ""
+    env_var: str
+    value: str
 
 
 class IngressRouteEditPayload(BaseModel):
@@ -188,6 +216,9 @@ class ReportEdits(BaseModel):
     # Managed-vs-external choice per data dependency name:
     #   "managed"  → provision a managed cloud DB; "external" → keep external.
     data_service_modes: Optional[dict[str, str]] = None
+    # Connection strings for the EXTERNAL data dependencies (managed=external).
+    # Handled out-of-band (registry → K8s Secret), never applied to the report.
+    external_secrets: list[ExternalSecretPayload] = Field(default_factory=list)
     # Report-level scaling knobs.
     min_cpu: Optional[str] = None
     min_memory: Optional[str] = None
@@ -324,6 +355,20 @@ def _handle_node_event(run_id: str, node: str, get) -> None:
         ar = get("audit_report")
         if ar:
             _runs[run_id]["iac_audit_report"] = _audit_to_dict(ar)
+        # Remediation-loop progress, so the wizard can show "audit + fix in
+        # progress (attempt N)" rather than looking idle while it loops.
+        _retries = get("iac_security_retries")
+        if _retries is not None:
+            _runs[run_id]["iac_security_retries"] = int(_retries)
+    elif node == "observability":
+        dr = get("deployment_report")
+        if dr is not None:
+            try:
+                _runs[run_id]["deployment_report"] = (
+                    dr.model_dump(mode="json") if hasattr(dr, "model_dump") else dict(dr)
+                )
+            except Exception as exc:
+                logger.warning("[pipeline] could not serialize deployment_report: %r", exc)
     elif node == "finops":
         _capture_finops(run_id, get)
 
@@ -420,7 +465,29 @@ async def _drive_pipeline(run_id: str, stream_input) -> None:
         if err_val:
             _runs[run_id]["error"] = err_val
         persist_run_artifacts(run_id, _v("iac_output"))
-        update_pipeline_run(run_id, status=final_status, stage="done", error=err_val)
+
+        # Persist the deploy outcome so deployed infrastructure can be listed +
+        # torn down later (the Terraform remote state outlives this run), and so
+        # the live-health endpoint can reach the cluster after a restart.
+        dep_status = None
+        dep_ref = None
+        dep_outputs = None
+        dr = _runs.get(run_id, {}).get("deployment_report")
+        if isinstance(dr, dict):
+            dep_status = dr.get("status")
+            dep_ref = dr.get("state_backend_ref")
+            _o = dr.get("outputs") or {}
+            dep_outputs = json.dumps({
+                "cluster_name": _o.get("cluster_name", ""),
+                "resource_group_name": _o.get("resource_group_name", ""),
+                "app_url": dr.get("app_url", ""),
+                "app_reachable": dr.get("app_reachable", False),
+            })
+        update_pipeline_run(
+            run_id, status=final_status, stage="done", error=err_val,
+            deployment_status=dep_status, state_backend_ref=dep_ref,
+            deployment_outputs=dep_outputs,
+        )
 
     except Exception as e:
         logger.error("[pipeline] run %s failed: %s", run_id, e, exc_info=True)
@@ -487,6 +554,8 @@ async def start_pipeline(
         require_architecture_approval=request.require_architecture_approval,
         require_extraction_approval=request.require_extraction_approval,
         preferred_cloud=preferred_cloud,
+        enable_deploy=request.enable_deploy,
+        github_token_ref=(request.github_token_ref or ""),
     )
 
     _runs[run_id] = {
@@ -496,6 +565,11 @@ async def start_pipeline(
         "architecture": None,
         "security_summary": None,
         "error": None,
+        # Owner + chosen GitHub token, so write-back endpoints (commit
+        # artifacts) can resolve the same token the run cloned with.
+        "user_id": request.user_id or "api_user",
+        "org_id": request.org_id or "",
+        "github_token_ref": (request.github_token_ref or ""),
     }
 
     # Persist the run immediately so the dashboard can show it (with all the
@@ -638,7 +712,9 @@ async def get_run_status(run_id: str):
         security_summary=run.get("security_summary"),
         source_audit_report=run.get("source_audit_report"),
         iac_audit_report=run.get("iac_audit_report"),
+        iac_security_retries=run.get("iac_security_retries", 0),
         proposed_architecture=run.get("proposed_architecture"),
+        deployment_report=run.get("deployment_report"),
         iac_cost_estimate=run.get("iac_cost_estimate"),
         finops_reports=run.get("finops_reports"),
         resumable=run.get("resumable", True),
@@ -666,6 +742,11 @@ class PipelineRunSummary(BaseModel):
     error: str | None = None
     artifacts_blob_prefix: str | None = None
     artifact_count: int = 0
+    # Deploy outcome (None = never deployed). Lets the dashboard/Deployments
+    # view show + tear down deployed infrastructure.
+    deployment_status: str | None = None
+    state_backend_ref: str | None = None
+    deployment_error: str | None = None     # last deploy/teardown failure reason
     created_at: str | None = None
     updated_at: str | None = None
     completed_at: str | None = None
@@ -686,6 +767,9 @@ class PipelineRunSummary(BaseModel):
             error=row.error,
             artifacts_blob_prefix=row.artifacts_blob_prefix,
             artifact_count=row.artifact_count or 0,
+            deployment_status=getattr(row, "deployment_status", None),
+            state_backend_ref=getattr(row, "state_backend_ref", None),
+            deployment_error=getattr(row, "deployment_error", None),
             created_at=row.created_at.isoformat() if row.created_at else None,
             updated_at=row.updated_at.isoformat() if row.updated_at else None,
             completed_at=row.completed_at.isoformat() if row.completed_at else None,
@@ -727,6 +811,112 @@ async def get_run(run_id: str, db: Session = Depends(get_db)):
     if row is None:
         raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
     return PipelineRunSummary.from_row(row)
+
+
+# ── Deployments (runs that applied real infra; can be torn down) ──────────────
+
+# deployment_status values that represent a real (destroyable / historical)
+# deployment. A plan-only dry run never creates anything, so it's excluded.
+_DEPLOYED_STATUSES = ("live", "destroying", "rolled_back", "failed")
+
+
+@router.get("/deployments", response_model=PipelineRunListResponse)
+async def list_deployments(
+    org_id: str | None = Query(None),
+    user_id: str | None = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+    db: Session = Depends(get_db),
+):
+    """List runs that performed a real deployment (have persisted Terraform
+    state), newest first — what the Deployments view shows. Excludes plan-only
+    dry runs (which create nothing)."""
+    query = db.query(PipelineRun).filter(
+        PipelineRun.deployment_status.in_(_DEPLOYED_STATUSES)
+    )
+    if org_id:
+        query = query.filter(PipelineRun.org_id == org_id)
+    if user_id:
+        query = query.filter(PipelineRun.user_id == user_id)
+    rows = query.order_by(PipelineRun.updated_at.desc()).limit(limit).all()
+    return PipelineRunListResponse(
+        total=len(rows),
+        runs=[PipelineRunSummary.from_row(r) for r in rows],
+    )
+
+
+class DestroyResponse(BaseModel):
+    run_id: str
+    status: str                          # "destroying"
+    message: str
+
+
+@router.post("/deployments/{run_id}/destroy", response_model=DestroyResponse)
+async def destroy_deployment(
+    run_id: str,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    """Tear down a deployed run's infrastructure (`terraform destroy` against
+    its persisted remote state). Runs in the background — poll the run's
+    `deployment_status` (destroying → rolled_back / live-on-failure)."""
+    row = db.get(PipelineRun, run_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
+    if getattr(row, "deployment_status", None) not in ("live", "failed"):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Run {run_id} is not in a destroyable state "
+                f"(deployment_status={getattr(row, 'deployment_status', None)})."
+            ),
+        )
+
+    owner_user, owner_org = row.user_id, (row.org_id or "")
+    update_pipeline_run(run_id, deployment_status="destroying", deployment_error="")
+    if run_id in _runs:
+        _runs[run_id]["deployment_status"] = "destroying"
+
+    from backend.api.services.deployments import teardown_deployment
+    background_tasks.add_task(teardown_deployment, run_id, owner_user, owner_org)
+    return DestroyResponse(
+        run_id=run_id, status="destroying",
+        message="Teardown started — terraform destroy is running.",
+    )
+
+
+@router.get("/deployments/{run_id}/health")
+async def get_deployment_health(run_id: str, db: Session = Depends(get_db)):
+    """Live health snapshot of a deployed run's cluster (pods / nodes / alerts),
+    fetched on demand via kubectl. Drives the ObservabilityPage's live view —
+    works after a restart because the cluster ref + owner are persisted."""
+    row = db.get(PipelineRun, run_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
+
+    outputs = {}
+    try:
+        outputs = json.loads(getattr(row, "deployment_outputs", None) or "{}")
+    except Exception:
+        outputs = {}
+    cluster = outputs.get("cluster_name", "")
+    rg = outputs.get("resource_group_name", "")
+    if not cluster or not rg:
+        return {
+            "ok": False,
+            "error": "This run has no live cluster to inspect "
+                     "(it wasn't deployed, or was rolled back).",
+            "alerts": [],
+        }
+
+    from backend.orchestrator.agents.observability import monitor, tools
+    creds, reason = tools.resolve_azure_credentials_ids(row.user_id, row.org_id or "")
+    if creds is None:
+        return {"ok": False, "error": reason, "alerts": []}
+
+    # kubectl/az are blocking; run off the event loop.
+    import asyncio
+    snap = await asyncio.to_thread(monitor.cluster_health, rg, cluster, creds.env)
+    return snap
 
 
 @router.get("/artifacts/{run_id}")
@@ -827,6 +1017,137 @@ async def get_iac_artifacts(run_id: str):
         "k8s_manifests": k8s_manifests,
         "helm_chart": helm_chart,
     }
+
+
+# ── GitHub token selection (pipeline config) ──────────────────────────────────
+
+class GithubTokenInfo(BaseModel):
+    name: str                            # vault secret name (the `github_token_ref`)
+    created_on: str | None = None
+    updated_on: str | None = None
+
+
+class GithubTokensResponse(BaseModel):
+    # GitHub tokens stored in the run owner's vault (metadata only — never the
+    # token value). The wizard prompts the user to pick when len(tokens) > 1.
+    tokens: list[GithubTokenInfo]
+    # True when a process-wide default GITHUB_TOKEN exists, so the pipeline can
+    # still run with no explicit pick.
+    has_default: bool
+
+
+@router.get("/github-tokens", response_model=GithubTokensResponse)
+async def get_github_tokens(user_id: str | None = None, org_id: str | None = None):
+    """List the GitHub-token secrets available to a user/org from their Key
+    Vault, so the wizard can let the operator pick one for the run. Values are
+    never returned — only the secret names (used as `github_token_ref`)."""
+    from backend.api.services.vcs_credentials import list_github_tokens
+    from backend.shared.config import settings
+
+    tokens = list_github_tokens(user_id or "", org_id or "")
+    return GithubTokensResponse(
+        tokens=[GithubTokenInfo(**t) for t in tokens],
+        has_default=bool(settings.GITHUB_TOKEN),
+    )
+
+
+# ── Commit generated artifacts to GitHub (at the deploy-approval gate) ─────────
+
+class CommitArtifactsRequest(BaseModel):
+    """Operator request to push a run's generated IaC artifacts to GitHub."""
+    branch: str = "nephelix/generated-iac"
+    commit_message: str = ""
+    open_pr: bool = True
+    # Folder the artifacts are committed under so they don't collide with the
+    # repo's own files. Empty commits at the repo root.
+    base_dir: str = "deploy"
+
+
+class CommitArtifactsResponse(BaseModel):
+    branch: str
+    commit_sha: str | None
+    commit_url: str | None
+    pr_url: str | None
+    committed: list[str]                 # repo paths written
+    skipped: list[dict]                  # [{file, reason}, ...]
+
+
+async def _collect_run_artifacts(run_id: str) -> dict[str, str]:
+    """Best-effort {repo_path: content} of a run's GENERATED artifacts
+    (Terraform / Dockerfiles / K8s / Helm) for a GitHub commit.
+
+    Prefers the checkpointed `iac_output` (most complete + survives restarts),
+    flattened the same way blob persistence does; falls back to the blob
+    artifact store for old runs whose checkpoint is gone.
+    """
+    from backend.api.services.pipeline_persistence import _flatten_artifacts
+    # 1. Checkpoint state → iac_output → flatten.
+    try:
+        from backend.orchestrator.pipeline.graph import (
+            build_pipeline, get_checkpointer, pipeline_config,
+        )
+        cp = await get_checkpointer()
+        graph = build_pipeline(cp)
+        snap = await graph.aget_state(pipeline_config(run_id))
+        vals = snap.values or {}
+        iac = vals.get("iac_output") if isinstance(vals, dict) \
+            else getattr(vals, "iac_output", None)
+        files = _flatten_artifacts(iac)
+        if files:
+            return files
+    except Exception as exc:
+        logger.info("[pipeline] commit: checkpoint artifact collect failed: %s", exc)
+    # 2. Blob fallback.
+    from backend.api.services.azure_blob_service import blob_service
+    return blob_service.download_run_artifacts(run_id) or {}
+
+
+@router.post("/commit-artifacts/{run_id}", response_model=CommitArtifactsResponse)
+async def commit_run_artifacts(run_id: str, request: CommitArtifactsRequest):
+    """Commit the run's generated IaC artifacts (Terraform, Dockerfiles, K8s
+    manifests, Helm) to the analysed repo on GitHub, optionally opening a PR.
+
+    Offered at the deploy-approval gate so the operator can persist what the
+    pipeline produced into their repo before (or instead of) deploying.
+    """
+    run = _runs.get(run_id) or await _rehydrate_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
+    repo_url = (run.get("repo_url") or "").strip()
+    if not repo_url:
+        raise HTTPException(status_code=422, detail="Run has no repo_url to commit to")
+
+    files = await _collect_run_artifacts(run_id)
+    if not files:
+        raise HTTPException(
+            status_code=409,
+            detail="No generated artifacts found for this run yet.",
+        )
+
+    from backend.vcs_adapter.github import GitHubAdapter
+    from backend.api.services.vcs_credentials import resolve_github_token
+
+    # Same token the run cloned with (from the owner's vault), falling back to
+    # the process-wide default when none was selected.
+    token = resolve_github_token(
+        run.get("user_id", ""), run.get("org_id", ""), run.get("github_token_ref", ""),
+    )
+    vcs = GitHubAdapter(token)
+    try:
+        result = await vcs.commit_files(
+            repo_url=repo_url,
+            files=files,
+            branch=(request.branch or "nephelix/generated-iac"),
+            commit_message=request.commit_message,
+            open_pr=request.open_pr,
+            base_dir=request.base_dir,
+        )
+    except Exception as exc:
+        logger.error("[pipeline] run %s — commit artifacts failed: %s",
+                     run_id, exc, exc_info=True)
+        raise HTTPException(status_code=502, detail=f"Commit to GitHub failed: {exc}")
+
+    return CommitArtifactsResponse(**result)
 
 
 def _apply_report_edits(report, edits: "ReportEdits") -> dict[str, int]:
@@ -1109,6 +1430,33 @@ async def approve_or_reject_extraction(
         except Exception as _exc:
             logger.warning("[pipeline] run %s — report-edit apply failed "
                            "(proceeding with unedited report): %r", run_id, _exc)
+
+    # External-dependency connection strings. PREFER the run owner's Key Vault:
+    # store the value there and keep only a NAME reference on the report (which
+    # persists via aupdate_state below — durable + multi-process). Fall back to
+    # the process-local registry when there's no vault. The VALUE never enters
+    # the report/checkpoint. The deploy stage resolves both at apply time.
+    if request.report_edits is not None and request.report_edits.external_secrets:
+        from backend.shared.secrets_registry import set_external_secrets
+        from backend.api.services.vcs_credentials import store_external_secret
+        _refs: dict[str, str] = {}
+        _registry: dict[str, str] = {}
+        for s in request.report_edits.external_secrets:
+            if not (s.env_var and s.value):
+                continue
+            ref = store_external_secret(
+                run.get("user_id", ""), run.get("org_id", ""), run_id, s.env_var, s.value,
+            )
+            if ref:
+                _refs[s.env_var] = ref
+            else:
+                _registry[s.env_var] = s.value
+        if _refs and report is not None:
+            report.external_secret_refs = {**(report.external_secret_refs or {}), **_refs}
+        if _registry:
+            set_external_secrets(run_id, _registry)
+        logger.info("[pipeline] run %s — external secrets: %d in vault, %d in registry",
+                    run_id, len(_refs), len(_registry))
 
     if report is not None and request.confirmed_saas:
         _confirm = {str(rv).strip() for rv in request.confirmed_saas if str(rv).strip()}
