@@ -24,6 +24,11 @@ export interface PipelineRunSummary {
   error?: string | null;
   artifacts_blob_prefix?: string | null;
   artifact_count: number;
+  // Deploy outcome (null = never deployed):
+  //   live | destroying | rolled_back | failed | dry_run
+  deployment_status?: string | null;
+  state_backend_ref?: string | null;
+  deployment_error?: string | null;   // last deploy/teardown failure reason
   created_at?: string | null;
   updated_at?: string | null;
   completed_at?: string | null;
@@ -32,6 +37,12 @@ export interface PipelineRunSummary {
 export interface PipelineRunListResponse {
   total: number;
   runs: PipelineRunSummary[];
+}
+
+export interface DestroyDeploymentResponse {
+  run_id: string;
+  status: string;
+  message: string;
 }
 
 export interface PipelineStatusResponse {
@@ -64,9 +75,16 @@ export interface PipelineStatusResponse {
   // Findings the pipeline's `iac_security_scan` / `security_compliance`
   // node produced. Step 5 renders these.
   iac_audit_report?: AuditReportPayload | null;
+  // Security→generation remediation passes so far (0 = first audit). Lets the
+  // wizard show the loop is actively remediating, not stuck.
+  iac_security_retries?: number;
   // The architecture_proposer's frozen DeploymentArchitecture.  Lets
   // Step 3 of the wizard render the locked decisions for user review.
   proposed_architecture?: Record<string, unknown> | null;
+  // The observability/deploy stage outcome (terraform apply / dry-run /
+  // rollback). Drives Step 8 + the ObservabilityPage. Null until the
+  // observability node runs.
+  deployment_report?: DeploymentReportPayload | null;
   // FinOps outputs (produced by the finops node, just BEFORE the deploy gate):
   // `iac_cost_estimate` is the Infracost breakdown of the generated Terraform
   // (projected monthly cost, diff vs last run, budget status, top cost drivers,
@@ -351,6 +369,85 @@ export interface TerraformResponse {
   terraform: string;
 }
 
+/** A GitHub token stored in the user/org vault (metadata only). */
+export interface GithubTokenInfo {
+  name: string;                 // vault secret name — used as github_token_ref
+  created_on?: string | null;
+  updated_on?: string | null;
+}
+
+export interface GithubTokensResponse {
+  tokens: GithubTokenInfo[];
+  has_default: boolean;         // a process-wide default GITHUB_TOKEN exists
+}
+
+/** Push a run's generated IaC artifacts to GitHub (deploy-approval gate). */
+export interface CommitArtifactsPayload {
+  branch?: string;
+  commit_message?: string;
+  open_pr?: boolean;
+  base_dir?: string;
+}
+
+export interface CommitArtifactsResponse {
+  branch: string;
+  commit_sha: string | null;
+  commit_url: string | null;
+  pr_url: string | null;
+  committed: string[];
+  skipped: { file: string; reason: string }[];
+}
+
+/** One step in the observability/deploy timeline. */
+export interface DeploymentEventPayload {
+  ts: string;
+  kind: string;
+  detail?: string;
+}
+
+/** Outcome of the observability/deploy stage (Step 8 / ObservabilityPage).
+ *  v1 is infra-only: `health_passed`/LIVE mean "infrastructure provisioned",
+ *  not "app reachable", and `endpoints` is empty. */
+export interface DeploymentReportPayload {
+  status: string;                         // pending|deploying|live|rolled_back|failed
+  cloud: string;
+  applied: boolean;
+  dry_run: boolean;
+  resources_created: number;
+  outputs: Record<string, unknown>;
+  endpoints: string[];
+  health_passed: boolean;
+  remediations: string[];
+  events: DeploymentEventPayload[];
+  error?: string | null;
+  state_backend_ref: string;
+  duration_seconds: number;
+  // App reachability (phases B–D):
+  app_deployed?: boolean;
+  app_reachable?: boolean;
+  app_url?: string;
+  images_pushed?: string[];
+  app_deploy_error?: string | null;
+  health_snapshot?: ClusterHealth | null;
+}
+
+/** Live cluster health snapshot (pods/nodes/alerts) — observability/monitor.py. */
+export interface ClusterHealth {
+  ok: boolean;
+  captured_at?: string;
+  namespace?: string;
+  error?: string | null;
+  pods?: { name: string; phase: string; ready: boolean; restarts: number; cpu?: string; memory?: string; age?: string }[];
+  nodes?: { name: string; ready: boolean }[];
+  warnings?: string[];
+  alerts?: { severity: string; resource?: string; message: string }[];
+  summary?: {
+    pods_total?: number; pods_ready?: number;
+    nodes_ready?: number; nodes_total?: number;
+    alerts?: number; healthy?: boolean;
+  };
+}
+
 /** Generated container/orchestration artifacts grouped by kind.
  *  `dockerfiles` is keyed by service name; the others by filename. */
 export interface IacArtifactsResponse {
@@ -384,6 +481,14 @@ export interface IngressRouteEditPayload {
   auth_required?: boolean;
 }
 
+/** Connection string for an EXTERNAL data dependency (kept external, not
+ *  provisioned). Wired into the app's K8s Secret at deploy; never persisted. */
+export interface ExternalSecretPayload {
+  service_name?: string;
+  env_var: string;
+  value: string;
+}
+
 /** Operator edits to a single service's workload sizing. */
 export interface WorkloadProfileEditPayload {
   service_name: string;
@@ -402,6 +507,8 @@ export interface ReportEditsPayload {
   workload_profiles?: WorkloadProfileEditPayload[];
   /** Managed-vs-external choice per data dependency name. */
   data_service_modes?: Record<string, string>;
+  /** Connection strings for external (non-provisioned) data dependencies. */
+  external_secrets?: ExternalSecretPayload[];
   min_cpu?: string;
   min_memory?: string;
   min_replicas?: number;
@@ -526,6 +633,13 @@ class ApiClient {
       customPolicies?: string[];
       orgId?: string | null;
       userId?: string | null;
+      // Vault secret name of the GitHub token to clone/commit with. Omit to
+      // use the process-wide default token.
+      githubTokenRef?: string | null;
+      // When true, the post-approval observability stage performs a REAL
+      // `terraform apply` against the connected cloud account (default false →
+      // a plan-only dry run that spends nothing).
+      enableDeploy?: boolean;
     } = {},
   ): Promise<PipelineResponse> {
     const body: Record<string, unknown> = {
@@ -536,7 +650,20 @@ class ApiClient {
     if (opts.customPolicies?.length) body.custom_policies = opts.customPolicies;
     if (opts.orgId) body.org_id = opts.orgId;
     if (opts.userId) body.user_id = opts.userId;
+    if (opts.githubTokenRef) body.github_token_ref = opts.githubTokenRef;
+    if (opts.enableDeploy) body.enable_deploy = true;
     const response = await this.instance.post<PipelineResponse>('/pipeline/run', body);
+    return response.data;
+  }
+
+  /** List the GitHub tokens stored in the user/org vault (metadata only —
+   *  values never leave the vault). The wizard prompts a pick when >1. */
+  async listGithubTokens(
+    opts: { userId?: string | null; orgId?: string | null } = {},
+  ): Promise<GithubTokensResponse> {
+    const response = await this.instance.get<GithubTokensResponse>('/pipeline/github-tokens', {
+      params: { user_id: opts.userId, org_id: opts.orgId },
+    });
     return response.data;
   }
 
@@ -560,6 +687,35 @@ class ApiClient {
     return response.data;
   }
 
+  /** List runs that performed a real deployment (have persisted Terraform
+   *  state) — the Deployments view. Excludes plan-only dry runs. */
+  async listDeployments(
+    params: { orgId?: string | null; userId?: string | null; limit?: number } = {},
+  ): Promise<PipelineRunListResponse> {
+    const response = await this.instance.get<PipelineRunListResponse>('/pipeline/deployments', {
+      params: { org_id: params.orgId, user_id: params.userId, limit: params.limit },
+    });
+    return response.data;
+  }
+
+  /** Tear down a deployed run's infrastructure (terraform destroy). Runs in the
+   *  background — poll the run's deployment_status for progress. */
+  async destroyDeployment(runId: string): Promise<DestroyDeploymentResponse> {
+    const response = await this.instance.post<DestroyDeploymentResponse>(
+      `/pipeline/deployments/${runId}/destroy`,
+    );
+    return response.data;
+  }
+
+  /** Live health snapshot of a deployed run's cluster (pods/nodes/alerts),
+   *  fetched on demand via kubectl. ~10–20s as it authenticates each call. */
+  async getDeploymentHealth(runId: string): Promise<ClusterHealth> {
+    const response = await this.instance.get<ClusterHealth>(
+      `/pipeline/deployments/${runId}/health`,
+    );
+    return response.data;
+  }
+
   async getTerraform(runId: string): Promise<TerraformResponse> {
     const response = await this.instance.get<TerraformResponse>(`/pipeline/terraform/${runId}`);
     return response.data;
@@ -569,6 +725,15 @@ class ApiClient {
    *  grouped by kind. Live capture with a blob-storage fallback for old runs. */
   async getIacArtifacts(runId: string): Promise<IacArtifactsResponse> {
     const response = await this.instance.get<IacArtifactsResponse>(`/pipeline/iac-artifacts/${runId}`);
+    return response.data;
+  }
+
+  /** Commit the run's generated IaC artifacts to GitHub (optionally opening a
+   *  PR). Offered at the deploy-approval gate. */
+  async commitRunArtifacts(runId: string, payload: CommitArtifactsPayload): Promise<CommitArtifactsResponse> {
+    const response = await this.instance.post<CommitArtifactsResponse>(
+      `/pipeline/commit-artifacts/${runId}`, payload,
+    );
     return response.data;
   }
 

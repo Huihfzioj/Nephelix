@@ -2,12 +2,14 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   AlertCircle,
+  AlertTriangle,
   Building2,
   ChevronRight,
   Globe,
   Loader2,
   Lock,
   RefreshCw,
+  Rocket,
   User,
   Wand2,
 } from 'lucide-react';
@@ -19,7 +21,7 @@ import {
   type PolicyResponse,
 } from '@/api/policyApi';
 import { listMyOrgs } from '@/api/settingsApi';
-import { apiClient } from '@/api/client';
+import { apiClient, type GithubTokenInfo } from '@/api/client';
 
 function parseTags(raw: string | undefined): Record<string, string> {
   if (!raw) return {};
@@ -89,8 +91,30 @@ const PipelineStep1: React.FC = () => {
   // request can't block the user from kicking off a run).
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
+  // GitHub tokens stored in the user/org vault. When several exist the user
+  // must pick which one the run clones + commits with; one ⇒ auto-selected;
+  // none ⇒ the backend uses its default GITHUB_TOKEN (no picker shown).
+  const [githubTokens, setGithubTokens] = useState<GithubTokenInfo[]>([]);
+  const [githubTokenRef, setGithubTokenRef] = useState<string>('');
+  // When on, the post-approval observability stage performs a REAL
+  // `terraform apply` against the connected cloud account. Default OFF — a
+  // normal run only plans (dry run), so nothing is created or billed.
+  const [enableDeploy, setEnableDeploy] = useState(false);
 
   useEffect(() => { window.scrollTo(0, 0); }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    apiClient.listGithubTokens({ userId, orgId })
+      .then((res) => {
+        if (cancelled) return;
+        setGithubTokens(res.tokens);
+        // Pre-select the only token so a single-token user needs no action.
+        if (res.tokens.length === 1) setGithubTokenRef(res.tokens[0].name);
+      })
+      .catch(() => { if (!cancelled) setGithubTokens([]); });
+    return () => { cancelled = true; };
+  }, [userId, orgId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -226,6 +250,79 @@ const PipelineStep1: React.FC = () => {
                 ? 'The pipeline will infer the cloud from the SDKs detected in your code (falls back to Azure if none).'
                 : 'The pipeline will target this cloud.'}
             </p>
+          </div>
+
+          {githubTokens.length > 0 && (
+            <div>
+              <label className="text-sm font-medium text-foreground block mb-1.5 flex items-center gap-1.5">
+                <Lock className="w-4 h-4 text-accent" /> GitHub Token
+              </label>
+              {githubTokens.length === 1 ? (
+                <p className="text-sm text-muted-foreground">
+                  Using <code className="text-accent bg-accent/5 px-1.5 py-0.5 rounded font-mono text-xs">{githubTokens[0].name}</code> from your vault.
+                </p>
+              ) : (
+                <>
+                  <select
+                    value={githubTokenRef}
+                    onChange={(e) => setGithubTokenRef(e.target.value)}
+                    className="nephele-input w-full"
+                  >
+                    <option value="" disabled>Select a token…</option>
+                    {githubTokens.map((t) => (
+                      <option key={t.name} value={t.name}>{t.name}</option>
+                    ))}
+                  </select>
+                  <p className="text-xs text-muted-foreground mt-1.5">
+                    Several GitHub tokens are stored in your vault — pick which one this run clones and commits with.
+                  </p>
+                </>
+              )}
+            </div>
+          )}
+
+          <div>
+            <label className="text-sm font-medium text-foreground block mb-1.5 flex items-center gap-1.5">
+              <Rocket className="w-4 h-4 text-accent" /> Deployment
+            </label>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={enableDeploy}
+              onClick={() => setEnableDeploy((v) => !v)}
+              className={`flex items-center gap-3 w-full text-left px-3 py-2.5 rounded-lg border transition-colors ${
+                enableDeploy ? 'border-accent/40 bg-accent/5' : 'border-gray-200 hover:bg-gray-50'
+              }`}
+            >
+              <span className={`relative inline-flex h-5 w-9 flex-shrink-0 rounded-full transition-colors ${
+                enableDeploy ? 'bg-accent' : 'bg-gray-300'
+              }`}>
+                <span className={`absolute top-[2px] left-[2px] h-4 w-4 rounded-full bg-white transition-transform ${
+                  enableDeploy ? 'translate-x-4' : ''
+                }`} />
+              </span>
+              <span className="flex-1">
+                <span className="text-sm font-medium text-foreground">
+                  {enableDeploy ? 'Deploy after approval' : 'Plan only (dry run)'}
+                </span>
+                <span className="block text-xs text-muted-foreground">
+                  {enableDeploy
+                    ? 'Applies the generated infrastructure to your connected cloud account.'
+                    : 'Generates and reviews infrastructure without creating any cloud resources.'}
+                </span>
+              </span>
+            </button>
+            {enableDeploy && (
+              <div className="mt-2 rounded-lg border border-orange-200 bg-orange-50 px-3 py-2 text-xs text-orange-700 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
+                <span>
+                  This performs a <strong>real <code>terraform apply</code></strong> against your
+                  connected cloud account after you approve at the deploy gate — it creates real,
+                  billable resources. Requires a connected cloud account (Settings) or cloud
+                  credentials configured on the server.
+                </span>
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -381,6 +478,8 @@ const PipelineStep1: React.FC = () => {
                 customPolicies: selectedPolicies,
                 orgId,
                 userId,
+                githubTokenRef: githubTokenRef || undefined,
+                enableDeploy,
               });
               window.scrollTo(0, 0);
               navigate(`/pipeline/${res.run_id}/source-analysis`);
@@ -391,7 +490,7 @@ const PipelineStep1: React.FC = () => {
               setStarting(false);
             }
           }}
-          disabled={starting || !repoUrl.trim()}
+          disabled={starting || !repoUrl.trim() || (githubTokens.length > 1 && !githubTokenRef)}
           className="nephele-gradient-cta text-white px-8 py-3 rounded-full font-semibold shadow-lg hover:brightness-110 transition-all flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
         >
           {starting

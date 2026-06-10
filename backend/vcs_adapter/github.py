@@ -1885,6 +1885,141 @@ class GitHubAdapter(BaseVCSAdapter):
             "skipped": skipped,
         }
 
+    async def commit_files(
+        self,
+        repo_url: str,
+        files: dict[str, str],
+        branch: str = "nephelix/generated-iac",
+        commit_message: str = "",
+        open_pr: bool = True,
+        base_dir: str = "",
+    ) -> dict:
+        """Commit a set of NEW/OVERWRITE files (the pipeline's GENERATED
+        artifacts — Terraform, Dockerfiles, K8s manifests, Helm) to a branch on
+        GitHub, optionally opening a pull request.
+
+        `files` — {repo-relative path: content}. Unlike `commit_fixes`, these are
+        written wholesale (create or replace) — there's no before/after
+        matching. `base_dir`, when set, is prepended to every path (e.g.
+        "deploy/") so generated files land in a dedicated folder instead of
+        colliding with the repo root.
+
+        All files land in a SINGLE commit via the Git Data API. Returns
+        {branch, commit_sha, commit_url, pr_url, committed, skipped}.
+        """
+        owner, repo = self.parse_owner_repo(repo_url)
+        api = f"{GITHUB_API_BASE}/repos/{owner}/{repo}"
+        prefix = (base_dir or "").strip().strip("/")
+        committed: list[str] = []
+        skipped: list[dict] = []
+
+        async with self.get_client() as client:
+            # ── 1. Resolve the default branch + its head commit/tree ──────────
+            r = await client.get(api)
+            r.raise_for_status()
+            base_branch = r.json().get("default_branch", "main")
+
+            r = await client.get(f"{api}/git/ref/heads/{base_branch}")
+            r.raise_for_status()
+            base_sha = r.json()["object"]["sha"]
+
+            r = await client.get(f"{api}/git/commits/{base_sha}")
+            r.raise_for_status()
+            base_tree = r.json()["tree"]["sha"]
+
+            # ── 2. One blob per file → tree entries ──────────────────────────
+            tree_entries: list[dict] = []
+            for path, content in files.items():
+                p = (path or "").strip().lstrip("/")
+                if not p:
+                    skipped.append({"file": path, "reason": "empty path"})
+                    continue
+                full = f"{prefix}/{p}" if prefix else p
+                try:
+                    br = await client.post(
+                        f"{api}/git/blobs",
+                        json={"content": content or "", "encoding": "utf-8"},
+                    )
+                    br.raise_for_status()
+                    tree_entries.append({
+                        "path": full, "mode": "100644", "type": "blob",
+                        "sha": br.json()["sha"],
+                    })
+                    committed.append(full)
+                except Exception as exc:
+                    skipped.append({"file": full, "reason": str(exc)})
+
+            if not tree_entries:
+                logger.info("[github_adapter] commit_files: nothing to commit")
+                return {
+                    "branch": branch, "commit_sha": None, "commit_url": None,
+                    "pr_url": None, "committed": [], "skipped": skipped,
+                }
+
+            # ── 3. New tree → commit → branch ref ────────────────────────────
+            tr = await client.post(
+                f"{api}/git/trees",
+                json={"base_tree": base_tree, "tree": tree_entries},
+            )
+            tr.raise_for_status()
+            new_tree = tr.json()["sha"]
+
+            msg = commit_message or (
+                f"Add {len(committed)} generated infrastructure artifact"
+                f"{'s' if len(committed) != 1 else ''} [nephelix]"
+            )
+            cm = await client.post(
+                f"{api}/git/commits",
+                json={"message": msg, "tree": new_tree, "parents": [base_sha]},
+            )
+            cm.raise_for_status()
+            commit = cm.json()
+            commit_sha = commit["sha"]
+
+            nr = await client.post(
+                f"{api}/git/refs",
+                json={"ref": f"refs/heads/{branch}", "sha": commit_sha},
+            )
+            if nr.status_code == 422:                       # ref already exists
+                nr = await client.patch(
+                    f"{api}/git/refs/heads/{branch}",
+                    json={"sha": commit_sha, "force": True},
+                )
+            nr.raise_for_status()
+
+            # ── 4. Optionally open a pull request ────────────────────────────
+            pr_url = None
+            if open_pr:
+                pr = await client.post(f"{api}/pulls", json={
+                    "title": "Generated infrastructure (nephelix)",
+                    "head": branch,
+                    "base": base_branch,
+                    "body": "Pipeline-generated IaC artifacts:\n"
+                            + "\n".join(f"- `{p}`" for p in committed),
+                })
+                if pr.status_code in (200, 201):
+                    pr_url = pr.json().get("html_url")
+                elif pr.status_code == 422:                 # PR already open
+                    ex = await client.get(
+                        f"{api}/pulls",
+                        params={"head": f"{owner}:{branch}", "state": "open"},
+                    )
+                    if ex.status_code == 200 and ex.json():
+                        pr_url = ex.json()[0].get("html_url")
+
+        logger.info(
+            "[github_adapter] commit_files: %d file(s) committed to %s (%d skipped)",
+            len(committed), branch, len(skipped),
+        )
+        return {
+            "branch": branch,
+            "commit_sha": commit_sha,
+            "commit_url": commit.get("html_url"),
+            "pr_url": pr_url,
+            "committed": committed,
+            "skipped": skipped,
+        }
+
     async def find_files(self, repo_url: str, pattern: str) -> list[RepoFile]:
         all_files = await self.list_files(repo_url)
         # A bare filename pattern (no "/" or "**") must match anywhere in the tree,

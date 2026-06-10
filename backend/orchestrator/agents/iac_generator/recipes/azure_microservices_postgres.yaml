@@ -50,6 +50,18 @@ resources:
           }
         }
 
+  # Container registry the built app images are pushed to (phase B of the
+  # deploy). Name must be globally-unique alphanumeric (no hyphens), so it's
+  # derived from the random suffix rather than ${project} (a UUID with hyphens).
+  - type: azurerm_container_registry
+    name: acr
+    inputs:
+      name: '"acr${random_id.suffix.hex}"'
+      resource_group_name: 'azurerm_resource_group.rg.name'
+      location: 'azurerm_resource_group.rg.location'
+      sku: '"Basic"'
+      admin_enabled: 'false'
+
   - type: azurerm_private_dns_zone
     name: pg
     inputs:
@@ -97,5 +109,22 @@ resources_tail:
 outputs:
   - name: cluster_name
     value: 'module.aks.aks_name'
+  - name: resource_group_name
+    value: 'azurerm_resource_group.rg.name'
+  - name: acr_name
+    value: 'azurerm_container_registry.acr.name'
+  - name: acr_login_server
+    value: 'azurerm_container_registry.acr.login_server'
   - name: db_fqdn
     value: 'azurerm_postgresql_flexible_server.db.fqdn'
+  # Live DB connection, consumed by the deploy stage to populate the app's
+  # Secret/ConfigMap (db_password / db_connection_string are filtered out of the
+  # UI outputs by name, but read via `terraform output -raw`).
+  - name: db_username
+    value: 'azurerm_postgresql_flexible_server.db.administrator_login'
+  - name: db_password
+    value: 'random_id.suffix.hex'
+  - name: db_name
+    value: '"postgres"'
+  - name: db_connection_string
+    value: '"postgresql://${azurerm_postgresql_flexible_server.db.administrator_login}:${random_id.suffix.hex}@${azurerm_postgresql_flexible_server.db.fqdn}:5432/postgres?sslmode=require"'

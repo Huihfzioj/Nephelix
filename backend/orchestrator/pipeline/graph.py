@@ -13,7 +13,6 @@ from backend.orchestrator.agents.cloud_selector.agent import CloudSelectorAgent
 from backend.orchestrator.agents.architecture_proposer.agent import ArchitectureProposerAgent
 from backend.orchestrator.agents.observability.agent import ObservabilityAgent
 from backend.orchestrator.agents.finops.agent import FinOpsAgent
-from backend.orchestrator.agents.migration.agent import MigrationAgent
 from backend.shared.schemas.pipeline_state import PipelineState
 from backend.orchestrator.pipeline.conditions import (
     should_continue_after_source_security,
@@ -35,7 +34,6 @@ cloud_selector      = CloudSelectorAgent()
 architecture_proposer = ArchitectureProposerAgent()
 observability       = ObservabilityAgent()
 finops              = FinOpsAgent()
-migration           = MigrationAgent()
 
 logger = logging.getLogger(__name__)
 
@@ -81,14 +79,22 @@ async def setup_sandbox(state: PipelineState) -> dict:
     """
     import logging
     from backend.vcs_adapter.github import GitHubAdapter
-    from backend.shared.config import settings
     from backend.shared.sandbox_registry import set_sandbox
+    from backend.api.services.vcs_credentials import resolve_github_token
 
     log = logging.getLogger(__name__)
-    vcs = GitHubAdapter(settings.GITHUB_TOKEN)
+    # Use the GitHub token the operator selected for this run (from the run
+    # owner's Key Vault); falls back to the process-wide default when none was
+    # picked or the vault isn't reachable.
+    token = resolve_github_token(
+        getattr(state, "user_id", "") or "",
+        getattr(state, "org_id", "") or "",
+        getattr(getattr(state, "config", None), "github_token_ref", "") or "",
+    )
+    vcs = GitHubAdapter(token)
 
     vcs.ensure_resource_group()
-    if not vcs.clone(state.repo_url, settings.GITHUB_TOKEN):
+    if not vcs.clone(state.repo_url, token):
         raise RuntimeError(f"Failed to clone repository {state.repo_url}")
     if not vcs.verify():
         # Best-effort destroy so a partial sandbox isn't left running.
@@ -276,7 +282,12 @@ async def get_checkpointer():
     # one-time deprecation burst rather than enumerate ~30 state classes.
     logging.getLogger("langgraph.checkpoint.serde.jsonplus").setLevel(logging.ERROR)
 
-    if os.getenv("PIPELINE_CHECKPOINTER", "memory").lower() == "postgres":
+    # Read via settings (which loads .env) — NOT os.getenv, since .env is not
+    # mirrored into os.environ, so os.getenv would always see the default.
+    from backend.shared.config import settings
+    _mode = (settings.PIPELINE_CHECKPOINTER
+             or os.getenv("PIPELINE_CHECKPOINTER", "memory")).lower()
+    if _mode == "postgres":
         try:
             from psycopg.rows import dict_row
             from psycopg_pool import AsyncConnectionPool

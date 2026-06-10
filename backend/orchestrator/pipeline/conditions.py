@@ -78,8 +78,11 @@ def should_continue_after_iac_security(state: PipelineState) -> str:
         return "blocked"
     if not report.compliance_passed:
         return "blocked"
+    # Regenerate to try to clear FIXABLE findings — but bounded by a DEDICATED
+    # security-retry counter (iac_generation_attempts is reset by the generator
+    # each run, so it could never bound this loop → it ran forever).
     if report.fixable_findings:
-        if state.iac_generation_attempts >= state.iac_max_attempts:
+        if state.iac_security_retries >= state.iac_max_security_retries:
             return "continue"
         return "retry"
     return "continue"

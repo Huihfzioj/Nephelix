@@ -483,6 +483,15 @@ class PipelineConfig(BaseModel):
     # no longer let a run skip a gate.
     require_architecture_approval: bool = False
     require_extraction_approval: bool = False
+    # Observability/deploy guard. When False (default), the post-approval
+    # observability stage does a PLAN-ONLY dry run — it never spends money or
+    # creates real cloud resources. Flip to True to perform a real, guarded
+    # `terraform apply` against the user's connected cloud account.
+    enable_deploy: bool = False
+    # Name of the GitHub-token secret (in the run owner's Key Vault) to use for
+    # cloning + committing. Empty → the process-wide default GITHUB_TOKEN.
+    # The operator picks one at pipeline config when several exist.
+    github_token_ref: str = ""
 
 # ── Phase 0 — typed slots for the "what else is deployable" work ─────────────
 # These models carry signals the code_intelligence agent will start populating
@@ -700,6 +709,12 @@ class ArchitectureReport(BaseModel):
     #   "external" → it stays an EXTERNAL dependency (wire credentials only,
     #                do NOT provision). Absent ⇒ default (managed).
     data_service_modes: dict[str, str] = Field(default_factory=dict)
+    # For EXTERNAL data dependencies, the operator's connection string is stored
+    # in the run owner's Key Vault; this maps the app env var it fills (e.g.
+    # MONGO_URI) → the vault secret NAME. Only the reference lives here (safe to
+    # checkpoint); the deploy stage resolves it from the vault. The secret VALUE
+    # never touches the report/state. See backend/api/services/vcs_credentials.py.
+    external_secret_refs: dict[str, str] = Field(default_factory=dict)
     entry_point: str = ""
     start_command: str = ""
     build_command: str = ""
@@ -1164,6 +1179,49 @@ class CloudSelection(BaseModel):
     scores: dict[str, str] = Field(default_factory=dict)
     justification: str = ""
 
+
+class DeploymentEvent(BaseModel):
+    """One timestamped step in the observability/deploy stage — the audit trail
+    the wizard renders as a timeline (apply started/failed, health, rollback)."""
+    ts: str
+    kind: str          # apply_started | apply_succeeded | apply_failed |
+                       # health_ok | health_failed | remediation |
+                       # rolled_back | live | dry_run | aborted
+    detail: str = ""
+
+
+class DeploymentReport(BaseModel):
+    """Output of the Observability Agent (post-approval deploy stage).
+
+    v1 is INFRA-ONLY: it applies the generated Terraform (cluster + DB +
+    networking) against the user's cloud and reports the outcome. It does NOT
+    yet deploy the application workloads or expose a public URL — so
+    `health_passed`/`LIVE` mean "infrastructure provisioned", not "app
+    reachable". See docs/observability-agent-design.md.
+    """
+    status: DeploymentStatus = DeploymentStatus.PENDING   # DEPLOYING/LIVE/ROLLED_BACK/FAILED
+    cloud: str = ""                                        # aws|azure|gcp
+    applied: bool = False                                  # a real apply ran (vs dry-run)
+    dry_run: bool = False                                  # plan-only (enable_deploy was off)
+    resources_created: int = 0
+    outputs: dict[str, Any] = Field(default_factory=dict)  # terraform outputs (non-sensitive)
+    endpoints: list[str] = Field(default_factory=list)     # reachable URLs (empty in v1)
+    health_passed: bool = False                            # infra provisioned (v1 meaning)
+    remediations: list[str] = Field(default_factory=list)  # actions taken (e.g. "destroy")
+    events: list[DeploymentEvent] = Field(default_factory=list)
+    error: Optional[str] = None
+    state_backend_ref: str = ""                            # where tfstate lives (for later destroy)
+    duration_seconds: float = 0.0
+    # ── App reachability (phases B–D: build images → deploy workloads → expose)
+    app_deployed: bool = False                            # workloads applied to the cluster
+    app_reachable: bool = False                           # the app answered an HTTP probe
+    app_url: str = ""                                     # public URL once exposed (empty until then)
+    images_pushed: list[str] = Field(default_factory=list)  # images built+pushed to the registry
+    app_deploy_error: Optional[str] = None                # why app-deploy didn't fully succeed
+    # Live health snapshot captured at deploy time (pods/nodes/alerts/warnings);
+    # the same shape the live-health endpoint returns. See observability/monitor.py.
+    health_snapshot: dict[str, Any] = Field(default_factory=dict)
+
 class PipelineState(BaseModel):
     """The state carried through every langggraph node"""
     #-----------Identity-----------
@@ -1182,6 +1240,10 @@ class PipelineState(BaseModel):
     audit_report: Optional[AuditReport] = None
     cloud_selection: Optional[CloudSelection] = None
     proposed_architecture: Optional[DeploymentArchitecture] = None
+    # Output of the observability/deploy stage (post-approval). Carries the
+    # terraform-apply outcome, outputs, health, and any rollback. None until
+    # the observability node runs.
+    deployment_report: Optional["DeploymentReport"] = None
     # User chose to override a FAILED source-security compliance check at the
     # security-review gate (continue despite unfixable HIGH/CRITICAL findings).
     security_override: bool = False
@@ -1206,6 +1268,13 @@ class PipelineState(BaseModel):
     iac_generation_attempts: int = 0
     iac_max_attempts: int = 3
     iac_exhausted: bool = False
+    # SEPARATE counter for the iac_security_scan → iac_generator regeneration
+    # loop. Must NOT reuse iac_generation_attempts: the generator RESETS that to
+    # 0 each run (recipe-first path), which made the security loop unbounded
+    # (deterministic IaC → same findings → retry forever). Incremented by the
+    # security agent each pass; capped here.
+    iac_security_retries: int = 0
+    iac_max_security_retries: int = 2
     #-----------Sandbox lifecycle-----------
     # NOTE: the live sandbox handle (GitHubAdapter) is NOT stored here — it
     # isn't serialisable and would break the checkpointer. It lives in

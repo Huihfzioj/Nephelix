@@ -41,6 +41,20 @@ class PipelineRun(Base):
     artifacts_blob_prefix = Column(String(512), nullable=True)
     artifact_count        = Column(Integer,     nullable=False, default=0)
 
+    # Observability/deploy outcome, persisted so deployed infrastructure can be
+    # listed + torn down later (the Terraform remote state survives the run).
+    #   deployment_status: None | live | rolled_back | failed | dry_run | destroying
+    #   state_backend_ref: pointer to the run's tfstate (for a later destroy)
+    #   deployment_error:  last deploy/teardown error (e.g. a failed destroy),
+    #                      shown in the Deployments view so failures are diagnosable
+    deployment_status = Column(String(50),  nullable=True, index=True)
+    state_backend_ref = Column(String(512), nullable=True)
+    deployment_error  = Column(Text,        nullable=True)
+    # JSON: {cluster_name, resource_group_name, app_url, app_reachable} — lets
+    # the live-health endpoint reach the cluster + the UI show the app URL after
+    # a restart (the in-memory report is gone by then).
+    deployment_outputs = Column(Text, nullable=True)
+
     created_at   = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
     updated_at   = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
     completed_at = Column(DateTime, nullable=True)

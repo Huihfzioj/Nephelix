@@ -26,6 +26,7 @@ import AnomalyFeedPage from './pages/AnomalyFeedPage';
 import OptimizationActionsPage from './pages/OptimizationActionsPage';
 import ActivityLogPage from './pages/ActivityLogPage';
 import ObservabilityPage from './pages/ObservabilityPage';
+import DeploymentsPage from './pages/DeploymentsPage';
 import SettingsPage from './pages/SettingsPage';
 import InventoryPage from './pages/InventoryPage';
 import './App.css';
@@ -82,6 +83,7 @@ function App() {
           <Route path="/optimization" element={<OptimizationActionsPage />} />
           <Route path="/activity" element={<ActivityLogPage />} />
           <Route path="/observability/:runId" element={<ObservabilityPage />} />
+          <Route path="/deployments" element={<DeploymentsPage />} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="/inventory" element={<InventoryPage />} />
         </Route>

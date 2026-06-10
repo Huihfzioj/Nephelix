@@ -4,6 +4,18 @@ from typing import Optional
 
 ENV_FILE = Path(__file__).resolve().parent.parent.parent / ".env"
 
+# Mirror .env into os.environ once at import. pydantic-settings only loads .env
+# into the Settings MODEL — it does NOT populate os.environ — so the many
+# `os.getenv(...)` / `os.environ.get(...)` reads across the codebase (e.g.
+# PIPELINE_CHECKPOINTER, VAULT_RESOURCE_GROUP, AZURE_LOCATION) would otherwise
+# silently fall back to their defaults. `load_dotenv` does NOT override values
+# already present in the real environment, so explicit shell exports still win.
+try:
+    from dotenv import load_dotenv
+    load_dotenv(ENV_FILE, override=False)
+except Exception:
+    pass
+
 #TODO: change (is deprecated)
 class Settings(BaseSettings):
     GITHUB_TOKEN: str
@@ -17,6 +29,11 @@ class Settings(BaseSettings):
     # Azure Storage for policy storage
     AZURE_STORAGE_CONNECTION_STRING: Optional[str] = None
     
+    # Pipeline checkpointer: "memory" (default, lost on restart) or "postgres"
+    # (durable — survives restarts so paused runs can be resumed). Read here via
+    # settings (NOT os.getenv) because os.environ is not populated from .env.
+    PIPELINE_CHECKPOINTER: str = "memory"
+
     # PostgreSQL Database Configuration
     POSTGRES_HOST: str = "localhost"
     POSTGRES_PORT: str = "5432"

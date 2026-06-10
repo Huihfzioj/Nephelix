@@ -179,15 +179,18 @@ class SecurityAndComplianceAgent(BaseAgent):
             report = build_audit_report(all_findings)
             if scanner_warnings:
                 report.scanner_warnings = list(scanner_warnings)
+            # Advance the security-loop counter so should_continue_after_iac_security
+            # eventually stops retrying (bounded regeneration, not infinite).
+            retries = int(getattr(state, "iac_security_retries", 0) or 0) + 1
             logger.info(
-                f"[iac_security] total={len(all_findings)} "
+                f"[iac_security] pass {retries} — total={len(all_findings)} "
                 f"fixable={len(report.fixable_findings)} "
                 f"unfixable={len(report.unfixable_findings)} "
                 f"critical={report.critical_count} "
                 f"passed={report.compliance_passed} "
                 f"warnings={len(scanner_warnings)}"
             )
-            return {"audit_report": report}
+            return {"audit_report": report, "iac_security_retries": retries}
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -259,7 +262,8 @@ class SecurityAndComplianceAgent(BaseAgent):
                     "--directory", tmp_dir,
                     "--output",    "json",
                     "--quiet",
-                    "--compact",
+                    # NOT --compact: we want code_block (the offending HCL) in
+                    # the output so findings show what/where, not just the id.
                     "--skip-check", "CKV_GIT_1,CKV2_AWS_5",
                 ],
                 capture_output=True, text=True, timeout=120,
@@ -300,18 +304,28 @@ class SecurityAndComplianceAgent(BaseAgent):
 
         for check in failed:
             rule_id = check.get("check_id", "")
-            message = check.get("check_result", {}).get("result", "")
+            # `check_name` is the human description (what's wrong). The old code
+            # read `check.get("check")` (a non-existent key) → empty title, and
+            # used `check_result.result` (literally "FAILED") as the message.
+            name = (check.get("check_name") or "").strip()
             resource = check.get("resource", "")
-            file_abs = check.get("file_abs_path", "")
-            severity = check.get("severity", "MEDIUM") or "MEDIUM"
-            guideline = check.get("guideline", "")
-            name = check.get("check", {})
-            if isinstance(name, dict):
-                name = name.get("name", "")
+            file_abs = check.get("file_abs_path", "") or check.get("file_path", "")
+            severity = (check.get("severity") or "MEDIUM") or "MEDIUM"
+            guideline = check.get("guideline", "") or ""
+            # WHERE: file_line_range = [start, end].
+            rng = check.get("file_line_range") or []
+            line = int(rng[0]) if rng else 0
+            # The offending HCL (code_block = [[lineno, "code"], …]); present
+            # only when checkov isn't run with --compact.
+            code_block = check.get("code_block") or []
+            code = "\n".join(
+                str(c[1]).rstrip("\n")
+                for c in code_block if isinstance(c, (list, tuple)) and len(c) >= 2
+            )[:2000]
             try:
                 file_rel = str(Path(file_abs).relative_to(tmp_dir))
-            except ValueError:
-                file_rel = file_abs
+            except (ValueError, TypeError):
+                file_rel = file_abs or ""
 
             # Canonical finding schema — see backend/shared/finding_classifier.py.
             findings.append({
@@ -320,13 +334,13 @@ class SecurityAndComplianceAgent(BaseAgent):
                 "rule_id": rule_id,
                 "severity": severity.upper(),
                 "title": name or rule_id,
-                "message": name or message,
+                "message": name or rule_id,
                 "file": file_rel,
-                "line": 0,
+                "line": line,
                 "resource": resource,
                 "version": "",
                 "fixed_version": "",
-                "code": "",
+                "code": code,
                 "guideline": guideline,
             })
         return findings
@@ -453,9 +467,17 @@ class SecurityAndComplianceAgent(BaseAgent):
         return self._eval_opa(tmp_dir, policy_dir)
 
     def get_policy_dir(self, provider: str) -> str | None:
+        """Locate the built-in OPA policy dir for a provider. Falls back to the
+        shared `standard/` and `policies/` roots (where the current policies
+        actually live) — the old code only checked `<provider>/standard` and
+        `global/standard`, neither of which exists, so OPA never ran. Only dirs
+        with NON-EMPTY .rego files count."""
         base = Path(__file__).parent / "policies"
-        for d in (base / provider / "standard", base / "global" / "standard"):
-            if d.is_dir() and any(d.rglob("*.rego")):
+        for d in (base / provider / "standard", base / "global" / "standard",
+                  base / "standard", base):
+            if d.is_dir() and any(
+                p.is_file() and p.stat().st_size > 0 for p in d.rglob("*.rego")
+            ):
                 return str(d)
         return None
     

@@ -78,6 +78,41 @@ Rules:
 {_MULTIFILE_RULES}
 """
 
+SECURITY_FIX_SYSTEM_PROMPT = f"""You are an expert Terraform engineer hardening \
+infrastructure to pass a security audit (checkov / OPA).
+You are given the current main.tf and a list of security findings (misconfigurations).
+
+Rules:
+- Output ONLY the corrected raw HCL for main.tf. No markdown, no backticks, no prose.
+- Resolve EVERY finding by adding/enabling the missing security setting on the
+  named resource (e.g. enable TLS, disable public access, turn on encryption,
+  set retention, add a network rule).
+- Do NOT remove resources or rename them, and do NOT weaken anything that already
+  passes. Keep the change minimal and the file valid + plan-clean.
+
+{_MULTIFILE_RULES}
+"""
+
+
+def build_security_fix_prompt(terraform_script: str, findings: list[dict]) -> str:
+    """Prompt the LLM to adjust main.tf so it resolves the security findings."""
+    lines = ["## Security findings to resolve"]
+    for f in findings[:40]:
+        loc = f"{f.get('file', '')}:{f.get('line', '') or '?'}"
+        lines.append(
+            f"- [{f.get('rule_id', '?')}] {f.get('title') or f.get('message') or ''} "
+            f"(severity={f.get('severity', '?')}, at {loc}, "
+            f"resource={f.get('resource', '?')})"
+        )
+        g = f.get("guideline") or ""
+        if g:
+            lines.append(f"    guidance: {g}")
+    return (
+        f"## Current main.tf\n{terraform_script}\n\n"
+        + "\n".join(lines)
+        + "\n\nReturn the corrected main.tf that resolves every finding above."
+    )
+
 # Node SKU lookup: NodeSize × provider → concrete instance type
 _NODE_SKU: dict[str, dict[str, str]] = {
     "small":  {"azure": "Standard_B2s",   "aws": "t3.small",  "gcp": "e2-small"},
@@ -116,7 +151,7 @@ _TF_PROVIDER: dict[str, tuple[str, str, str]] = {
     "azure": ("azurerm", "hashicorp/azurerm", "~> 3.0"),
     "gcp":   ("google",  "hashicorp/google",  "~> 5.0"),
 }
-_DEFAULT_REGION = {"aws": "us-east-1", "azure": "eastus", "gcp": "us-central1"}
+_DEFAULT_REGION = {"aws": "us-east-1", "azure": "swedencentral", "gcp": "us-central1"}
 
 
 def _norm_provider(cloud_selection: Any) -> str:
@@ -182,6 +217,18 @@ def _variables_tf(provider: str, config: "PipelineConfig | None") -> str:
             'variable "project_id" {\n'
             '  description = "GCP project ID."\n'
             "  type        = string\n"
+            "}\n"
+        )
+    if provider == "azure":
+        # Static Web Apps is only offered in a subset of regions; keep it
+        # separate from the deploy region. Unused by recipes that don't create
+        # a Static Web App (an unused variable is harmless to Terraform).
+        blocks.append(
+            'variable "swa_region" {\n'
+            '  description = "Region for Static Web Apps (must be a supported one: '
+            'westus2/centralus/eastus2/westeurope/eastasia)."\n'
+            "  type        = string\n"
+            '  default     = "westeurope"\n'
             "}\n"
         )
     return "\n".join(blocks)
@@ -807,6 +854,58 @@ class IacGeneratorAgent(BaseAgent):
                     # Not a rate limit error, propagate immediately
                     raise
     
+    async def _remediate_security(self, state, prov, pipeline_config,
+                                  findings, debug) -> dict[str, Any] | None:
+        """LLM pass that adjusts the current main.tf to resolve security findings,
+        then validates it like any generation. Returns a state delta on success,
+        or None when the fix didn't validate (caller keeps the current TF)."""
+        prev = state.iac_output
+        cur_main = (prev.terraform_files or {}).get("main.tf") or prev.terraform_script
+        if not cur_main:
+            return None
+        logger.info("[iac_generator] security remediation: %d finding(s)", len(findings))
+        try:
+            llm = self.build_llm()
+            fixed_main = await call_llm(
+                llm=llm,
+                system_prompt=SECURITY_FIX_SYSTEM_PROMPT,
+                user_prompt=build_security_fix_prompt(cur_main, findings),
+            )
+        except Exception as exc:
+            logger.warning("[iac_generator] security remediation LLM call failed: %s", exc)
+            return None
+
+        fixed_main, _ = lint_and_fix(fixed_main)
+        files = _build_terraform_files(prov, fixed_main, pipeline_config)
+        workspace = get_workspace(state.run_id)
+        validation = self.validator.validate(files, prov, workspace)
+        if not validation.passed:
+            logger.warning("[iac_generator] security-fixed TF failed validation [%s]: %s",
+                           validation.layer, (validation.error or "")[:120])
+            return None
+        try:
+            for _name, _content in files.items():
+                (workspace / _name).write_text(_content, encoding="utf-8")
+        except Exception as exc:
+            logger.warning("[iac_generator] workspace write failed: %s", exc)
+        debug.write_outcome("security_remediation", validation.layer, files)
+        logger.info("[iac_generator] security remediation succeeded (layer: %s)",
+                    validation.layer)
+        return {
+            "iac_output": IaCOutput(
+                dockerfiles       = prev.dockerfiles,
+                dockerfile        = prev.dockerfile,
+                k8s_manifests     = prev.k8s_manifests,
+                helm_chart        = prev.helm_chart,
+                terraform_files   = files,
+                terraform_script  = _concat_tf(files),
+                validation_passed = True,
+                validation_layer  = validation.layer,
+            ),
+            "iac_generation_attempts": max(1, state.iac_generation_attempts),
+            "iac_exhausted":           False,
+        }
+
     async def _try_generate(self, state: PipelineState) -> dict[str, Any]:
         """Attempt generation with current Groq key."""
         prov = _norm_provider(state.cloud_selection)   # 'aws' | 'azure' | 'gcp'
@@ -853,6 +952,30 @@ class IacGeneratorAgent(BaseAgent):
         pipeline_config = getattr(state, "config", None)
         report = state.architecture_report
         proposed_arch = getattr(state, "proposed_architecture", None)
+
+        # ── Security-remediation path (regeneration loop) ─────────────────────
+        # When we're re-entered AFTER a security audit found FIXABLE findings,
+        # don't re-render the (deterministic) recipe — it would reproduce the
+        # exact same findings. Instead hand the LLM the current main.tf + the
+        # findings and ask it to adjust, then validate as usual. Detected by an
+        # audit_report carrying fixable findings + existing Terraform.
+        audit = getattr(state, "audit_report", None)
+        prev_io = state.iac_output
+        if (audit is not None and getattr(audit, "fixable_findings", None)
+                and prev_io is not None and prev_io.terraform_files):
+            fixed = await self._remediate_security(
+                state, prov, pipeline_config, audit.fixable_findings, debug)
+            if fixed is not None:
+                return fixed
+            logger.info("[iac_generator] security remediation didn't validate — "
+                        "keeping current Terraform (the security loop is bounded)")
+            # Return the existing Terraform unchanged (still valid) so the run
+            # proceeds; the bounded security loop won't spin forever.
+            return {
+                "iac_output": prev_io,
+                "iac_generation_attempts": max(1, state.iac_generation_attempts),
+                "iac_exhausted": False,
+            }
 
         # ── Recipe-first path ─────────────────────────────────────────────────
         # When the architecture_proposer locked in a recipe_hint, render it

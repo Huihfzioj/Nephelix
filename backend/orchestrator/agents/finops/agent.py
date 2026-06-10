@@ -68,7 +68,7 @@ class FinOpsAgent(BaseAgent):
                 db.query(CloudAccount)
                 .filter(
                     CloudAccount.user_id == user_uuid,
-                    CloudAccount.status  == CloudAccountStatus.active,
+                    CloudAccount.status  == CloudAccountStatus.ACTIVE,
                 )
                 .all()
             )

@@ -353,6 +353,26 @@ export const FindingsSection: React.FC<{
 
 // ── Cards ─────────────────────────────────────────────────────────────────────
 
+// Remediation guidance: a clickable doc link when it's a URL (checkov/OPA
+// guideline), else the plain text recommendation.
+const GuidelineLink: React.FC<{ finding: SecurityScanFinding }> = ({ finding }) => {
+  const g = (finding.guideline || finding.fix_guidance || '').trim();
+  if (!g) return null;
+  const isUrl = /^https?:\/\//i.test(g);
+  return (
+    <p className="text-xs text-muted-foreground">
+      <span className="font-medium">How to fix: </span>
+      {isUrl ? (
+        <a href={g} target="_blank" rel="noreferrer" className="text-accent hover:underline">
+          View remediation guide ↗
+        </a>
+      ) : (
+        <span className="text-foreground">{g}</span>
+      )}
+    </p>
+  );
+};
+
 const FixableCard: React.FC<{
   finding: SecurityScanFinding;
   expanded: boolean;
@@ -403,6 +423,7 @@ const FixableCard: React.FC<{
           {finding.message && (
             <p className="text-sm text-muted-foreground">{finding.message}</p>
           )}
+          <GuidelineLink finding={finding} />
 
           {finding.fix_type === 'dependency_upgrade' && finding.resource && (
             <p className="text-sm text-muted-foreground">
@@ -494,6 +515,7 @@ const UnfixableCard: React.FC<{
           {finding.message && (
             <p className="text-sm text-muted-foreground">{finding.message}</p>
           )}
+          <GuidelineLink finding={finding} />
           {finding.version && (
             <p className="text-xs text-muted-foreground">
               Installed version: <span className="text-foreground">{finding.version}</span>
